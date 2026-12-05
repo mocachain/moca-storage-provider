@@ -43,3 +43,4 @@ sp.json
 
 dist
 .env
+.release-env
