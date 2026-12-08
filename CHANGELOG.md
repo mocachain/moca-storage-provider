@@ -22,6 +22,7 @@ FEATURES
 
 IMPROVEMENTS
 
+* [#249](https://github.com/mocachain/moca-storage-provider/pull/249)  chore: ignore `.release-env`, the file the release workflow writes before `make release`, so release builds no longer stamp the version as modified (`+dirty`) and a local `make release` cannot leave the file for `git add`
 * [#244](https://github.com/mocachain/moca-storage-provider/pull/244)  build: bump the Go toolchain to 1.26.11 (Go 1.26.11 carries security fixes to cgo, the go command, the compiler, the linker and net/http) across go.mod, the build Dockerfile, the README requirement and the CI workflow go-version pins; both stages of the build Dockerfile move from golang:1.26.10-bookworm to golang:1.26.11-trixie, matching the trixie-based Dockerfile.release (#214); goreleaser-cross has no v1.26.11 image yet, so the release targets keep goreleaser-cross:v1.26.10 and set GOTOOLCHAIN=go1.26.11 inside it, as #201 did for 1.26.10
 * [#242](https://github.com/mocachain/moca-storage-provider/pull/242)  build(deps): bump github.com/ulule/limiter/v3 from v3.11.1 to v3.11.2
 * [#240](https://github.com/mocachain/moca-storage-provider/pull/240)  ci: check out before setup-go in the build-test, unit-test, gosec and p2p-test workflows; p2p-test now restores the Go module and build cache instead of downloading every module on each run, and the other three, which already restore the shared cache in their own step, no longer run setup-go's failing built-in restore (`cache: false`)
