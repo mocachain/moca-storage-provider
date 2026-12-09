@@ -30,7 +30,7 @@ require (
 	github.com/lib/pq v1.12.0
 	github.com/libp2p/go-libp2p v0.33.0
 	github.com/mocachain/moca-common/go v1.3.0-rc1
-	github.com/mocachain/moca/v2 v2.0.0-rc7
+	github.com/mocachain/moca/v2 v2.0.0-rc8
 	github.com/multiformats/go-multiaddr v0.12.3
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/pkg/sftp v1.13.6
@@ -359,9 +359,9 @@ replace (
 	github.com/cometbft/cometbft => github.com/mocachain/moca-cometbft v1.3.0-rc2
 	github.com/confio/ics23/go => github.com/cosmos/ics23/go v0.10.0
 	github.com/cosmos/cosmos-sdk => github.com/mocachain/moca-cosmos-sdk v1.4.0-rc2
-	// cosmos/evm v0.6.6 plus the snapshotmulti CacheMultiStore branch fix (mocachain/cosmos-evm#5), matching
-	// the mocachain/moca it requires; drop once upstream releases it
-	github.com/cosmos/evm => github.com/mocachain/cosmos-evm v0.6.6-moca.0
+	// cosmos/evm v0.6.6 plus mocachain/cosmos-evm#5 to #8, matching the mocachain/moca it requires;
+	// drop once upstream releases them
+	github.com/cosmos/evm => github.com/mocachain/cosmos-evm v0.6.6-moca.1
 	// use Cosmos geth fork, matching the mocachain/moca it requires
 	github.com/ethereum/go-ethereum => github.com/cosmos/go-ethereum v1.16.2-cosmos-1
 	github.com/forbole/juno/v4 => github.com/mocachain/moca-juno/v4 v4.2.0-rc2
