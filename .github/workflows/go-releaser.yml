@@ -52,8 +52,10 @@ jobs:
       - name: setup release environment
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |-
           echo 'GITHUB_TOKEN=${{secrets.GITHUB_TOKEN}}' > .release-env
+          printf '%s\n' "GORELEASER_CURRENT_TAG=$RELEASE_TAG" >> .release-env
 
       - name: release publish
         run: make release
