@@ -344,3 +344,32 @@ func TestSpDBImpl_GetUploadMetasToSealFailure2(t *testing.T) {
 	assert.Equal(t, err.Error(), "encoding/hex: invalid byte: U+006D 'm'")
 	assert.Nil(t, result)
 }
+
+func agentUploadProgressRows() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{
+		"object_id", "task_state", "global_virtual_group_id", "task_state_description", "error_description",
+		"secondary_endpoints", "secondary_signatures", "create_timestamp_second", "update_timestamp_second", "is_agent_upload",
+	}).AddRow(10, int32(storetypes.TaskState_TASK_STATE_SEAL_OBJECT_ERROR), 1, "mockTaskStateDescription", "no error",
+		"mockEndpoint", "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		GetCurrentUnixTime(), GetCurrentUnixTime(), true)
+}
+
+func TestSpDBImpl_GetUploadMetasToReplicateKeepsAgentUpload(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `upload_object_progress` WHERE task_state IN (?,?) ORDER BY update_timestamp_second DESC LIMIT 1").
+		WillReturnRows(agentUploadProgressRows())
+	result, err := s.GetUploadMetasToReplicate(1, GetCurrentUnixTime())
+	assert.Nil(t, err)
+	assert.Equal(t, 1, len(result))
+	assert.True(t, result[0].IsAgentUpload)
+}
+
+func TestSpDBImpl_GetUploadMetasToSealByStartTSKeepsAgentUpload(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `upload_object_progress` WHERE task_state IN (?,?,?) and create_timestamp_second > ? ORDER BY create_timestamp_second ASC LIMIT 1").
+		WillReturnRows(agentUploadProgressRows())
+	result, err := s.GetUploadMetasToSealByStartTS(1, 0)
+	assert.Nil(t, err)
+	assert.Equal(t, 1, len(result))
+	assert.True(t, result[0].IsAgentUpload)
+}
