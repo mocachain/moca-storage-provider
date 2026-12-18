@@ -16,7 +16,7 @@ jobs:
     strategy:
       matrix:
         go-version: [1.26.11]
-        os: [ ubuntu-latest ]
+        os: [ ubuntu-26.04 ]
     runs-on: ${{ matrix.os }}
     steps:
     - name: Checkout code
@@ -63,7 +63,7 @@ jobs:
 #  build-test-success:
 #    needs: build-test
 #    if: ${{ success() }}
-#    runs-on: ubuntu-latest
+#    runs-on: ubuntu-26.04
 #    steps:
 #      - name: Notify Slack on success
 #        uses: rtCamp/action-slack-notify@v2.2.0
@@ -79,7 +79,7 @@ jobs:
 #  build-test-failure:
 #    needs: build-test
 #    if: ${{ failure() }}
-#    runs-on: ubuntu-latest
+#    runs-on: ubuntu-26.04
 #    steps:
 #      - name: Notify Slack on failure
 #        uses: rtCamp/action-slack-notify@v2.2.0

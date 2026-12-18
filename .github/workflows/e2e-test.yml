@@ -20,7 +20,7 @@ env:
 jobs:
   build:
     name: Build SP and fetch mocad
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout Moca-SP
         uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
 
   clients:
     name: Build moca-cmd and go-sdk e2e
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout Moca-SP
         uses: actions/checkout@v4
@@ -97,7 +97,7 @@ jobs:
   e2e:
     name: SP E2E (${{ matrix.case }})
     needs: [build, clients]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -132,10 +132,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.x'
-          check-latest: true
+          node-version: '26.15.1'
       - name: Install dependencies
-        run: npm install ethers
+        run: npm install ethers@6.17.0
       # generate test private key
       - name: Generate private key
         run: node ./.github/workflows/generate-private-key.js
