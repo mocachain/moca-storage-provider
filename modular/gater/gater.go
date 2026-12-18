@@ -35,7 +35,8 @@ type GateModular struct {
 	maxPayloadSize   uint64
 
 	// statusAllowedAccounts holds the lower-cased accounts allowed to read the
-	// operational status endpoint; an empty map closes it to everyone.
+	// operational status endpoint and the SP-wide bucket read quota list and
+	// count; an empty map closes them to everyone.
 	statusAllowedAccounts map[string]struct{}
 	peerApprovalAuthMode  string
 

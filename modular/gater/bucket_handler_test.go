@@ -801,3 +801,112 @@ func TestGateModular_getBucketReadQuotaCountHandlerRejectsUnsignedRequest(t *tes
 	assert.NotEqual(t, http.StatusOK, w.Code,
 		"the bucket read quota count must not be readable without a verified signature")
 }
+
+func newListBucketReadQuotaRequest() *http.Request {
+	path := fmt.Sprintf("%s%s/?%s&offset=0&limit=1", scheme, testDomain, ListBucketReadRecordQuery)
+	req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
+	req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour).Format(ExpiryDateFormat))
+	return req
+}
+
+func newGetBucketReadQuotaCountRequest() *http.Request {
+	path := fmt.Sprintf("%s%s/?%s", scheme, testDomain, ListBucketReadCountQuery)
+	req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
+	req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour).Format(ExpiryDateFormat))
+	return req
+}
+
+func TestGateModular_listBucketReadQuotaHandlerRefusesAnAccountNotOnTheAllowlist(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().ListBucketReadQuota(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	g.baseApp.SetGfSpClient(clientMock)
+	g.statusAllowedAccounts = map[string]struct{}{
+		strings.ToLower("0x1000000000000000000000000000000000000001"): {},
+	}
+
+	w := httptest.NewRecorder()
+	mockListBucketReadQuotaRoute(t, g).ServeHTTP(w, signAsRandomAccount(newListBucketReadQuotaRequest()))
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestGateModular_listBucketReadQuotaHandlerRefusesEveryoneWhenNoAllowlistIsConfigured(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().ListBucketReadQuota(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	g.baseApp.SetGfSpClient(clientMock)
+
+	w := httptest.NewRecorder()
+	mockListBucketReadQuotaRoute(t, g).ServeHTTP(w, signAsRandomAccount(newListBucketReadQuotaRequest()))
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestGateModular_listBucketReadQuotaHandlerAllowsAnAccountOnTheAllowlist(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	accountKey, err := crypto.GenerateKey()
+	assert.NoError(t, err)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().ListBucketReadQuota(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return([]*metadatatypes.BucketReadQuotaRecord{}, nil).Times(1)
+	g.baseApp.SetGfSpClient(clientMock)
+	g.statusAllowedAccounts = map[string]struct{}{
+		strings.ToLower(crypto.PubkeyToAddress(accountKey.PublicKey).Hex()): {},
+	}
+
+	w := httptest.NewRecorder()
+	mockListBucketReadQuotaRoute(t, g).ServeHTTP(w, signAsAccount(newListBucketReadQuotaRequest(), accountKey))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestGateModular_getBucketReadQuotaCountHandlerRefusesAnAccountNotOnTheAllowlist(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().GetBucketReadQuotaCount(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	g.baseApp.SetGfSpClient(clientMock)
+	g.statusAllowedAccounts = map[string]struct{}{
+		strings.ToLower("0x1000000000000000000000000000000000000001"): {},
+	}
+
+	w := httptest.NewRecorder()
+	mockGetBucketReadQuotaCountRoute(t, g).ServeHTTP(w, signAsRandomAccount(newGetBucketReadQuotaCountRequest()))
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestGateModular_getBucketReadQuotaCountHandlerRefusesEveryoneWhenNoAllowlistIsConfigured(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().GetBucketReadQuotaCount(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	g.baseApp.SetGfSpClient(clientMock)
+
+	w := httptest.NewRecorder()
+	mockGetBucketReadQuotaCountRoute(t, g).ServeHTTP(w, signAsRandomAccount(newGetBucketReadQuotaCountRequest()))
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestGateModular_getBucketReadQuotaCountHandlerAllowsAnAccountOnTheAllowlist(t *testing.T) {
+	g := setup(t)
+	ctrl := gomock.NewController(t)
+	accountKey, err := crypto.GenerateKey()
+	assert.NoError(t, err)
+	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+	clientMock.EXPECT().GetBucketReadQuotaCount(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil).Times(1)
+	g.baseApp.SetGfSpClient(clientMock)
+	g.statusAllowedAccounts = map[string]struct{}{
+		strings.ToLower(crypto.PubkeyToAddress(accountKey.PublicKey).Hex()): {},
+	}
+
+	w := httptest.NewRecorder()
+	mockGetBucketReadQuotaCountRoute(t, g).ServeHTTP(w, signAsAccount(newGetBucketReadQuotaCountRequest(), accountKey))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+}

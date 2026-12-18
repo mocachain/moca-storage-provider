@@ -2206,9 +2206,9 @@ func (g *GateModular) getStatusHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write(b.Bytes())
 }
 
-// checkStatusAllowed reports whether the account may read the operational status.
-// The status carries this SP's blocksyncer, manager, executor and gc state, so it is
-// restricted to the configured operator accounts rather than to anyone who can sign.
+// checkStatusAllowed reports whether the account may read the operational status
+// or the SP-wide bucket read quota list and count. These are restricted to the
+// configured operator accounts rather than to anyone who can sign.
 func (g *GateModular) checkStatusAllowed(account string) error {
 	if _, ok := g.statusAllowedAccounts[strings.ToLower(account)]; !ok {
 		return ErrNoPermission

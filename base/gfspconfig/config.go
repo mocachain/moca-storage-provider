@@ -250,9 +250,9 @@ type GatewayConfig struct {
 	DomainName  string `comment:"required"`
 	HTTPAddress string `comment:"required"`
 	// StatusAllowedAccounts lists the accounts allowed to read the operational
-	// status endpoint. A signature only proves that some account made the request,
-	// and anyone can create an account, so the endpoint stays closed until this is
-	// populated.
+	// status endpoint and the SP-wide bucket read quota list and count. A signature
+	// only proves that some account made the request, and anyone can create an
+	// account, so these endpoints stay closed until this is populated.
 	StatusAllowedAccounts []string `comment:"optional"`
 	// RequireAuthNonce rejects authenticated requests that do not carry the
 	// signed nonce header once all clients send it.
