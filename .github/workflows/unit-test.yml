@@ -23,10 +23,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
           cache: false
@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo systemctl start mysql.service
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # In order:
           # * Module download cache
@@ -52,12 +52,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-go-
 
-      - uses: bufbuild/buf-setup-action@v1.14.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
-          version: 1.14.0
-          github_token: "${{ github.token }}"
-          buf_user: "${{ secrets.BUF_REGISTRY_USER }}"
-          buf_api_token: "${{ secrets.BUF_REGISTRY_SECRET }}"
+          version: 1.35.0
+          setup_only: true
+          token: "${{ secrets.BUF_REGISTRY_SECRET }}"
       
       - name: Install Protoc
         uses: arduino/setup-protoc@v1
