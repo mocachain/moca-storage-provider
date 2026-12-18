@@ -14,7 +14,7 @@ jobs:
   commit-message-lint:
     strategy:
       matrix:
-        node-version: [22.x]
+        node-version: [26.x]
         os: [ ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
@@ -22,9 +22,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
+          check-latest: true
 
       - name: Install Deps
         run: |
