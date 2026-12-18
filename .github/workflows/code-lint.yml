@@ -22,16 +22,16 @@ jobs:
         go-version: [1.26.11]
         os: [ ubuntu-26.04 ]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
 
-      - uses: bufbuild/buf-setup-action@v1.14.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           version: 1.14.0
-          buf_user: "${{ secrets.BUF_REGISTRY_USER }}"
-          buf_api_token: "${{ secrets.BUF_REGISTRY_SECRET }}"
+          setup_only: true
+          token: "${{ secrets.BUF_REGISTRY_SECRET }}"
       
       - name: Install Protoc
         uses: arduino/setup-protoc@v1
@@ -52,7 +52,7 @@ jobs:
           go mod tidy
           go mod download
 
-      - uses: golangci/golangci-lint-action@v9.2.1
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           # the pinned golangci-lint must support the go 1.26 directive in go.mod.
           version: v2.12.2
