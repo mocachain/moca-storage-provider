@@ -1338,8 +1338,8 @@ func TestGateModular_getObjectHandler(t *testing.T) {
 				return g
 			},
 			request: func() *http.Request {
-				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=time&view=true",
-					scheme, mockBucketName, testDomain, mockObjectName)
+				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=%s&view=true",
+					scheme, mockBucketName, testDomain, mockObjectName, url.QueryEscape(time.Now().Add(time.Hour).UTC().Format(ExpiryDateFormat)))
 				req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
 				validExpiryDateStr := time.Now().Add(time.Hour * 60).Format(ExpiryDateFormat)
 				req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, validExpiryDateStr)
@@ -1368,8 +1368,8 @@ func TestGateModular_getObjectHandler(t *testing.T) {
 				return g
 			},
 			request: func() *http.Request {
-				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=time&view=true",
-					scheme, mockBucketName, testDomain, mockObjectName)
+				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=%s&view=true",
+					scheme, mockBucketName, testDomain, mockObjectName, url.QueryEscape(time.Now().Add(time.Hour).UTC().Format(ExpiryDateFormat)))
 				req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
 				validExpiryDateStr := time.Now().Add(time.Hour * 60).Format(ExpiryDateFormat)
 				req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, validExpiryDateStr)

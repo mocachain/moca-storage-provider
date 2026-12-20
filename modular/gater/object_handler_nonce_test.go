@@ -125,6 +125,21 @@ func TestGetObjectPresignedNonce(t *testing.T) {
 			wantErrors: []string{expiryError},
 		},
 		{
+			name:          "expired nonce-less URL is refused",
+			queryExpiryIn: -time.Hour, headerNonces: []string{"", ""},
+			wantErrors: []string{expiryError, expiryError},
+		},
+		{
+			name:          "nonce-less URL beyond the accepted window is refused",
+			queryExpiryIn: 8 * 24 * time.Hour, headerNonces: []string{""},
+			wantErrors: []string{expiryError},
+		},
+		{
+			name:          "fresh header expiry cannot extend an expired nonce-less query expiry",
+			queryExpiryIn: -time.Hour, headerExpiryIn: time.Hour, headerNonces: []string{""},
+			wantErrors: []string{expiryError},
+		},
+		{
 			name:  "unverified URL is refused without a claim",
 			nonce: validAuthNonce, unverified: true, headerNonces: []string{""},
 			wantErrors: []string{badSignature},
@@ -143,6 +158,11 @@ func TestGetObjectPresignedNonce(t *testing.T) {
 			name:   "public object: expired query expiry claims nothing before or after cleanup",
 			public: true, nonce: validAuthNonce, queryExpiryIn: -time.Hour, headerNonces: []string{"", ""}, cleanup: true,
 			wantErrors: []string{expiryError, expiryError},
+		},
+		{
+			name:   "public object: expired nonce-less URL is refused",
+			public: true, queryExpiryIn: -time.Hour, headerNonces: []string{""},
+			wantErrors: []string{expiryError},
 		},
 		{
 			name:   "public object: unverified URL is read anonymously without a claim",

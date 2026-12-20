@@ -478,8 +478,14 @@ func (g *GateModular) getObjectHandler(w http.ResponseWriter, r *http.Request) {
 			// nonce; headers must not override the URL values. The nonce gate's
 			// answer is final: the public read below may not override it.
 			queryParams := r.URL.Query()
+			expiry := queryParams.Get(commonhttp.HTTPHeaderExpiryTimestamp)
+			// the URL's own expiry must lie within the accepted window; a refusal is final
+			if _, err = parseExpiryInWindow(expiry); err != nil {
+				reqCtx.account = ""
+				return
+			}
 			if nonce := queryParams.Get(commonhttp.HTTPHeaderNonce); nonce != "" {
-				if err = reqCtx.claimAuthNonce(nonce, queryParams.Get(commonhttp.HTTPHeaderExpiryTimestamp)); err != nil {
+				if err = reqCtx.claimAuthNonce(nonce, expiry); err != nil {
 					reqCtx.account = "" // the nonce gate refused the request, so it carries no account
 					return
 				}

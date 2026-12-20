@@ -137,12 +137,9 @@ func (r *RequestContext) claimAuthNonce(nonce, expiryStr string) error {
 	if err != nil || len(decoded) != 16 {
 		return ErrInvalidAuthNonce
 	}
-	expiry, parseErr := time.Parse(ExpiryDateFormat, expiryStr)
-	if parseErr != nil {
-		return ErrInvalidExpiryDateHeader
-	}
-	if untilExpiry := time.Until(expiry); untilExpiry <= 0 || untilExpiry > time.Duration(MaxExpiryAgeInSec)*time.Second {
-		return ErrInvalidExpiryDateHeader
+	expiry, err := parseExpiryInWindow(expiryStr)
+	if err != nil {
+		return err
 	}
 	if r.g == nil || r.g.baseApp == nil || r.g.baseApp.GfSpDB() == nil {
 		return ErrAuthNonceStore
@@ -156,6 +153,19 @@ func (r *RequestContext) claimAuthNonce(nonce, expiryStr string) error {
 		return ErrReusedAuthRequest
 	}
 	return nil
+}
+
+// parseExpiryInWindow parses expiryStr and checks that it lies within the next
+// MaxExpiryAgeInSec seconds.
+func parseExpiryInWindow(expiryStr string) (time.Time, error) {
+	expiry, err := time.Parse(ExpiryDateFormat, expiryStr)
+	if err != nil {
+		return time.Time{}, ErrInvalidExpiryDateHeader
+	}
+	if untilExpiry := time.Until(expiry); untilExpiry <= 0 || untilExpiry > time.Duration(MaxExpiryAgeInSec)*time.Second {
+		return time.Time{}, ErrInvalidExpiryDateHeader
+	}
+	return expiry, nil
 }
 
 // verifyPreSignedURL verifies the GNFD1-EDDSA or GNFD2-EDDSA signature a
