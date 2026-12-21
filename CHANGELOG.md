@@ -22,6 +22,7 @@ FEATURES
 
 IMPROVEMENTS
 
+* [#255](https://github.com/mocachain/moca-storage-provider/pull/255)  ci: move the GitHub Actions workflows off deprecated Node runtimes to the newest node24 releases and pin every action to a full commit SHA; the buf setup and lint actions become `bufbuild/buf-action`
 * [#249](https://github.com/mocachain/moca-storage-provider/pull/249)  chore: ignore `.release-env`, the file the release workflow writes before `make release`, so release builds no longer stamp the version as modified (`+dirty`) and a local `make release` cannot leave the file for `git add`
 * [#253](https://github.com/mocachain/moca-storage-provider/pull/253)  ci(goreleaser): build and publish the tag being released, also when another tag points at the same commit
 * [#252](https://github.com/mocachain/moca-storage-provider/pull/252)  build(deps): depend on moca v2.0.0-rc8 and mocachain/cosmos-evm v0.6.6-moca.1, the cosmos-evm fork that moca requires
