@@ -203,3 +203,19 @@ func TestSpDBImpl_DeleteShadowObjectIntegrityFailure(t *testing.T) {
 	err := s.DeleteShadowObjectIntegrity(objectID, redundancyIndex, 1)
 	assert.Equal(t, mockDBInternalError, err)
 }
+
+// The list goes on after the object id and redundancy index that it is given, in the order of both.
+func TestSpDBImpl_ListShadowIntegrityMetaAfter(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `shadow_integrity_meta` WHERE object_id > ? or (object_id = ? and redundancy_index > ?) ORDER BY object_id,redundancy_index asc LIMIT 5").
+		WithArgs(7, 7, 2).
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "redundancy_index", "integrity_checksum", "piece_checksum_list", "version", "object_size"}).
+			AddRow(7, 3, "", "", 1, 10).AddRow(9, -1, "", "", 2, 20))
+
+	metas, err := s.ListShadowIntegrityMeta(7, 2)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, len(metas))
+	assert.Equal(t, [2]int64{7, 3}, [2]int64{int64(metas[0].ObjectID), int64(metas[0].RedundancyIndex)})
+	assert.Equal(t, [2]int64{9, -1}, [2]int64{int64(metas[1].ObjectID), int64(metas[1].RedundancyIndex)})
+	assert.NoError(t, mock.ExpectationsWereMet())
+}

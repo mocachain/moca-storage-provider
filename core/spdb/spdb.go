@@ -122,8 +122,9 @@ type SignatureDB interface {
 	GetShadowObjectIntegrity(objectID uint64, redundancyIndex int32) (*ShadowIntegrityMeta, error)
 	// DeleteShadowObjectIntegrity deletes the shadow integrity hash if it is of the version.
 	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
-	// ListShadowIntegrityMeta list Shadow IntegrityMeta records with default limit
-	ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error)
+	// ListShadowIntegrityMeta lists the shadow integrity metas that follow the object id and redundancy index, in
+	// that order and with the default limit.
+	ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error)
 
 	/*
 	  Pending integrity is the integrity of an upload that is not sealed yet. It is the ShadowObjectIntegrity for an

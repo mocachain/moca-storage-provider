@@ -106,6 +106,9 @@ type ManageModular struct {
 
 	gcStaleVersionObjectEnabled      bool
 	gcStaleVersionObjectTimeInterval int
+	// the last shadow integrity meta that gcObjectStaleVersionPiece listed
+	gcStaleVersionObjectID        uint64
+	gcStaleVersionRedundancyIndex int32
 
 	gcExpiredOffChainAuthKeysEnabled      bool
 	gcExpiredOffChainAuthKeysTimeInterval int
@@ -352,7 +355,7 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 			if !m.gcStaleVersionObjectEnabled {
 				continue
 			}
-			go m.gcObjectStaleVersionPiece(ctx)
+			m.gcObjectStaleVersionPiece(ctx)
 		case <-gcExpiredOffChainAuthKeysTicker.C:
 			if !m.gcExpiredOffChainAuthKeysEnabled {
 				continue
@@ -364,16 +367,20 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 	}
 }
 
+// gcObjectStaleVersionPiece pushes the gc stale version object tasks of the shadow integrity metas that follow those
+// of the call before. After the last shadow integrity meta it starts with the first one again.
 func (m *ManageModular) gcObjectStaleVersionPiece(ctx context.Context) {
-	shadowIntegrityMetas, err := m.baseApp.GfSpDB().ListShadowIntegrityMeta()
+	shadowIntegrityMetas, err := m.baseApp.GfSpDB().ListShadowIntegrityMeta(m.gcStaleVersionObjectID, m.gcStaleVersionRedundancyIndex)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to query shadow integrity meta list", "error", err)
 		return
 	}
 	if len(shadowIntegrityMetas) == 0 {
-		log.Debugw("No shadowIntegrityMetas found in DB")
+		m.gcStaleVersionObjectID, m.gcStaleVersionRedundancyIndex = 0, 0
 		return
 	}
+	last := shadowIntegrityMetas[len(shadowIntegrityMetas)-1]
+	m.gcStaleVersionObjectID, m.gcStaleVersionRedundancyIndex = last.ObjectID, last.RedundancyIndex
 	for _, meta := range shadowIntegrityMetas {
 		if err = m.pushGCStaleVersionObjectTask(meta); err != nil {
 			log.CtxErrorw(ctx, "failed to push gc stale version object task task", "error", err)

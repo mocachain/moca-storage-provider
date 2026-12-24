@@ -87,7 +87,9 @@ func (s *SpDBImpl) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex 
 	return err
 }
 
-func (s *SpDBImpl) ListShadowIntegrityMeta() ([]*corespdb.ShadowIntegrityMeta, error) {
+// ListShadowIntegrityMeta lists the shadow integrity metas that follow the object id and redundancy index, in that
+// order and with the default limit.
+func (s *SpDBImpl) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*corespdb.ShadowIntegrityMeta, error) {
 	var (
 		shadowIntegrityMetas []*ShadowIntegrityMetaTable
 		resIntegrityMetas    []*corespdb.ShadowIntegrityMeta
@@ -108,8 +110,9 @@ func (s *SpDBImpl) ListShadowIntegrityMeta() ([]*corespdb.ShadowIntegrityMeta, e
 
 	err = s.db.Table(ShadowIntegrityMetaTableName).
 		Select("*").
+		Where("object_id > ? or (object_id = ? and redundancy_index > ?)", afterObjectID, afterObjectID, afterRedundancyIndex).
 		Limit(ListShadowIntegrityMetaDefaultSize).
-		Order("object_id desc").
+		Order("object_id,redundancy_index asc").
 		Find(&shadowIntegrityMetas).Error
 
 	for _, sim := range shadowIntegrityMetas {

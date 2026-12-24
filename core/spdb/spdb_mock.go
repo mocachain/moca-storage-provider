@@ -1120,18 +1120,18 @@ func (mr *MockSPDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange(startO
 }
 
 // ListShadowIntegrityMeta mocks base method.
-func (m *MockSPDB) ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error) {
+func (m *MockSPDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta")
+	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta", afterObjectID, afterRedundancyIndex)
 	ret0, _ := ret[0].([]*ShadowIntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListShadowIntegrityMeta indicates an expected call of ListShadowIntegrityMeta.
-func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta() *gomock.Call {
+func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
 }
 
 // QueryBucketMigrateSubscribeProgress mocks base method.
@@ -2222,18 +2222,18 @@ func (mr *MockSignatureDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange
 }
 
 // ListShadowIntegrityMeta mocks base method.
-func (m *MockSignatureDB) ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error) {
+func (m *MockSignatureDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta")
+	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta", afterObjectID, afterRedundancyIndex)
 	ret0, _ := ret[0].([]*ShadowIntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListShadowIntegrityMeta indicates an expected call of ListShadowIntegrityMeta.
-func (mr *MockSignatureDBMockRecorder) ListShadowIntegrityMeta() *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).ListShadowIntegrityMeta))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
 }
 
 // SetObjectIntegrity mocks base method.

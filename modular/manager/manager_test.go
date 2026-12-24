@@ -491,3 +491,33 @@ func TestManageModular_RejectUnSealObject(t *testing.T) {
 
 	assert.Equal(t, nil, err)
 }
+
+// The gc of stale versions lists a few shadow integrity metas at a time. Those that stay in the table do not keep it
+// from the ones after them: each call goes on after the last one of the call before, and starts again after the end.
+func TestManageModular_gcObjectStaleVersionPieceGoesThroughAll(t *testing.T) {
+	manage := setup(t)
+	manage.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 100)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manage.baseApp.SetGfSpDB(db)
+	metas := func(objectIDs ...uint64) []*spdb.ShadowIntegrityMeta {
+		var list []*spdb.ShadowIntegrityMeta
+		for _, objectID := range objectIDs {
+			list = append(list, &spdb.ShadowIntegrityMeta{ObjectID: objectID, RedundancyIndex: 2, Version: 1})
+		}
+		return list
+	}
+	gomock.InOrder(
+		db.EXPECT().ListShadowIntegrityMeta(uint64(0), int32(0)).Return(metas(1, 2, 3, 4, 5), nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(5), int32(2)).Return(metas(9), nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(9), int32(2)).Return(nil, nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(0), int32(0)).Return(nil, nil),
+	)
+
+	var pushed []uint64
+	for i := 0; i < 4; i++ {
+		manage.gcObjectStaleVersionPiece(context.Background())
+		pushed = append(pushed, uint64(manage.gcStaleVersionObjectQueue.Len()))
+	}
+
+	assert.Equal(t, []uint64{5, 6, 6, 6}, pushed)
+}
