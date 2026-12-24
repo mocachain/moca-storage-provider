@@ -857,23 +857,31 @@ func (g *Gnfd) VerifyPutObjectPermission(ctx context.Context, account, bucket, o
 			time.Since(startTime).Seconds())
 	}()
 
-	_ = object
 	client := g.getCurrentClient().GnfdClient()
-	resp, err := client.VerifyPermission(ctx, &storagetypes.QueryVerifyPermissionRequest{
-		Operator:   account,
-		BucketName: bucket,
-		// TODO: Polish the function interface according to the semantics
-		// ObjectName: object,
-		ActionType: permissiontypes.ACTION_CREATE_OBJECT,
-	})
+	mayCreate := func(objectName string) (bool, error) {
+		resp, err := client.VerifyPermission(ctx, &storagetypes.QueryVerifyPermissionRequest{
+			Operator:   account,
+			BucketName: bucket,
+			ObjectName: objectName,
+			ActionType: permissiontypes.ACTION_CREATE_OBJECT,
+		})
+		return resp.GetEffect() == permissiontypes.EFFECT_ALLOW, err
+	}
+
+	// Ask for the bucket first, and for the name of the object if that is not allowed.
+	allow, err = mayCreate("")
+	if err == nil && !allow {
+		allow, err = mayCreate(object)
+		if err != nil && strings.Contains(err.Error(), "No such object") {
+			// The chain answers for the name of an object only once the object exists.
+			return false, nil
+		}
+	}
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify put object permission", "account", account, "error", err)
 		return false, err
 	}
-	if resp.GetEffect() == permissiontypes.EFFECT_ALLOW {
-		return true, err
-	}
-	return false, err
+	return allow, nil
 }
 
 // ConfirmTransaction is used to confirm whether the transaction is on the chain.
