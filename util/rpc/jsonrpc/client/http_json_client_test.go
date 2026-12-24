@@ -3,10 +3,13 @@ package client
 import (
 	"context"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/cometbft/cometbft/rpc/jsonrpc/server"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_newParsedURL(t *testing.T) {
@@ -189,4 +192,12 @@ func TestDefaultHTTPClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDefaultHTTPClientDropsIdleConnectionsFirst: the client gives up an idle connection before a node closes it, so no
+// request is sent on a connection that is about to end.
+func TestDefaultHTTPClientDropsIdleConnectionsFirst(t *testing.T) {
+	client, err := DefaultHTTPClient("http://127.0.0.1:9000")
+	require.NoError(t, err)
+	assert.Less(t, client.Transport.(*http.Transport).IdleConnTimeout, server.DefaultConfig().ReadTimeout)
 }
