@@ -12,12 +12,10 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
+	mwhttp "github.com/mocachain/moca-storage-provider/pkg/middleware/http"
 )
 
-const (
-	ReadHeaderTimeout        = 20 * time.Minute
-	AuthNonceCleanupInterval = time.Hour
-)
+const AuthNonceCleanupInterval = time.Hour
 
 var _ module.Modular = &GateModular{}
 
@@ -28,6 +26,10 @@ type GateModular struct {
 	baseApp     *gfspapp.GfSpBaseApp
 	scope       rcmgr.ResourceScope
 	httpServer  *http.Server
+
+	readHeaderTimeout time.Duration
+	transferTimeout   time.Duration
+	idleTimeout       time.Duration
 
 	maxListReadQuota int64
 	maxPayloadSize   uint64
@@ -82,17 +84,20 @@ func (g *GateModular) server(ctx context.Context) {
 		router.Use(metrics.DefaultHTTPServerMetrics.InstrumentationHandler)
 	}
 	g.RegisterHandler(router)
-	g.httpServer = &http.Server{
-		Addr:              g.httpAddress,
-		Handler:           router,
-		ReadHeaderTimeout: ReadHeaderTimeout,
-		ReadTimeout:       ReadHeaderTimeout,
-		WriteTimeout:      ReadHeaderTimeout,
-		IdleTimeout:       time.Minute,
-	}
+	g.httpServer = g.newHTTPServer(router)
 	if err := g.httpServer.ListenAndServe(); err != nil {
 		log.Errorw("failed to listen", "error", err)
 		return
+	}
+}
+
+func (g *GateModular) newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              g.httpAddress,
+		Handler:           mwhttp.TransferTimeout(g.transferTimeout)(handler),
+		ReadHeaderTimeout: g.readHeaderTimeout,
+		WriteTimeout:      g.transferTimeout,
+		IdleTimeout:       g.idleTimeout,
 	}
 }
 

@@ -258,6 +258,9 @@ type GatewayConfig struct {
 	// signed nonce header once all clients send it.
 	RequireAuthNonce     bool   `comment:"optional"`
 	PeerApprovalAuthMode string `comment:"optional, default: required"`
+	ReadHeaderTimeout    uint32 `comment:"optional; seconds a client may take to send the headers of a request, default 10"`
+	TransferTimeout      uint32 `comment:"optional; seconds a client may take to send or to receive each 64 KiB of a body, default 180"`
+	IdleTimeout          uint32 `comment:"optional; seconds a connection stays open between two requests, default 120, more than the proxy in front keeps it"`
 }
 
 type ExecutorConfig struct {

@@ -344,6 +344,12 @@ DomainName = ''
 HTTPAddress = ''
 # optional; reject authenticated requests without X-Gnfd-Nonce after clients migrate
 RequireAuthNonce = false
+# optional; seconds a client may take to send the headers of a request, default 10
+ReadHeaderTimeout = 0
+# optional; seconds a client may take to send or to receive each 64 KiB of a body, default 180
+TransferTimeout = 0
+# optional; seconds a connection stays open between two requests, default 120, more than the proxy in front keeps it
+IdleTimeout = 0
 
 [Executor]
 # optional

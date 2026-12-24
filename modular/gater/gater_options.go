@@ -2,6 +2,7 @@ package gater
 
 import (
 	"strings"
+	"time"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
@@ -14,6 +15,9 @@ const (
 	DefaultGatewayDomainName = "localhost:9133"
 	DefaultMaxListReadQuota  = 100
 	DefaultMaxPayloadSize    = 2 * 1024 * 1024 * 1024
+	DefaultReadHeaderTimeout = 10
+	DefaultTransferTimeout   = 180
+	DefaultIdleTimeout       = 120
 )
 
 func NewGateModular(app *gfspapp.GfSpBaseApp, cfg *gfspconfig.GfSpConfig) (coremodule.Modular, error) {
@@ -37,6 +41,18 @@ func defaultGaterOptions(gater *GateModular, cfg *gfspconfig.GfSpConfig) error {
 	if cfg.Bucket.MaxPayloadSize == 0 {
 		cfg.Bucket.MaxPayloadSize = DefaultMaxPayloadSize
 	}
+	if cfg.Gateway.ReadHeaderTimeout == 0 {
+		cfg.Gateway.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
+	if cfg.Gateway.TransferTimeout == 0 {
+		cfg.Gateway.TransferTimeout = DefaultTransferTimeout
+	}
+	if cfg.Gateway.IdleTimeout == 0 {
+		cfg.Gateway.IdleTimeout = DefaultIdleTimeout
+	}
+	gater.readHeaderTimeout = time.Duration(cfg.Gateway.ReadHeaderTimeout) * time.Second
+	gater.transferTimeout = time.Duration(cfg.Gateway.TransferTimeout) * time.Second
+	gater.idleTimeout = time.Duration(cfg.Gateway.IdleTimeout) * time.Second
 	gater.maxPayloadSize = cfg.Bucket.MaxPayloadSize
 	gater.env = cfg.Env
 	gater.domain = cfg.Gateway.DomainName
