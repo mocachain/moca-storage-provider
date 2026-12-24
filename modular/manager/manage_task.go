@@ -698,9 +698,14 @@ func (m *ManageModular) HandleGCObjectTask(ctx context.Context, gcTask task.GCOb
 		return ErrCanceledTask
 	}
 	if gcTask.GetCurrentBlockNumber() > gcTask.GetEndBlockNumber() {
-		log.CtxInfow(ctx, "succeed to finish the gc object task", "task_info", gcTask.Info())
+		// a range that keeps its row would be handed out again after a start, with every range after it
+		if err := m.baseApp.GfSpDB().DeleteGCObjectProgress(gcTask.Key().String()); err != nil {
+			log.CtxErrorw(ctx, "failed to delete the progress of a finished gc object task, it stays in the queue",
+				"task_info", gcTask.Info(), "error", err)
+			return err
+		}
 		m.gcObjectQueue.PopByKey(gcTask.Key())
-		m.baseApp.GfSpDB().DeleteGCObjectProgress(gcTask.Key().String())
+		log.CtxInfow(ctx, "succeed to finish the gc object task", "task_info", gcTask.Info())
 		return nil
 	}
 	gcTask.SetUpdateTime(time.Now().Unix())

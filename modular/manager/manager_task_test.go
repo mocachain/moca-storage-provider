@@ -11,6 +11,7 @@ import (
 	types0 "github.com/mocachain/moca/v2/x/storage/types"
 	types1 "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
@@ -558,6 +559,25 @@ func TestManageModular_HandleGCObjectTask(t *testing.T) {
 
 	err := m.HandleGCObjectTask(context.TODO(), gcTask)
 	assert.Equal(t, nil, err)
+}
+
+// A finished gc object task leaves the queue together with its row. As long as the row can't be deleted, the task stays
+// in the queue.
+func TestManageModular_HandleGCObjectTask_FinishesWithItsRow(t *testing.T) {
+	m := setup(t)
+	m.gcObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	m.baseApp.SetGfSpDB(db)
+	require.NoError(t, m.gcObjectQueue.Push(&gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{MaxRetry: 3}, StartBlockNumber: 1, EndBlockNumber: 10, CurrentBlockNumber: 5}))
+	finished := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{MaxRetry: 3}, StartBlockNumber: 1, EndBlockNumber: 10, CurrentBlockNumber: 11}
+
+	failed := db.EXPECT().DeleteGCObjectProgress(finished.Key().String()).Return(mockErr)
+	db.EXPECT().DeleteGCObjectProgress(finished.Key().String()).Return(nil).After(failed)
+
+	require.ErrorIs(t, m.HandleGCObjectTask(context.Background(), finished), mockErr)
+	require.True(t, m.gcObjectQueue.Has(finished.Key()))
+	require.NoError(t, m.HandleGCObjectTask(context.Background(), finished))
+	require.False(t, m.gcObjectQueue.Has(finished.Key()))
 }
 
 func TestManageModular_PickVirtualGroupFamily(t *testing.T) {

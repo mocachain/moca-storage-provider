@@ -241,7 +241,6 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 	manager.enableHealthyChecker = cfg.Manager.EnableHealthyChecker
 	manager.loadTaskLimitToReplicate = cfg.Parallel.GlobalReplicatePieceParallel
 	manager.loadTaskLimitToSeal = cfg.Parallel.GlobalSealObjectParallel
-	manager.loadTaskLimitToGC = cfg.Parallel.GlobalGCObjectParallel
 
 	manager.statisticsOutputInterval = DefaultStatisticsOutputInterval
 	manager.syncAvailableVGFInterval = DefaultSyncAvailableVGFInterval

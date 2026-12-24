@@ -570,6 +570,21 @@ func (mr *MockSPDBMockRecorder) GetGCMetasToGC(limit any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGCMetasToGC", reflect.TypeOf((*MockSPDB)(nil).GetGCMetasToGC), limit)
 }
 
+// GetGCObjectBlockHeight mocks base method.
+func (m *MockSPDB) GetGCObjectBlockHeight() (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetGCObjectBlockHeight")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetGCObjectBlockHeight indicates an expected call of GetGCObjectBlockHeight.
+func (mr *MockSPDBMockRecorder) GetGCObjectBlockHeight() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGCObjectBlockHeight", reflect.TypeOf((*MockSPDB)(nil).GetGCObjectBlockHeight))
+}
+
 // GetLatestBucketTraffic mocks base method.
 func (m *MockSPDB) GetLatestBucketTraffic(bucketID uint64) (*BucketTraffic, error) {
 	m.ctrl.T.Helper()
@@ -1341,6 +1356,20 @@ func (mr *MockSPDBMockRecorder) QuerySwapOutUnitInSrcSP(swapOutKey any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySwapOutUnitInSrcSP", reflect.TypeOf((*MockSPDB)(nil).QuerySwapOutUnitInSrcSP), swapOutKey)
 }
 
+// SetGCObjectBlockHeight mocks base method.
+func (m *MockSPDB) SetGCObjectBlockHeight(blockHeight uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGCObjectBlockHeight", blockHeight)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGCObjectBlockHeight indicates an expected call of SetGCObjectBlockHeight.
+func (mr *MockSPDBMockRecorder) SetGCObjectBlockHeight(blockHeight any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGCObjectBlockHeight", reflect.TypeOf((*MockSPDB)(nil).SetGCObjectBlockHeight), blockHeight)
+}
+
 // SetObjectIntegrity mocks base method.
 func (m *MockSPDB) SetObjectIntegrity(integrity *IntegrityMeta) error {
 	m.ctrl.T.Helper()
@@ -2038,6 +2067,21 @@ func (mr *MockGCObjectProgressDBMockRecorder) GetGCMetasToGC(limit any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGCMetasToGC", reflect.TypeOf((*MockGCObjectProgressDB)(nil).GetGCMetasToGC), limit)
 }
 
+// GetGCObjectBlockHeight mocks base method.
+func (m *MockGCObjectProgressDB) GetGCObjectBlockHeight() (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetGCObjectBlockHeight")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetGCObjectBlockHeight indicates an expected call of GetGCObjectBlockHeight.
+func (mr *MockGCObjectProgressDBMockRecorder) GetGCObjectBlockHeight() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGCObjectBlockHeight", reflect.TypeOf((*MockGCObjectProgressDB)(nil).GetGCObjectBlockHeight))
+}
+
 // InsertGCObjectProgress mocks base method.
 func (m *MockGCObjectProgressDB) InsertGCObjectProgress(gcMeta *GCObjectMeta) error {
 	m.ctrl.T.Helper()
@@ -2050,6 +2094,20 @@ func (m *MockGCObjectProgressDB) InsertGCObjectProgress(gcMeta *GCObjectMeta) er
 func (mr *MockGCObjectProgressDBMockRecorder) InsertGCObjectProgress(gcMeta any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertGCObjectProgress", reflect.TypeOf((*MockGCObjectProgressDB)(nil).InsertGCObjectProgress), gcMeta)
+}
+
+// SetGCObjectBlockHeight mocks base method.
+func (m *MockGCObjectProgressDB) SetGCObjectBlockHeight(blockHeight uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGCObjectBlockHeight", blockHeight)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGCObjectBlockHeight indicates an expected call of SetGCObjectBlockHeight.
+func (mr *MockGCObjectProgressDBMockRecorder) SetGCObjectBlockHeight(blockHeight any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGCObjectBlockHeight", reflect.TypeOf((*MockGCObjectProgressDB)(nil).SetGCObjectBlockHeight), blockHeight)
 }
 
 // UpdateGCObjectProgress mocks base method.

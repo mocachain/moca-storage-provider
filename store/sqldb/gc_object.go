@@ -1,12 +1,17 @@
 package sqldb
 
 import (
+	"errors"
 	"fmt"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 )
+
+// GCObjectBlockHeightKey is the event name of the gc object block height in the subscribe progress table.
+const GCObjectBlockHeightKey = "gc_object_block_height"
 
 // InsertGCObjectProgress is used to insert gc object progress.
 func (s *SpDBImpl) InsertGCObjectProgress(gcMeta *spdb.GCObjectMeta) error {
@@ -62,4 +67,22 @@ func (s *SpDBImpl) GetGCMetasToGC(limit int) ([]*spdb.GCObjectMeta, error) {
 		})
 	}
 	return returnGCMetas, nil
+}
+
+// SetGCObjectBlockHeight saves the block height after the last block range that was handed out to gc.
+func (s *SpDBImpl) SetGCObjectBlockHeight(blockHeight uint64) error {
+	return s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&MigrateSubscribeProgressTable{
+		EventName:                 GCObjectBlockHeightKey,
+		LastSubscribedBlockHeight: blockHeight,
+	}).Error
+}
+
+// GetGCObjectBlockHeight returns the saved block height, or 0 if none is saved.
+func (s *SpDBImpl) GetGCObjectBlockHeight() (uint64, error) {
+	progress := &MigrateSubscribeProgressTable{}
+	err := s.db.First(progress, "event_name = ?", GCObjectBlockHeightKey).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	return progress.LastSubscribedBlockHeight, err
 }

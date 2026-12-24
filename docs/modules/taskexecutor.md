@@ -39,10 +39,11 @@ TaskExecutor interface inherits [Modular interface](./common/lifecycle_modular.m
 
 Garbage Collection(GC) is the background service running in SP, which is used to recycle the storage space of those deleted objects on the Moca chain. GC service is running in background periodically. It comprises below steps:
 
-- When SP starting up, load the metadata "BlockNumberHandledByGC" stored in the local metadata database, which is used to record the block height handled by GC service;
-- Check if the previous background GC tasks have finished; if not, continue the tasks based on the contexts stored in the local metadata database;
+- When the SP starts, the manager loads from the SP database the block height up to which it has handed out GC tasks, and the block ranges that are not done. It goes on from the first block of the oldest of these ranges, or else from that height;
+- Without a saved height it starts at block 0, as at the first start with a version that saves it. It then walks through all blocks in ranges of `GC.GCObjectBlockInterval` (1000 by default);
 - Get the deleted object list from the metadata service based on block height, construct GC tasks and dispatch them to TaskNode service;
 - Each TaskNode runs GC tasks to remove all the pieces of the deleted objects from piece store, updates local SP's metadata as well.
+- A block range that can't be finished, for example because the piece store returns an error, stays in the queue and is tried again. With four such ranges in the queue, the manager hands out no new one, and goes on as soon as one of them is done. The metric `gc_block_number` stands still during that time.
 
 When an update of an object is sealed, the checksums of the new version become the integrity meta of the object at once. The SP keeps the pieces of the version before for `GC.GCStaleVersionKeepTime` seconds (3600 by default), so that the downloads which started before the update can finish. It records that version in the `old_version` table of the SP database, and deletes the pieces and the record when the time is over. This does not depend on `GC.EnableGCStaleVersionObject`.
 
