@@ -88,7 +88,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 			log.Errorw("type assert error", "type", "EventCopyObject", "event", typedEvent)
 			return nil, errors.New("copy object event assert error")
 		}
-		return m.handleCopyObject(ctx, block, txHash, copyObject)
+		return m.handleCopyObject(ctx, block, txHash, copyObject), nil
 	case EventDeleteObject:
 		deleteObject, ok := typedEvent.(*storagetypes.EventDeleteObject)
 		if !ok {
@@ -224,37 +224,30 @@ func (m *Module) handleCancelCreateObject(ctx context.Context, block *tmctypes.R
 	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, copyObject *storagetypes.EventCopyObject) (database.SQLStatements, error) {
-	destObject, err := m.db.GetObject(ctx, common.BigToHash(copyObject.SrcObjectId.BigInt()))
-	if err != nil {
-		return nil, err
-	}
+// handleCopyObject adds the row of a copy. The event does not name the visibility of the copy, so it is indexed as private.
+func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, copyObject *storagetypes.EventCopyObject) database.SQLStatements {
+	object := &models.Object{
+		BucketName:          copyObject.DstBucketName,
+		ObjectID:            common.BigToHash(copyObject.DstObjectId.BigInt()),
+		ObjectName:          copyObject.DstObjectName,
+		Creator:             common.HexToAddress(copyObject.Operator),
+		Operator:            common.HexToAddress(copyObject.Operator),
+		LocalVirtualGroupId: copyObject.LocalVirtualGroupId,
+		Visibility:          storagetypes.VISIBILITY_TYPE_PRIVATE.String(),
+		Status:              storagetypes.OBJECT_STATUS_CREATED.String(),
 
-	destObject.ObjectID = common.BigToHash(copyObject.DstObjectId.BigInt())
-	destObject.ObjectName = copyObject.DstObjectName
-	destObject.BucketName = copyObject.DstBucketName
-	destObject.Operator = common.HexToAddress(copyObject.Operator)
-	destObject.CreateAt = block.Block.Height
-	destObject.CreateTxHash = txHash
-	destObject.CreateTime = block.Block.Time.UTC().Unix()
-	destObject.UpdateAt = block.Block.Height
-	destObject.UpdateTxHash = txHash
-	destObject.UpdateTime = block.Block.Time.UTC().Unix()
-	destObject.Removed = false
-	if destObject.PayloadSize == 0 {
-		destObject.Status = storagetypes.OBJECT_STATUS_SEALED.String()
-	} else {
-		destObject.Status = storagetypes.OBJECT_STATUS_CREATED.String()
+		CreateAt:     block.Block.Height,
+		CreateTxHash: txHash,
+		CreateTime:   block.Block.Time.UTC().Unix(),
+		UpdateAt:     block.Block.Height,
+		UpdateTxHash: txHash,
+		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
 	var res database.SQLStatements
-	res.Add(m.db.SaveObjectToSQL(ctx, destObject))
-
-	if destObject.PayloadSize == 0 {
-		res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(copyObject.DstObjectId.BigInt()), copyObject.DstBucketName, "+"))
-	}
-
-	return res, nil
+	res.Add(m.db.SaveObjectToSQL(ctx, object))
+	res.Add(m.db.CompleteCopiedObjectToSQL(ctx, object, copyObject.SrcBucketName, common.BigToHash(copyObject.SrcObjectId.BigInt())))
+	return res
 }
 
 func (m *Module) handleDeleteObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteObject *storagetypes.EventDeleteObject) database.SQLStatements {
