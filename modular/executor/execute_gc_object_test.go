@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
@@ -17,7 +19,6 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
-	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
 // gcObjectRun records what a gc object task does. The chain has none of the listed objects.
@@ -26,7 +27,10 @@ type gcObjectRun struct {
 	client *gfspclient.MockGfSpClientAPI
 	// noAnswer is the id of an object for which the chain doesn't answer.
 	noAnswer string
-	// deleted has the prefixes of the deleted pieces.
+	// storeErr is what the piece store returns for the piece key prefix of failPrefix.
+	failPrefix string
+	storeErr   error
+	// deleted has the prefixes of the deleted pieces and the ids of the objects of the deleted integrity metas.
 	deleted []string
 	// reported has the current block and the last deleted object id of each report of the task.
 	reported [][2]uint64
@@ -34,7 +38,6 @@ type gcObjectRun struct {
 
 func newGCObjectRun(t *testing.T) *gcObjectRun {
 	r := &gcObjectRun{e: setup(t)}
-	r.e.spID = 1
 	ctrl := gomock.NewController(t)
 
 	r.client = gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -43,11 +46,6 @@ func newGCObjectRun(t *testing.T) *gcObjectRun {
 		r.reported = append(r.reported, [2]uint64{gcTask.GetCurrentBlockNumber(), gcTask.GetLastDeletedObjectId()})
 		return nil
 	}).AnyTimes()
-	r.client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{
-		BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)},
-	}, nil).AnyTimes()
-	r.client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-		&virtualgrouptypes.GlobalVirtualGroup{}, nil).AnyTimes()
 	r.e.baseApp.SetGfSpClient(r.client)
 
 	chain := consensus.NewMockConsensus(ctrl)
@@ -63,12 +61,18 @@ func newGCObjectRun(t *testing.T) *gcObjectRun {
 	pieceStore := piecestore.NewMockPieceStore(ctrl)
 	pieceStore.EXPECT().DeletePiecesByPrefix(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, prefix string) (uint64, error) {
+			if prefix == r.failPrefix {
+				return 0, r.storeErr
+			}
 			r.deleted = append(r.deleted, prefix)
 			return 0, nil
 		}).AnyTimes()
 	r.e.baseApp.SetPieceStore(pieceStore)
 	db := corespdb.NewMockSPDB(ctrl)
-	db.EXPECT().DeleteObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	db.EXPECT().DeleteObjectIntegrity(gomock.Any(), corespdb.AllRedundancyIndexes).DoAndReturn(func(objectID uint64, _ int32) error {
+		r.deleted = append(r.deleted, fmt.Sprintf("integrity metas of %d", objectID))
+		return nil
+	}).AnyTimes()
 	r.e.baseApp.SetGfSpDB(db)
 	return r
 }
@@ -77,6 +81,11 @@ func newGCObjectRun(t *testing.T) *gcObjectRun {
 func (r *gcObjectRun) list(start, end uint64, objects []*metadatatypes.Object, listedBlock uint64) {
 	r.client.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), start, end, true).
 		Return(objects, listedBlock, nil)
+}
+
+// allOf returns what the task deletes of an object that is gone from the chain.
+func allOf(objectID uint64) []string {
+	return []string{fmt.Sprintf("s%d_", objectID), fmt.Sprintf("e%d_", objectID), fmt.Sprintf("integrity metas of %d", objectID)}
 }
 
 // deletedObject returns an object that was deleted in a block. For an object that was discontinued before, the index
@@ -98,7 +107,7 @@ func TestGCObjectTaskListsUntilTheEndOfItsRange(t *testing.T) {
 	task := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{}, StartBlockNumber: 1, EndBlockNumber: 2000}
 	r.e.HandleGCObjectTask(context.Background(), task)
 
-	assert.Equal(t, []string{"s1_", "s2_"}, r.deleted)
+	assert.Equal(t, slices.Concat(allOf(1), allOf(2)), r.deleted)
 	assert.Equal(t, [][2]uint64{{300, 0}, {1500, 0}, {2001, 0}}, r.reported)
 	assert.NoError(t, task.Error())
 }
@@ -112,7 +121,7 @@ func TestGCObjectTaskGoesOnAfterADiscontinuedObject(t *testing.T) {
 	task := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{}, StartBlockNumber: 1, EndBlockNumber: 2000}
 	r.e.HandleGCObjectTask(context.Background(), task)
 
-	assert.Equal(t, []string{"s1_", "s2_"}, r.deleted)
+	assert.Equal(t, slices.Concat(allOf(1), allOf(2)), r.deleted)
 	assert.Equal(t, [][2]uint64{{300, 0}, {400, 0}, {2001, 0}}, r.reported)
 }
 
@@ -143,15 +152,43 @@ func TestGCObjectTaskRunsAgainAfterAnError(t *testing.T) {
 	r.noAnswer = "3"
 	r.e.HandleGCObjectTask(context.Background(), task)
 	assert.Error(t, task.Error())
-	assert.Equal(t, []string{"s9_", "s12_"}, r.deleted)
+	assert.Equal(t, slices.Concat(allOf(9), allOf(12)), r.deleted)
 
 	r.noAnswer = ""
 	r.e.HandleGCObjectTask(context.Background(), task)
-	assert.Equal(t, []string{"s9_", "s12_", "s9_", "s12_", "s3_"}, r.deleted)
+	assert.Equal(t, slices.Concat(allOf(9), allOf(12), allOf(9), allOf(12), allOf(3)), r.deleted)
 	assert.Equal(t, uint64(2001), task.GetCurrentBlockNumber())
 	for i := 1; i < len(r.reported); i++ {
 		before, now := r.reported[i-1], r.reported[i]
 		assert.False(t, now[0] < before[0] || (now[0] == before[0] && now[1] < before[1]),
 			"report %v is behind report %v", now, before)
 	}
+}
+
+// The task deletes the segments, the EC pieces and the integrity metas of a deleted object without asking the index
+// for the bucket or the virtual group of the object. Both are gone if the object was the last of its bucket or group.
+func TestGCObjectTaskDeletesAllOfAnObject(t *testing.T) {
+	r := newGCObjectRun(t)
+	r.list(1, 10, []*metadatatypes.Object{deletedObject(7, 5, 0)}, 10)
+
+	task := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{}, StartBlockNumber: 1, EndBlockNumber: 10}
+	r.e.HandleGCObjectTask(context.Background(), task)
+
+	assert.Equal(t, []string{"s7_", "e7_", "integrity metas of 7"}, r.deleted)
+	assert.NoError(t, task.Error())
+	assert.Equal(t, uint64(11), task.GetCurrentBlockNumber())
+}
+
+// The range stays open if a piece of an object cannot be deleted, and the integrity metas of that object stay too.
+func TestGCObjectTaskStaysOpenIfADeleteFails(t *testing.T) {
+	r := newGCObjectRun(t)
+	r.list(1, 10, []*metadatatypes.Object{deletedObject(7, 5, 0), deletedObject(8, 6, 0)}, 10)
+	r.failPrefix, r.storeErr = "e8_", errors.New("request timeout")
+
+	task := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{}, StartBlockNumber: 1, EndBlockNumber: 10}
+	r.e.HandleGCObjectTask(context.Background(), task)
+
+	assert.Equal(t, slices.Concat(allOf(7), []string{"s8_"}), r.deleted)
+	assert.ErrorContains(t, task.Error(), "request timeout")
+	assert.Equal(t, uint64(5), task.GetCurrentBlockNumber())
 }

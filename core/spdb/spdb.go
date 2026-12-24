@@ -85,7 +85,7 @@ type SignatureDB interface {
 	GetObjectIntegrity(objectID uint64, redundancyIndex int32) (*IntegrityMeta, error)
 	// SetObjectIntegrity sets(maybe overwrite) integrity hash info to db.
 	SetObjectIntegrity(integrity *IntegrityMeta) error
-	// DeleteObjectIntegrity deletes the integrity hash.
+	// DeleteObjectIntegrity deletes the integrity hash of the redundancy index, or of AllRedundancyIndexes.
 	DeleteObjectIntegrity(objectID uint64, redundancyIndex int32) error
 	// UpdateIntegrityMeta update both piece checksum and integrity
 	UpdateIntegrityMeta(integrity *IntegrityMeta) error

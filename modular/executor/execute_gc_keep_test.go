@@ -170,7 +170,11 @@ func runGCTasks(t *testing.T, c gcCase) []string {
 	db.EXPECT().ListIntegrityMetaByObjectIDRange(gomock.Any(), gomock.Any(), gomock.Any()).Return(integrityMetas, nil).AnyTimes()
 	db.EXPECT().ListReplicatePieceChecksumByObjectIDRange(gomock.Any(), gomock.Any()).Return(pieceMetas, nil).AnyTimes()
 	db.EXPECT().DeleteObjectIntegrity(gomock.Any(), gomock.Any()).DoAndReturn(func(objectID uint64, redundancyIndex int32) error {
-		record("integrity meta %d/%d", objectID, redundancyIndex)
+		if redundancyIndex == corespdb.AllRedundancyIndexes {
+			record("integrity metas of %d", objectID)
+		} else {
+			record("integrity meta %d/%d", objectID, redundancyIndex)
+		}
 		return nil
 	}).AnyTimes()
 	db.EXPECT().DeleteReplicatePieceChecksum(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -286,7 +290,7 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			keptBy: "pieces are deleted by object id, and the chain has the id of the new object",
 			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
 			deleted: gcObject(6, sealed, false), gvg: gcGVG(gcSelf, 3), integrity: []int32{primary},
-			want: []string{"integrity meta 6/-1", "pieces s6_*"},
+			want: []string{"integrity metas of 6", "pieces e6_*", "pieces s6_*"},
 		},
 		{
 			name:     "chain doesn't answer",
@@ -303,12 +307,12 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 		{
 			name:    "object is deleted",
 			deleted: gcObject(gcObjectID, sealed, false), gvg: gcGVG(3, gcSelf), integrity: []int32{2}, pieces: []int32{2},
-			want: []string{"integrity meta 7/2", "piece checksum 7/0/2", "piece e7_s0_p2", "pieces e7_*", "pieces s7_*"},
+			want: []string{"integrity metas of 7", "piece checksum 7/0/2", "piece e7_s0_p2", "pieces e7_*", "pieces s7_*"},
 		},
 		{
 			name:    "object is deleted, and its local virtual group with it",
 			deleted: gcObject(gcObjectID, sealed, false), integrity: []int32{2},
-			want: []string{"integrity meta 7/-1", "pieces s7_*"},
+			want: []string{"integrity metas of 7", "pieces e7_*", "pieces s7_*"},
 		},
 		{
 			name:  "another SP holds the secondary slot",

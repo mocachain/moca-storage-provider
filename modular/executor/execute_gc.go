@@ -242,7 +242,7 @@ func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCO
 		}
 		for _, object := range objects {
 			objectInfo := object.GetObjectInfo()
-			deleted, err := e.gcDeletedObject(ctx, objectInfo)
+			deleted, err := e.gcDeletedObject(ctx, objectInfo.Id.Uint64())
 			if err != nil {
 				return false, err
 			}
@@ -263,16 +263,9 @@ func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCO
 	return true, nil
 }
 
-// gcDeletedObject deletes the pieces and the integrity meta that the SP stores of an object, if the chain no longer
+// gcDeletedObject deletes the pieces and the integrity metas that the SP stores of an object, if the chain no longer
 // has the object. It returns whether it deleted them.
-func (e *ExecuteModular) gcDeletedObject(ctx context.Context, objectInfo *storagetypes.ObjectInfo) (bool, error) {
-	// TODO get sp id from config
-	spID, err := e.getSPID()
-	if err != nil {
-		log.Errorw("failed to get sp id", "error", err)
-		return false, err
-	}
-	objectID := objectInfo.Id.Uint64()
+func (e *ExecuteModular) gcDeletedObject(ctx context.Context, objectID uint64) (bool, error) {
 	if _, err := e.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(objectID)); err == nil {
 		log.CtxInfow(ctx, "skip gc object that still exists on chain", "object_id", objectID)
 		return false, nil
@@ -280,44 +273,17 @@ func (e *ExecuteModular) gcDeletedObject(ctx context.Context, objectInfo *storag
 		log.CtxErrorw(ctx, "failed to confirm object deletion on chain", "object_id", objectID, "error", err)
 		return false, err
 	}
-	segmentPieceKeyPrefix := fmt.Sprintf("s%d_", objectID)
-	deletedSize, deleteErr := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, segmentPieceKeyPrefix)
-	log.CtxDebugw(ctx, "delete the primary sp pieces", "object_info", objectInfo,
-		"piece_key_prefix", segmentPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-	bucketInfo, err := e.baseApp.GfSpClient().GetBucketInfoByBucketName(ctx, objectInfo.BucketName)
-	if err == nil && bucketInfo == nil {
-		err = errors.New("no such bucket in metadata")
-	}
-	if err != nil {
-		log.Errorw("failed to get bucket by bucket name", "bucket_name", objectInfo.BucketName, "error", err)
-		return false, err
-	}
-	gvg, err := e.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.BucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
-	if err != nil {
-		log.Errorw("failed to get global virtual group", "error", err)
-		return false, err
-	}
-
-	var redundancyIndex int32 = -1
-	// since in GC the object will be completely deleted, simply find all pieces with the piece key prefix and remove them
-	ECPieceKeyPrefix := fmt.Sprintf("e%d_", objectID)
-	if len(gvg.GetSecondarySpIds()) != 0 {
-		for rIdx, sspId := range gvg.GetSecondarySpIds() {
-			if spID == sspId {
-				redundancyIndex = int32(rIdx)
-				// ignore this delete api error, TODO: refine gc workflow by enrich metadata index.
-				deletedSize, deleteErr = e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, ECPieceKeyPrefix)
-				log.CtxDebugw(ctx, "delete the secondary sp pieces by prefix",
-					"object_info", objectInfo, "piece_key_prefix", ECPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-			}
+	for _, prefix := range []string{fmt.Sprintf("s%d_", objectID), fmt.Sprintf("e%d_", objectID)} {
+		deletedSize, err := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, prefix)
+		log.CtxDebugw(ctx, "delete the pieces of a deleted object", "piece_key_prefix", prefix, "deleted_size", deletedSize, "error", err)
+		if err != nil {
+			return false, err
 		}
-	} else {
-		log.CtxErrorw(ctx, "skip gc ec pieces because the secondary sp list is empty", "object_id", objectID)
 	}
-
-	// ignore this delete api error, TODO: refine gc workflow by enrich metadata index
-	deleteErr = e.baseApp.GfSpDB().DeleteObjectIntegrity(objectID, redundancyIndex)
-	log.CtxDebugw(ctx, "delete the object integrity meta", "object_info", objectInfo, "error", deleteErr)
+	if err := e.baseApp.GfSpDB().DeleteObjectIntegrity(objectID, corespdb.AllRedundancyIndexes); err != nil {
+		log.CtxErrorw(ctx, "failed to delete the integrity metas of a deleted object", "object_id", objectID, "error", err)
+		return false, err
+	}
 	return true, nil
 }
 

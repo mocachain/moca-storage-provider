@@ -715,145 +715,8 @@ func TestExecuteModular_HandleGCObjectTask(t *testing.T) {
 				client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil)
 				e.baseApp.SetGfSpClient(client)
 				chain := consensus.NewMockConsensus(ctrl)
-				chain.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil)
 				chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(objectInfo, nil)
 				e.baseApp.SetConsensus(chain)
-				return e
-			},
-		},
-		{
-			name: "failed to get bucket by bucket name",
-			task: &gfsptask.GfSpGCObjectTask{
-				Task:               &gfsptask.GfSpTask{},
-				CurrentBlockNumber: 0,
-			},
-			fn: func() *ExecuteModular {
-				e := setup(t)
-				ctrl := gomock.NewController(t)
-				m := gfspclient.NewMockGfSpClientAPI(ctrl)
-				waitingGCObjects := []*metadatatypes.Object{
-					{
-						ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)},
-					},
-				}
-				m.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-					gomock.Any()).Return(waitingGCObjects, uint64(0), nil).Times(1)
-				m.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-				m.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
-				e.baseApp.SetGfSpClient(m)
-
-				m1 := consensus.NewMockConsensus(ctrl)
-				m1.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
-				m1.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(nil, errors.New("No such object")).Times(1)
-				e.baseApp.SetConsensus(m1)
-
-				m2 := piecestore.NewMockPieceOp(ctrl)
-				e.baseApp.SetPieceOp(m2)
-
-				m3 := piecestore.NewMockPieceStore(ctrl)
-				m3.EXPECT().DeletePiecesByPrefix(gomock.Any(), gomock.Any()).Return(uint64(0), nil).Times(1)
-				e.baseApp.SetPieceStore(m3)
-				return e
-			},
-		},
-		{
-			name: "failed to get global virtual group",
-			task: &gfsptask.GfSpGCObjectTask{
-				Task:               &gfsptask.GfSpTask{},
-				CurrentBlockNumber: 0,
-			},
-			fn: func() *ExecuteModular {
-				e := setup(t)
-				ctrl := gomock.NewController(t)
-				m := gfspclient.NewMockGfSpClientAPI(ctrl)
-				waitingGCObjects := []*metadatatypes.Object{
-					{
-						ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)},
-					},
-				}
-				m.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-					gomock.Any()).Return(waitingGCObjects, uint64(0), nil).Times(1)
-				m.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-				m.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{
-					BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)},
-				}, nil).Times(1)
-				m.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
-				e.baseApp.SetGfSpClient(m)
-
-				m1 := consensus.NewMockConsensus(ctrl)
-				m1.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
-				m1.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(nil, errors.New("No such object")).Times(1)
-				e.baseApp.SetConsensus(m1)
-
-				m2 := piecestore.NewMockPieceOp(ctrl)
-				e.baseApp.SetPieceOp(m2)
-
-				m3 := piecestore.NewMockPieceStore(ctrl)
-				m3.EXPECT().DeletePiecesByPrefix(gomock.Any(), gomock.Any()).Return(uint64(0), nil).Times(1)
-				e.baseApp.SetPieceStore(m3)
-				return e
-			},
-		},
-		{
-			name: "failed to get sp id",
-			task: &gfsptask.GfSpGCObjectTask{
-				Task:               &gfsptask.GfSpTask{},
-				CurrentBlockNumber: 0,
-			},
-			fn: func() *ExecuteModular {
-				e := setup(t)
-				ctrl := gomock.NewController(t)
-				m := gfspclient.NewMockGfSpClientAPI(ctrl)
-				waitingGCObjects := []*metadatatypes.Object{
-					{
-						ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)},
-					},
-				}
-				m.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-					gomock.Any()).Return(waitingGCObjects, uint64(0), nil).Times(1)
-				m.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-				e.baseApp.SetGfSpClient(m)
-
-				m1 := consensus.NewMockConsensus(ctrl)
-				m1.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
-				e.baseApp.SetConsensus(m1)
-
-				return e
-			},
-		},
-		{
-			name: "skips ec deletion when secondary list is empty",
-			task: &gfsptask.GfSpGCObjectTask{
-				Task:               &gfsptask.GfSpTask{},
-				CurrentBlockNumber: 0,
-			},
-			fn: func() *ExecuteModular {
-				e := setup(t)
-				ctrl := gomock.NewController(t)
-				objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)}
-				client := gfspclient.NewMockGfSpClientAPI(ctrl)
-				client.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-					gomock.Any()).Return([]*metadatatypes.Object{{ObjectInfo: objectInfo}}, uint64(0), nil).Times(1)
-				client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).Times(2)
-				client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{
-					BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)},
-				}, nil).Times(1)
-				client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&virtual_types.GlobalVirtualGroup{}, nil).Times(1)
-				e.baseApp.SetGfSpClient(client)
-
-				chain := consensus.NewMockConsensus(ctrl)
-				chain.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
-				chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(nil, errors.New("No such object")).Times(1)
-				e.baseApp.SetConsensus(chain)
-
-				pieceStore := piecestore.NewMockPieceStore(ctrl)
-				pieceStore.EXPECT().DeletePiecesByPrefix(gomock.Any(), "s1_").Return(uint64(0), nil).Times(1)
-				e.baseApp.SetPieceStore(pieceStore)
-
-				db := corespdb.NewMockSPDB(ctrl)
-				db.EXPECT().DeleteObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).Times(1)
-				e.baseApp.SetGfSpDB(db)
 				return e
 			},
 		},
@@ -875,16 +738,9 @@ func TestExecuteModular_HandleGCObjectTask(t *testing.T) {
 				m.EXPECT().ListDeletedObjectsByBlockNumberRange(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
 					gomock.Any()).Return(waitingGCObjects, uint64(0), nil).AnyTimes()
 				m.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-				m.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{
-					BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)},
-				}, nil).Times(1)
-				m.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroup{
-					SecondarySpIds: []uint32{1},
-				}, nil).Times(1)
 				e.baseApp.SetGfSpClient(m)
 
 				m1 := consensus.NewMockConsensus(ctrl)
-				m1.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
 				m1.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(nil, errors.New("No such object")).Times(1)
 				e.baseApp.SetConsensus(m1)
 
