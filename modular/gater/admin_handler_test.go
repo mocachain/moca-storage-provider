@@ -1803,14 +1803,13 @@ func TestGateModular_getRecoverDataHandler(t *testing.T) {
 	}
 }
 
-func TestAdmin_handler_checkReplicatePermission(t *testing.T) {
+func TestAdmin_handler_useChainObject(t *testing.T) {
 	cases := []struct {
-		name          string
-		fn            func() *GateModular
-		task          gfsptask.GfSpReceivePieceTask
-		signatureAddr string
-		wantedIsErr   bool
-		wantedErrStr  string
+		name         string
+		fn           func() *GateModular
+		task         gfsptask.GfSpReceivePieceTask
+		wantedIsErr  bool
+		wantedErrStr string
 	}{
 		{
 			name: "check replicate permission query object request all failed",
@@ -1868,7 +1867,7 @@ func TestAdmin_handler_checkReplicatePermission(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.fn().checkReplicatePermission(context.TODO(), tt.task, tt.signatureAddr)
+			err := tt.fn().useChainObject(context.TODO(), &tt.task)
 			if tt.wantedIsErr {
 				assert.Contains(t, err.Error(), tt.wantedErrStr)
 			} else {
