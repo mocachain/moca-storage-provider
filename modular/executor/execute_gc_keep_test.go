@@ -44,8 +44,11 @@ type gcCase struct {
 
 	bucketStatus storagetypes.BucketStatus
 	gvg          *virtualgrouptypes.GlobalVirtualGroup // the gvg of the object, on the chain and in the index
+	chainGVG     *virtualgrouptypes.GlobalVirtualGroup // the gvg on the chain, nil: the same as in the index
+	migrating    bool                                  // the chain has the bucket as migrating, the index doesn't yet
 	swapIn       *virtualgrouptypes.SwapInInfo         // the swap-in of the gvg or its family on the chain, nil: none
 	migrated     bool                                  // the gc task of a migrated bucket runs too
+	recovery     *corespdb.RecoverGVGStats             // the progress record of a recovery of the gvg, nil: none
 
 	integrity []int32 // the redundancy indexes of the integrity metas of the object
 	pieces    []int32 // the redundancy indexes of the piece checksums of the object
@@ -137,7 +140,26 @@ func runGCTasks(t *testing.T, c gcCase) []string {
 			}
 			return c.swapIn, nil
 		}).AnyTimes()
-	chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(c.gvg, c.chainErr).AnyTimes()
+	chainBucket := *bucketInfo
+	if c.migrating {
+		chainBucket.BucketStatus = storagetypes.BUCKET_STATUS_MIGRATING
+	}
+	chain.EXPECT().QueryBucketInfo(gomock.Any(), mockBucketName).Return(&chainBucket, c.chainErr).AnyTimes()
+	chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), mockBucketName, mockObjectName).DoAndReturn(
+		func(context.Context, string, string) (*storagetypes.ObjectInfo, *virtualgrouptypes.GlobalVirtualGroup, error) {
+			switch {
+			case c.chainErr != nil:
+				return nil, nil, c.chainErr
+			case c.chain == nil:
+				return nil, nil, noSuchObject
+			case c.chain.ObjectStatus != storagetypes.OBJECT_STATUS_SEALED:
+				return c.chain, nil, nil
+			case c.chainGVG != nil:
+				return c.chain, c.chainGVG, nil
+			default:
+				return c.chain, c.gvg, nil
+			}
+		}).AnyTimes()
 	chain.EXPECT().QueryBucketInfoById(gomock.Any(), gcBucketID).Return(bucketInfo, c.chainErr).AnyTimes()
 	chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 		VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},
@@ -182,7 +204,12 @@ func runGCTasks(t *testing.T, c gcCase) []string {
 			record("piece checksum %d/%d/%d", objectID, segmentIndex, redundancyIndex)
 			return nil
 		}).AnyTimes()
-	db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetRecoverGVGStats(gomock.Any()).DoAndReturn(func(uint32) (*corespdb.RecoverGVGStats, error) {
+		if c.recovery == nil {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return c.recovery, nil
+	}).AnyTimes()
 	e.baseApp.SetGfSpDB(db)
 
 	ctx := context.Background()
@@ -208,6 +235,9 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 		sealed  = storagetypes.OBJECT_STATUS_SEALED
 		primary = piecestore.PrimarySPRedundancyIndex
 	)
+	// a sealed update of the object, which is in another local virtual group
+	updated := gcObject(gcObjectID, sealed, false)
+	updated.Version, updated.LocalVirtualGroupId = 1, 4
 	cases := []gcCase{
 		{
 			name:   "upload in progress",
@@ -234,9 +264,32 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 		},
 		{
 			name:   "update pending, the new version arrives for another slot",
-			keptBy: "the object is being updated",
-			chain:  gcObject(gcObjectID, sealed, true), index: gcObject(gcObjectID, sealed, true),
+			keptBy: "the chain has the object as being updated; the index does not",
+			chain:  gcObject(gcObjectID, sealed, true), index: gcObject(gcObjectID, sealed, false),
 			gvg: gcGVG(gcOtherSP, gcSelf), integrity: []int32{2}, pieces: []int32{4},
+		},
+		{
+			name:   "update pending, this SP holds no slot of the sealed version",
+			keptBy: "the chain has the object as being updated; the index does not",
+			chain:  gcObject(gcObjectID, sealed, true), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, gcOtherSP), pieces: []int32{2},
+		},
+		{
+			name:   "update pending, the index does not have the object",
+			keptBy: "the chain has the object as being updated",
+			chain:  gcObject(gcObjectID, sealed, true), gvg: gcGVG(gcOtherSP, gcOtherSP), pieces: []int32{2},
+		},
+		{
+			name:   "update sealed into another gvg, the index does not have the seal yet",
+			keptBy: "the chain has another version than the index",
+			chain:  updated, index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, gcOtherSP), integrity: []int32{2}, pieces: []int32{2},
+		},
+		{
+			name:   "update sealed into another gvg, the chain node is behind the seal",
+			keptBy: "the chain has another version than the index",
+			chain:  gcObject(gcObjectID, sealed, false), index: updated,
+			gvg: gcGVG(gcOtherSP, gcOtherSP), integrity: []int32{2}, pieces: []int32{2},
 		},
 		{
 			name:   "bucket is migrating away from this SP",
@@ -251,6 +304,36 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
 			bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, gvg: gcGVG(gcOtherSP, gcOtherSP),
 			integrity: []int32{primary}, pieces: []int32{primary, 2},
+		},
+		{
+			name:   "bucket is migrating to this SP, the index does not have it yet",
+			keptBy: "the chain has the bucket as migrating",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false), migrating: true,
+			gvg: gcGVG(gcOtherSP, gcOtherSP), integrity: []int32{primary, 2}, pieces: []int32{2},
+		},
+		{
+			name:   "bucket is migrating to this SP, the index has neither the migration nor the object yet",
+			keptBy: "the chain has the bucket as migrating",
+			chain:  gcObject(gcObjectID, sealed, false), migrating: true,
+			gvg: gcGVG(gcOtherSP, gcOtherSP), integrity: []int32{primary, 2}, pieces: []int32{2},
+		},
+		{
+			name:   "bucket has migrated to this SP, the index still has the gvg from before",
+			keptBy: "the chain has the object in a gvg where this SP holds the slot",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, gcOtherSP), chainGVG: gcGVG(gcSelf, 3), migrated: true, integrity: []int32{primary},
+		},
+		{
+			name:   "bucket has migrated and this SP got a secondary slot, the index still has the gvg from before",
+			keptBy: "the chain has the object in a gvg where this SP holds the slot",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcSelf, gcOtherSP), chainGVG: gcGVG(gcOtherSP, gcSelf), integrity: []int32{2}, pieces: []int32{2},
+		},
+		{
+			name:   "object is created again under the same name, the index still has the one before",
+			keptBy: "the chain has another object under this name",
+			chain:  gcObject(8, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, gcOtherSP), integrity: []int32{2},
 		},
 		{
 			name:   "swap-in of a secondary slot to this SP is pending",
@@ -272,6 +355,13 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
 			gvg: gcGVG(3, gcSelf), swapIn: &virtualgrouptypes.SwapInInfo{SuccessorSpId: gcOtherSP, TargetSpId: gcSelf},
 			integrity: []int32{2},
+		},
+		{
+			name:   "recovery of a slot that this SP has no reservation for",
+			keptBy: "this SP has a progress record of the slot",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(3, gcOtherSP), recovery: &corespdb.RecoverGVGStats{RedundancyIndex: 2},
+			integrity: []int32{2}, pieces: []int32{2},
 		},
 		{
 			name:   "recovery of a piece of this SP",
@@ -324,6 +414,24 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			name:  "bucket has migrated to another SP",
 			chain: gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
 			gvg: gcGVG(gcOtherSP, 3), migrated: true, integrity: []int32{primary},
+			want: []string{"integrity meta 7/-1", "piece s7_s0", "piece s7_s1"},
+		},
+		{
+			name:  "bucket has migrated to another SP, where the object is being updated",
+			chain: gcObject(gcObjectID, sealed, true), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, 3), migrated: true, pieces: []int32{2},
+			want: []string{"integrity meta 7/-1", "piece s7_s0"},
+		},
+		{
+			name:  "bucket has migrated to another SP, where the object got another version",
+			chain: updated, index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, 3), migrated: true, pieces: []int32{2},
+			want: []string{"integrity meta 7/-1", "piece s7_s0"},
+		},
+		{
+			name:  "another SP holds the primary slot, and this SP gets a piece of an update for a secondary one",
+			chain: gcObject(gcObjectID, sealed, true), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, 3), integrity: []int32{primary, 2}, pieces: []int32{4},
 			want: []string{"integrity meta 7/-1", "piece s7_s0", "piece s7_s1"},
 		},
 	}

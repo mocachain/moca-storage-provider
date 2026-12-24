@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
@@ -35,6 +36,11 @@ func TestGCBucketMigrationTaskListsEachGroupFromItsFirstObject(t *testing.T) {
 		{Id: 21, FamilyId: gcFamilyID, PrimarySpId: gcOtherSP},
 	}
 	objectsOfGroup := map[uint32][]uint64{20: {50}, 21: {7}}
+	object := func(id uint64) *storagetypes.ObjectInfo {
+		info := gcObject(id, storagetypes.OBJECT_STATUS_SEALED, false)
+		info.ObjectName = fmt.Sprint(id)
+		return info
+	}
 	bucketInfo := &storagetypes.BucketInfo{Id: sdkmath.NewUint(gcBucketID), GlobalVirtualGroupFamilyId: gcFamilyID}
 
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -46,7 +52,7 @@ func TestGCBucketMigrationTaskListsEachGroupFromItsFirstObject(t *testing.T) {
 			for _, id := range objectsOfGroup[gvgID] {
 				if id > startAfter {
 					objects = append(objects, &metadatatypes.ObjectDetails{Object: &metadatatypes.Object{
-						ObjectInfo: gcObject(id, storagetypes.OBJECT_STATUS_SEALED, false),
+						ObjectInfo: object(id),
 					}})
 				}
 			}
@@ -59,7 +65,9 @@ func TestGCBucketMigrationTaskListsEachGroupFromItsFirstObject(t *testing.T) {
 
 	chain := consensus.NewMockConsensus(ctrl)
 	chain.EXPECT().QueryBucketInfoById(gomock.Any(), gcBucketID).Return(bucketInfo, nil)
-	chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(groups[0], nil).AnyTimes()
+	chain.EXPECT().QueryBucketInfo(gomock.Any(), mockBucketName).Return(bucketInfo, nil).AnyTimes()
+	chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), mockBucketName, "50").Return(object(50), groups[0], nil)
+	chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), mockBucketName, "7").Return(object(7), groups[1], nil)
 	chain.EXPECT().QuerySwapInInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, errors.New("swap in info not exist")).AnyTimes()
 	chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 		VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},

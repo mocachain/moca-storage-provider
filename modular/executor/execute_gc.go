@@ -24,6 +24,9 @@ import (
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
+// errBucketMigrating says that nobody can tell yet which SP holds a slot, because the bucket of the object is migrating.
+var errBucketMigrating = errors.New("the bucket is migrating")
+
 type GCWorker struct {
 	e *ExecuteModular
 }
@@ -107,20 +110,32 @@ func (gc *GCWorker) deletePieceAndPieceChecksum(ctx context.Context, piece *spdb
 	return nil
 }
 
-// isAllowGCCheck
-func (gc *GCWorker) isAllowGCCheck(objectInfo *storagetypes.ObjectInfo, bucketInfo *metadatatypes.Bucket) bool {
-	// the object is not in a sealed status
-	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED {
-		log.Infow("the object isn't sealed, do not need to gc check")
-		return false
+// gvgOnChain returns the gvg that the chain has for the object of the index. It returns nil if a piece of the slot may
+// still be needed: the chain doesn't have the object, the object is not sealed, or the slot is a secondary one and the
+// object is being updated or has another version. All versions of an object have the same primary SP, the one of the
+// bucket's family. It returns errBucketMigrating while the bucket is migrating.
+func (gc *GCWorker) gvgOnChain(ctx context.Context, indexed *storagetypes.ObjectInfo, redundancyIndex int32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
+	// the bucket comes first: a migration that ends between the two queries has moved the object by the second one
+	bucketInfo, err := gc.e.baseApp.Consensus().QueryBucketInfo(ctx, indexed.GetBucketName())
+	if err != nil {
+		return nil, err
 	}
-	// the bucket is in the process of migration
-	if bucketInfo.GetBucketInfo().GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
-		log.Infow("bucket is migrating, do not need to gc check")
-		return false
+	objectInfo, gvg, err := gc.e.baseApp.Consensus().QueryObjectInfoAndGVG(ctx, indexed.GetBucketName(), indexed.GetObjectName())
+	if err != nil {
+		if strings.Contains(err.Error(), "No such object") { // the gc of deleted objects deletes the pieces
+			return nil, nil
+		}
+		return nil, err
 	}
-	log.Debugw("the object is sealed and the bucket is not migrating, the object can gc", "object", objectInfo, "bucket", bucketInfo)
-	return true
+	if bucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
+		return nil, errBucketMigrating
+	}
+	otherVersion := objectInfo.GetIsUpdating() || objectInfo.GetVersion() != indexed.GetVersion()
+	if !objectInfo.Id.Equal(indexed.Id) || (otherVersion && redundancyIndex != piecestore.PrimarySPRedundancyIndex) {
+		log.CtxInfow(ctx, "keep the piece, the chain has the object in another state", "indexed", indexed, "on_chain", objectInfo)
+		return nil, nil
+	}
+	return gvg, nil
 }
 
 func (gc *GCWorker) getGvgAndSpId(ctx context.Context, objectInfo *storagetypes.ObjectInfo) (*metadatatypes.Bucket, *virtualgrouptypes.GlobalVirtualGroup, uint32, error) {
@@ -147,7 +162,9 @@ func (gc *GCWorker) getGvgAndSpId(ctx context.Context, objectInfo *storagetypes.
 	return bucketInfo, gvg, spID, nil
 }
 
-// checkGVGMatchSP only return ErrInvalidRedundancyIndex means the piece was dislocation
+// checkGVGMatchSP returns ErrInvalidRedundancyIndex if another SP holds the slot that the pieces of the object are
+// for, so this SP doesn't need them. The index only selects the objects to look at, the chain decides. Another error
+// means that nothing is decided yet.
 func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetypes.ObjectInfo, redundancyIndex int32) error {
 	bucketInfo, gvg, spID, err := gc.getGvgAndSpId(ctx, objectInfo)
 	if err != nil || bucketInfo == nil || gvg == nil {
@@ -155,21 +172,24 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 		return err
 	}
 
-	if !gc.isAllowGCCheck(objectInfo, bucketInfo) {
+	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED {
 		return nil
+	}
+	if bucketInfo.GetBucketInfo().GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
+		return errBucketMigrating
 	}
 
 	if slotHolder(gvg, redundancyIndex) == spID {
 		return nil
 	}
-	chainGVG, err := gc.e.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvg.GetId())
+	chainGVG, err := gc.gvgOnChain(ctx, objectInfo, redundancyIndex)
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to query gvg from chain", "gvg", gvg, "error", err)
+		log.CtxErrorw(ctx, "failed to get the gvg of the object from chain", "object", objectInfo, "error", err)
 		return err
 	}
 	holder := slotHolder(chainGVG, redundancyIndex)
 	if holder == 0 || holder == spID {
-		log.CtxInfow(ctx, "keep the piece, the local gvg differs from the chain or the slot is unknown",
+		log.CtxInfow(ctx, "keep the piece, the chain has no other holder of the slot",
 			"redundancy_index", redundancyIndex, "gvg", gvg, "chain_gvg", chainGVG)
 		return nil
 	}
