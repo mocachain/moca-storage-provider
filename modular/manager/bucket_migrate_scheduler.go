@@ -582,91 +582,61 @@ func (s *BucketMigrateScheduler) getMigratedBytesSize(bucketID uint64) (uint64, 
 	return migratedBytes, nil
 }
 
-func (s *BucketMigrateScheduler) doneMigrateBucket(bucketID uint64) error {
+// endAttempt ends the migration of a bucket to this sp and drops its plan. ended is the state that says how it ended:
+//   - WAIT_COMPLETE_TX_EVENT_DONE: the chain completed it, and the source sp is told,
+//   - WAIT_REJECT_TX_EVENT_DONE or WAIT_CANCEL_TX_EVENT_DONE: it was rejected or cancelled, and the copied pieces are
+//     cleaned up,
+//   - MIGRATION_FINISHED: the bucket was deleted.
+func (s *BucketMigrateScheduler) endAttempt(bucketID uint64, ended storetypes.BucketMigrationState) error {
 	executePlan, err := s.getExecutePlanByBucketID(bucketID)
-	// 1) Received the CompleteEvents event for the first time.
-	// 2) Subsequently received the CompleteEvents event.
 	if err != nil {
-		log.Errorw("bucket migrate schedule received EventCompleteMigrationBucket, the event may already finished", "bucket_id", bucketID)
+		log.Errorw("failed to end the bucket migration, it may have ended already", "bucket_id", bucketID, "error", err)
 		return err
 	}
+	baseApp := s.manager.baseApp
 
-	// notify src sp to gc
-	postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID, Finished: true}
-	if err = executePlan.manager.bucketMigrateScheduler.PostMigrateBucket(postMsg, executePlan.srcSP); err != nil {
-		log.Errorw("failed to post migrate bucket", "msg", postMsg, "error", err)
-	}
-
-	for _, unit := range executePlan.gvgUnitMap {
-		if unit.MigrateStatus != Migrated {
-			log.Errorw("report task may error, unit should be migrated", "unit", unit)
+	switch ended {
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE:
+		postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID, Finished: true}
+		if err = s.PostMigrateBucket(postMsg, executePlan.srcSP); err != nil {
+			log.Errorw("failed to post migrate bucket", "msg", postMsg, "error", err)
+		}
+		for _, unit := range executePlan.gvgUnitMap {
+			if unit.MigrateStatus != Migrated {
+				log.Errorw("report task may error, unit should be migrated", "unit", unit)
+			}
+		}
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE,
+		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE:
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, ended); err != nil {
+			return err
+		}
+		for _, unit := range executePlan.gvgUnitMap {
+			s.manager.migrateGVGQueuePopByKey(gfsptask.GfSpMigrateGVGTaskKey(unit.SrcGVG.GetId(), bucketID, piecestore.PrimarySPRedundancyIndex))
 		}
 	}
-	s.deleteExecutePlanByBucketID(bucketID)
-	executePlan.stopSPSchedule()
-	err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID)
-	log.Infow("succeed to done migrate bucket", "bucket_id", bucketID, "error", err)
-
-	return err
-}
-
-func (s *BucketMigrateScheduler) deleteMigrateBucket(bucketID uint64) error {
-	executePlan, err := s.getExecutePlanByBucketID(bucketID)
-	// 1) Received the CompleteEvents event for the first time.
-	// 2) Subsequently received the CompleteEvents event.
-	if err != nil {
-		log.Errorw("bucket migrate schedule received EventCompleteMigrationBucket, the event may already finished", "bucket_id", bucketID)
-		return err
-	}
 
 	s.deleteExecutePlanByBucketID(bucketID)
 	executePlan.stopSPSchedule()
-	err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID)
-	log.Infow("succeed to delete migrate bucket", "bucket_id", bucketID, "error", err)
-
-	return err
-}
-
-func (s *BucketMigrateScheduler) cancelMigrateBucket(bucketID uint64, reject bool) error {
-	var (
-		executePlan *BucketMigrateExecutePlan
-		err         error
-		state       storetypes.BucketMigrationState
-	)
-	ctx := context.Background()
-	if executePlan, err = s.getExecutePlanByBucketID(bucketID); err != nil {
-		log.Errorw("bucket migrate schedule received EventCancelMigrationBucket", "bucket_id", bucketID, "error", err)
-		return err
-	}
-	if reject {
-		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE
-	} else {
-		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE
-	}
-	if err = UpdateBucketMigrationProgress(executePlan.manager.baseApp, bucketID, state); err != nil {
+	if err = baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID); err != nil {
 		return err
 	}
 
-	for _, migrateGVGUnit := range executePlan.gvgUnitMap {
-		key := gfsptask.GfSpMigrateGVGTaskKey(migrateGVGUnit.SrcGVG.GetId(), migrateGVGUnit.BucketID, piecestore.PrimarySPRedundancyIndex)
-		s.manager.migrateGVGQueuePopByKey(key)
+	switch ended {
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE,
+		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE:
+		// this sp deletes what it copied
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING); err != nil {
+			return err
+		}
+		go s.manager.GenerateGCBucketMigrationTask(context.Background(), bucketID)
+	default:
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
+			return err
+		}
 	}
-	s.deleteExecutePlanByBucketID(bucketID)
-
-	executePlan.stopSPSchedule()
-	if err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID); err != nil {
-		return err
-	}
-
-	// if bucket migration failed, gc for dest sp
-	// generate a gc bucket migration task(list objects and delete)
-	if err = UpdateBucketMigrationProgress(executePlan.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING); err != nil {
-		return err
-	}
-	go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
-
-	log.CtxInfow(ctx, "succeed to cancel migration event from memory, the bucket migration will generate a gc task", "bucket_id", bucketID)
-	return err
+	log.Infow("succeed to end the bucket migration", "bucket_id", bucketID, "ended", ended)
+	return nil
 }
 
 func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMigrateBucketEvents) error {
@@ -682,7 +652,7 @@ func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMi
 			return nil
 		}
 		log.Infow("begin to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent)
-		if err = s.cancelMigrateBucket(migrateBucketEvents.CancelEvent.BucketId.Uint64(), false); err != nil {
+		if err = s.endAttempt(migrateBucketEvents.CancelEvent.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE); err != nil {
 			log.Errorw("failed to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent, "error", err)
 		}
 		return nil
@@ -692,7 +662,7 @@ func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMi
 	if migrateBucketEvents.RejectEvent != nil {
 		log.Infow("begin to process reject events", "reject_event", migrateBucketEvents.RejectEvent)
 
-		if err = s.cancelMigrateBucket(migrateBucketEvents.RejectEvent.BucketId.Uint64(), true); err != nil {
+		if err = s.endAttempt(migrateBucketEvents.RejectEvent.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE); err != nil {
 			log.Errorw("failed to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent, "error", err)
 		}
 		return nil
@@ -733,11 +703,8 @@ func (s *BucketMigrateScheduler) confirmCompleteTxEvents(ctx context.Context, ev
 		return
 	}
 	if bucket == nil {
-		if err = s.deleteMigrateBucket(bucketID); err != nil {
+		if err = s.endAttempt(bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
 			log.Errorw("failed to done migrate bucket", "EventMigrationBucket", event, "error", err)
-			return
-		}
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
 			return
 		}
 		log.CtxInfow(ctx, "succeed to remove deleted bucket migrate event", "EventMigrationBucket", event)
@@ -747,11 +714,8 @@ func (s *BucketMigrateScheduler) confirmCompleteTxEvents(ctx context.Context, ev
 		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE); err != nil {
 			return
 		}
-		if err = s.doneMigrateBucket(bucketID); err != nil {
+		if err = s.endAttempt(bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE); err != nil {
 			log.Errorw("failed to done migrate bucket", "EventMigrationBucket", event, "error", err)
-			return
-		}
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
 			return
 		}
 		log.CtxInfow(ctx, "succeed to confirm complete events", "EventMigrationBucket", event)
