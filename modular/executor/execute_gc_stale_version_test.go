@@ -109,6 +109,10 @@ func TestGCStaleVersionObject(t *testing.T) {
 			[]string{"delete piece 0 of SP 2 v1", "delete integrity 2", "set integrity 2 to new", "delete shadow integrity 2 v2"},
 		},
 		{
+			"the version is sealed, primary without integrity meta", primary, object(2, false), nil,
+			[]string{"set integrity -1 to new", "delete shadow integrity -1 v2"},
+		},
+		{
 			"the version is sealed, secondary without integrity meta", 2, object(2, false), []*corespdb.IntegrityMeta{oldPrimary},
 			[]string{"set integrity 2 to new", "delete shadow integrity 2 v2"},
 		},
@@ -120,11 +124,4 @@ func TestGCStaleVersionObject(t *testing.T) {
 			assert.Equal(t, tc.want, changes)
 		})
 	}
-}
-
-func TestGCStaleVersionObject_PrimaryWithoutIntegrityMeta(t *testing.T) {
-	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), Version: 2}
-	changes, err := staleVersionGC(t, piecestore.PrimarySPRedundancyIndex, 2, object)
-	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	assert.Empty(t, changes)
 }

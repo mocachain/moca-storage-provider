@@ -20,6 +20,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	"gorm.io/gorm"
 )
 
 type GCWorker struct {
@@ -717,11 +718,15 @@ func (e *ExecuteModular) promoteShadowVersion(ctx context.Context, task coretask
 	return e.deleteShadowIntegrityMeta(ctx, task)
 }
 
-// staleIntegrityMeta returns the integrity meta of the previous version of the object. A secondary SP gets nil if
-// it has none, as the GCZombie job might have deleted it.
+// staleIntegrityMeta returns the integrity meta of the previous version of the object, or nil if the SP has none:
+// the previous version might have no payload, or the GCZombie job might have deleted the integrity meta.
 func (e *ExecuteModular) staleIntegrityMeta(task coretask.GCStaleVersionObjectTask) (*spdb.IntegrityMeta, error) {
 	if task.GetRedundancyIndex() == piecestore.PrimarySPRedundancyIndex {
-		return e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+		integrityMeta, err := e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return integrityMeta, err
 	}
 	// the SP might have 2 integrityMetas for an objet if SP play as primary and 1 of secondary in GVG
 	integrityMetas, err := e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetObjectId()), int64(task.GetObjectId())+1, true)
