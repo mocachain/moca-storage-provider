@@ -172,11 +172,21 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 		cancelled = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
 		cleaning  = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING)
 		finished  = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)
+		sent      = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE)
 	)
 	bucketID := sdkmath.NewUint(7)
-	confirm := &spdb.MigrateBucketProgressMeta{
-		BucketID: 7, MigrateState: int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE),
+	open := &metadatatypes.ListMigrateBucketEvents{Event: &storagetypes.EventMigrationBucket{BucketId: bucketID, DstPrimarySpId: 1}}
+	cancelEvent := &metadatatypes.ListMigrateBucketEvents{
+		Event: open.Event, CancelEvent: &storagetypes.EventCancelMigrationBucket{BucketId: bucketID},
 	}
+	// confirm runs the step of the subscribe loop that ends what the chain has completed, for a block whose events are
+	// listed, with the migration saved in the state saved
+	confirm := func(s *BucketMigrateScheduler, saved int, listed ...*metadatatypes.ListMigrateBucketEvents) {
+		s.manager.baseApp.GfSpDB().(*spdb.MockSPDB).EXPECT().ListBucketMigrationToConfirm([]int{sent, completed}).Return(
+			[]*spdb.MigrateBucketProgressMeta{{BucketID: 7, MigrateState: saved}}, nil)
+		require.NoError(t, s.confirmCompleted(listed))
+	}
+	found := &metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_MIGRATING}}
 	cases := []struct {
 		name string
 		end  func(s *BucketMigrateScheduler, client *gfspclient.MockGfSpClientAPI)
@@ -184,16 +194,23 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 		saved int
 		// the states that are saved, in order; the saved units are deleted before the last one
 		states []int
-		// the source sp is told that the migration is complete
+		// the source sp is told how the migration ended
 		told bool
 	}{
 		{
 			name: "completed on chain",
 			end: func(s *BucketMigrateScheduler, client *gfspclient.MockGfSpClientAPI) {
-				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(&metadatatypes.Bucket{
-					BucketInfo: &storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_CREATED},
-				}, nil)
-				s.confirmCompleteTxEvents(context.Background(), confirm)
+				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(found, nil)
+				confirm(s, sent)
+			},
+			states: []int{completed, finished},
+			told:   true,
+		},
+		{
+			name: "completed on chain, and the end was cut short before the bucket migrates here again",
+			end: func(s *BucketMigrateScheduler, client *gfspclient.MockGfSpClientAPI) {
+				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(found, nil)
+				confirm(s, completed, open)
 			},
 			states: []int{completed, finished},
 			told:   true,
@@ -202,9 +219,25 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			name: "bucket deleted before the completion is confirmed",
 			end: func(s *BucketMigrateScheduler, client *gfspclient.MockGfSpClientAPI) {
 				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(nil, nil)
-				s.confirmCompleteTxEvents(context.Background(), confirm)
+				confirm(s, sent)
 			},
 			states: []int{finished},
+		},
+		{
+			name: "the completing transaction is sent and the chain has not completed the migration",
+			end: func(s *BucketMigrateScheduler, _ *gfspclient.MockGfSpClientAPI) {
+				confirm(s, sent, open)
+			},
+		},
+		{
+			name: "cancelled although the completing transaction is saved as sent",
+			end: func(s *BucketMigrateScheduler, _ *gfspclient.MockGfSpClientAPI) {
+				confirm(s, sent, cancelEvent)
+				require.NoError(t, s.processEvents(cancelEvent))
+			},
+			saved:  sent,
+			states: []int{cancelled, cleaning},
+			told:   true,
 		},
 		{
 			name: "rejected",
@@ -215,6 +248,7 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			},
 			saved:  running,
 			states: []int{rejected, cleaning},
+			told:   true,
 		},
 		{
 			name: "cancelled",
@@ -225,6 +259,7 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			},
 			saved:  running,
 			states: []int{cancelled, cleaning},
+			told:   true,
 		},
 		{
 			name: "cancelled, and the end was cut short",
@@ -235,6 +270,7 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			},
 			saved:  cancelled,
 			states: []int{cancelled, cleaning},
+			told:   true,
 		},
 		{
 			name: "cancelled, and the end of a rejected migration was cut short",
@@ -245,6 +281,7 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			},
 			saved:  rejected,
 			states: []int{cancelled, cleaning},
+			told:   true,
 		},
 		{
 			name: "cancelled and ended before",
@@ -274,7 +311,9 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 				// the cleanup starts ten seconds later, on its own
 				client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in this test")).AnyTimes()
 
-				s := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+				s := &BucketMigrateScheduler{
+					manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan), settleRounds: make(map[uint64]int),
+				}
 				manager.bucketMigrateScheduler = s
 				srcSP := &sptypes.StorageProvider{Id: 2, Endpoint: "http://src"}
 				plan := newBucketMigrateExecutePlan(manager, 7, s, srcSP)
@@ -288,8 +327,10 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 				}
 				var steps []any
 				if len(c.states) > 0 {
-					steps = append(steps, db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(7)).Return(
-						[]*spdb.MigrateGVGUnitMeta{{GlobalVirtualGroupID: 18, BucketID: 7, SrcSPID: 2, DestSPID: 1}}, nil))
+					steps = append(steps, db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(7)).Return([]*spdb.MigrateGVGUnitMeta{
+						{GlobalVirtualGroupID: 18, BucketID: 7, SrcSPID: 2, DestSPID: 1, MigratedBytesSize: 300},
+						{GlobalVirtualGroupID: 19, BucketID: 7, SrcSPID: 2, DestSPID: 1, MigratedBytesSize: 50},
+					}, nil))
 				}
 				for i, state := range c.states {
 					if i == len(c.states)-1 {
@@ -303,7 +344,12 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 					client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("sig"), nil)
 					client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", gomock.Any()).DoAndReturn(
 						func(_ context.Context, _ string, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
-							require.True(t, msg.GetFinished())
+							if c.states[0] == completed {
+								require.True(t, msg.GetFinished())
+							} else {
+								require.False(t, msg.GetFinished())
+								require.Equal(t, uint64(350), msg.GetMigratedBytesSize())
+							}
 							return gfsptask.GfSpBucketQuotaInfo{}, nil
 						})
 				}
@@ -323,6 +369,69 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 		}
 	}
 }
+
+// A source sp that cannot be told how a migration stopped is told in later rounds of the subscribe loop, with growing
+// gaps. Until it is told, or was tried for the last time, the migration keeps its saved units and is not cleaned up.
+func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
+	const (
+		cancelled = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
+		cleaning  = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING)
+	)
+	cancel := &metadatatypes.ListMigrateBucketEvents{CancelEvent: &storagetypes.EventCancelMigrationBucket{BucketId: sdkmath.NewUint(7)}}
+	srcSP := &sptypes.StorageProvider{Id: 2, Endpoint: "http://src"}
+	down := errors.New("the source sp does not answer")
+	cases := []struct {
+		name string
+		// the rounds before the first one of the test
+		before int
+		// what the source sp answers in each round of the test; a round in which it must not be asked has errNotAsked
+		answers []error
+	}{
+		{name: "told in the round in which it answers", answers: []error{down, down, errNotAsked, nil}},
+		{name: "not asked between the 4th and the 8th round", before: 4, answers: []error{errNotAsked, errNotAsked, errNotAsked, nil}},
+		{name: "tried for the last time", before: settleMaxRounds - 1, answers: []error{down}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+			groups := vgmgr.NewMockVirtualGroupManager(ctrl)
+			manager.virtualGroupManager = groups
+			client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in this test")).AnyTimes()
+			client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("sig"), nil).AnyTimes()
+			groups.EXPECT().QuerySPByID(uint32(2)).Return(srcSP, nil).AnyTimes()
+			db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(cancelled, nil).AnyTimes()
+			db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(7)).Return(
+				[]*spdb.MigrateGVGUnitMeta{{GlobalVirtualGroupID: 18, BucketID: 7, SrcSPID: 2, DestSPID: 1}}, nil).AnyTimes()
+
+			s := &BucketMigrateScheduler{
+				manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan), settleRounds: map[uint64]int{7: c.before},
+			}
+			manager.bucketMigrateScheduler = s
+			for i, answer := range c.answers {
+				last := i == len(c.answers)-1
+				var steps []any
+				steps = append(steps, db.EXPECT().UpdateBucketMigrationProgress(uint64(7), cancelled).Return(nil))
+				if !errors.Is(answer, errNotAsked) {
+					steps = append(steps, client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", gomock.Any()).Return(gfsptask.GfSpBucketQuotaInfo{}, answer))
+				}
+				if last {
+					steps = append(steps, db.EXPECT().DeleteMigrateGVGUnitsByBucketID(uint64(7)).Return(nil),
+						db.EXPECT().UpdateBucketMigrationProgress(uint64(7), cleaning).Return(nil))
+				}
+				gomock.InOrder(steps...)
+				require.NoError(t, s.processEvents(cancel))
+				require.True(t, ctrl.Satisfied(), "round %d", i+1)
+			}
+		})
+	}
+}
+
+var errNotAsked = errors.New("the source sp is not asked in this round")
 
 // A report on a migrate gvg task counts only for the task that the running plan of the bucket has pushed. The report
 // of another task with the same key, which is what the job of an earlier migration of the bucket sends, is refused

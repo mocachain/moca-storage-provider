@@ -716,19 +716,22 @@ func TestSpDBImpl_ListMigrateGVGUnitsByBucketIDSuccess(t *testing.T) {
 		DestSPID:                 7,
 		LastMigratedObjectID:     8,
 		MigrateStatus:            9,
+		MigratedBytesSize:        10,
 	}
 	s, mock := setupDB(t)
 	mock.ExpectQuery("SELECT * FROM `migrate_gvg` WHERE bucket_id = ?").WithArgs(bucketID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"migrate_key", "swap_out_key", "global_virtual_group_id", "dest_global_virtual_group_id",
 			"virtual_group_family_id", "redundancy_index", "bucket_id", "src_sp_id", "dest_sp_id", "last_migrated_object_id", "migrate_status",
+			"migrated_bytes_size",
 		}).
 			AddRow(m.MigrateKey, m.SwapOutKey, m.GlobalVirtualGroupID, m.DestGlobalVirtualGroupID, m.VirtualGroupFamilyID, m.BucketID,
-				m.RedundancyIndex, m.SrcSPID, m.DestSPID, m.LastMigratedObjectID, m.MigrateStatus))
+				m.RedundancyIndex, m.SrcSPID, m.DestSPID, m.LastMigratedObjectID, m.MigrateStatus, m.MigratedBytesSize))
 	result, err := s.ListMigrateGVGUnitsByBucketID(bucketID)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
 	assert.Equal(t, result[0].LastMigratedObjectID, uint64(8))
+	assert.Equal(t, result[0].MigratedBytesSize, uint64(10))
 }
 
 func TestSpDBImpl_ListMigrateGVGUnitsByBucketIDFailure(t *testing.T) {

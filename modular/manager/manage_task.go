@@ -1125,10 +1125,7 @@ func (m *ManageModular) HandleMigrateGVGTask(ctx context.Context, task task.Migr
 		log.CtxErrorw(ctx, "failed to handle migrate gvg due to pointer dangling")
 		return ErrDanglingTask
 	}
-	var (
-		err               error
-		migratedBytesSize uint64
-	)
+	var err error
 
 	if task.GetBucketID() == 0 {
 		if err = m.migrateGVGQueuePopByLimitAndPushAgain(task, true); err != nil {
@@ -1136,20 +1133,8 @@ func (m *ManageModular) HandleMigrateGVGTask(ctx context.Context, task task.Migr
 			return err
 		}
 		err = m.spExitScheduler.UpdateMigrateProgress(task)
-	} else if err = m.bucketMigrateScheduler.UpdateMigrateProgress(task); errors.Is(err, ErrCanceledTask) {
-		log.CtxInfow(ctx, "the reported migrate gvg task is not the task of a running bucket migration", "task", task)
-		//  if cancel migrate bucket, migrated recoup quota
-		if _, planErr := m.bucketMigrateScheduler.getExecutePlanByBucketID(task.GetBucketID()); planErr != nil {
-			if migratedBytesSize, err = m.bucketMigrateScheduler.getMigratedBytesSize(task.GetBucketID()); err != nil {
-				log.CtxErrorw(ctx, "failed to get migrated bytes size", "task", task, "error", err)
-			}
-			postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: task.GetBucketID(), Finished: task.GetFinished(), MigratedBytesSize: migratedBytesSize}
-			log.CtxInfow(ctx, "start to cancel migrate task and send post migrate bucket to src sp", "post_msg", postMsg, "task", task)
-			if err = m.bucketMigrateScheduler.PostMigrateBucket(postMsg, nil); err != nil {
-				log.CtxErrorw(ctx, "failed to post migrate bucket", "msg", postMsg, "error", err)
-			}
-		}
-		return ErrCanceledTask
+	} else {
+		err = m.bucketMigrateScheduler.UpdateMigrateProgress(task)
 	}
 
 	log.CtxInfow(ctx, "succeed to handle migrate gvg task", "task", task, "error", err)

@@ -451,6 +451,7 @@ func (s *SpDBImpl) ListMigrateGVGUnitsByBucketID(bucketID uint64) ([]*spdb.Migra
 			DestSPID:                 queryReturn.DestSPID,
 			LastMigratedObjectID:     queryReturn.LastMigratedObjectID,
 			MigrateStatus:            queryReturn.MigrateStatus,
+			MigratedBytesSize:        queryReturn.MigratedBytesSize,
 		})
 	}
 	return returns, nil
