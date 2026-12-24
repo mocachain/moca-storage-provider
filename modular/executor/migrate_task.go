@@ -413,7 +413,7 @@ func (e *ExecuteModular) sendRequest(ctx context.Context, gvgTask *gfsptask.GfSp
 // 2. compare generated integrity hash to chain integrity hash, if they are equal write to db
 func (e *ExecuteModular) setMigratePiecesMetadata(objectInfo *storagetypes.ObjectInfo, segmentCount uint32, redundancyIdx int32) error {
 	objectID := objectInfo.Id.Uint64()
-	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, segmentCount)
+	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, objectInfo.GetVersion(), segmentCount)
 	if err != nil {
 		log.Errorw("failed to get checksum from db", "object_info", objectInfo, "error", err)
 		return ErrGfSpDBWithDetail("failed to get checksum from db, object_info: " + objectInfo.String() + ",error: " + err.Error())

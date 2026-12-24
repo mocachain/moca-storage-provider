@@ -473,8 +473,9 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksum(objectID uint64, redundancyIdx i
 	return pieceChecksumList, nil
 }
 
-// GetAllReplicatePieceChecksumOptimized gets all replicate piece checksums for a given objectID and redundancyIdx.
-func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {
+// GetAllReplicatePieceChecksumOptimized gets all replicate piece checksums for a given objectID, redundancyIdx and
+// version, in segment order.
+func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error) {
 	var (
 		err            error
 		queryReturns   []PieceHashTable
@@ -494,7 +495,8 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redund
 	}()
 
 	if err = s.db.Model(&PieceHashTable{}).
-		Where("object_id = ? and redundancy_index = ?", objectID, redundancyIdx).
+		Where("object_id = ? and redundancy_index = ? and version = ?", objectID, redundancyIdx, version).
+		Order("segment_index").
 		Limit(int(pieceCount)).
 		Find(&queryReturns).Error; err != nil {
 		return nil, err

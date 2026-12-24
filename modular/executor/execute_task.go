@@ -730,7 +730,7 @@ func (e *ExecuteModular) setPieceMetadata(ctx context.Context, task coretask.Rec
 	segmentCount := e.baseApp.PieceOp().SegmentPieceCount(task.GetObjectInfo().GetPayloadSize(),
 		task.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 
-	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(), segmentCount)
+	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(), version, segmentCount)
 	if err != nil {
 		log.CtxInfow(ctx, "failed to get recover piece checksum", "object_id", objectID,
 			"segment_index", segmentIdx, "error", err)

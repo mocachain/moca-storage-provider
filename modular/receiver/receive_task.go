@@ -107,7 +107,7 @@ func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task ta
 		task.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 	getChecksumsTime := time.Now()
 	pieceChecksums, err := r.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(),
-		task.GetRedundancyIdx(), segmentCount)
+		task.GetRedundancyIdx(), task.GetObjectInfo().GetVersion(), segmentCount)
 	metrics.PerfReceivePieceTimeHistogram.WithLabelValues("receive_piece_server_done_get_checksums_time").Observe(time.Since(getChecksumsTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get checksum from db", "task", task, "error", err)
@@ -117,7 +117,7 @@ func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task ta
 	skipInsertIntegrityMeta := false
 	if len(pieceChecksums) != int(segmentCount) {
 		// Interface idempotent processing. If it already have integrity data, can skip this check
-		integrityMeta, integrityErr := r.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetRedundancyIdx())
+		integrityMeta, integrityErr := r.baseApp.GfSpDB().GetPendingIntegrity(task.GetObjectInfo(), task.GetRedundancyIdx())
 		if integrityMeta != nil && integrityErr == nil {
 			// The checksum is obtained from integrityMeta
 			pieceChecksums = integrityMeta.PieceChecksumList

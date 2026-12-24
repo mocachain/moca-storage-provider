@@ -1227,7 +1227,7 @@ func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controll
 
 	db := corespdb.NewMockSPDB(ctrl)
 	db.EXPECT().SetReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0), gomock.Any(), gomock.Any()).Return(nil).Times(1)
-	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), segmentCount).Return(accumulated, nil).Times(1)
+	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), gomock.Any(), segmentCount).Return(accumulated, nil).Times(1)
 	e.baseApp.SetGfSpDB(db)
 
 	return db, con

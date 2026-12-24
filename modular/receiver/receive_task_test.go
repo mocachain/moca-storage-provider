@@ -218,7 +218,7 @@ func TestHandleDoneReceivePieceTask_GetAllPieceChecksumFailed(t *testing.T) {
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, fmt.Errorf("failed to get all piece checksum")).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, fmt.Errorf("failed to get all piece checksum")).Times(1)
 	_, err := r.HandleDoneReceivePieceTask(context.TODO(), mockTask)
 	assert.NotNil(t, err)
 }
@@ -246,10 +246,34 @@ func TestHandleDoneReceivePieceTask_PieceCountMismatch(t *testing.T) {
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
-	mockSPDB.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+	mockSPDB.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 	_, err := r.HandleDoneReceivePieceTask(context.TODO(), mockTask)
 	assert.NotNil(t, err)
+}
+
+func TestHandleDoneReceivePieceTask_UsesOnlyChecksumsOfTheTaskVersion(t *testing.T) {
+	r := setup(t)
+	ctrl := gomock.NewController(t)
+	q := taskqueue.NewMockTQueueOnStrategy(ctrl)
+	r.receiveQueue = q
+	r.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	q.EXPECT().Push(gomock.Any()).Return(nil)
+	q.EXPECT().PopByKey(gomock.Any()).Return(nil)
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), PayloadSize: 100, Version: 2, IsUpdating: true}
+	task := &gfsptask.GfSpReceivePieceTask{
+		Task:          &gfsptask.GfSpTask{},
+		ObjectInfo:    object,
+		RedundancyIdx: 3,
+		StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16 * 1024 * 1024}},
+	}
+	db := spdb.NewMockSPDB(ctrl)
+	r.baseApp.SetGfSpDB(db)
+	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(100), int32(3), int64(2), uint32(1)).Return(nil, nil)
+	db.EXPECT().GetPendingIntegrity(object, int32(3)).Return(nil, gorm.ErrRecordNotFound)
+
+	_, err := r.HandleDoneReceivePieceTask(context.Background(), task)
+	assert.ErrorIs(t, err, ErrUnfinishedTask)
 }
 
 func TestHandleDoneReceivePieceTask_Integarty_Mismatch(t *testing.T) {
@@ -276,7 +300,7 @@ func TestHandleDoneReceivePieceTask_Integarty_Mismatch(t *testing.T) {
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
 	mockConsensus.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(mockTask.GetObjectInfo(), nil).Times(1)
@@ -311,7 +335,7 @@ func TestHandleDoneReceivePieceTask_RejectsTaskChecksumThatDiffersFromChain(t *t
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	chainChecksums := [][]byte{{4, 5, 6}, []byte("different-chain-integrity")}
 	mockConsensus := consensus.NewMockConsensus(ctrl)
@@ -355,7 +379,7 @@ func TestHandleDoneReceivePieceTask_SignSecondarySealBlsFailed(t *testing.T) {
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
 	mockConsensus.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(mockTask.GetObjectInfo(), nil).Times(1)
@@ -393,7 +417,7 @@ func TestHandleDoneReceivePieceTask_SetObjectIntegrityFailed(t *testing.T) {
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
 	mockSPDB.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(fmt.Errorf("failed to set integrity")).Times(1)
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
@@ -432,7 +456,7 @@ func TestHandleDoneReceivePieceTask_HandleDoneReceivePieceTaskSucceed(t *testing
 	}
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1, 2, 3}}, nil).Times(1)
 	mockSPDB.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	mockSPDB.EXPECT().DeleteAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any()).Return(fmt.Errorf("failed to delete all piece checksum")).Times(1)
 	mockConsensus := consensus.NewMockConsensus(ctrl)
@@ -480,7 +504,7 @@ func TestHandleDoneReceivePieceTask_AgentUploadUsesTaskChecksumsWhenChainHasNone
 	mockTask := newDoneReceiveTask(taskChecksums, true, false)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 	mockSPDB.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	mockSPDB.EXPECT().DeleteAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
@@ -517,7 +541,7 @@ func TestHandleDoneReceivePieceTask_AgentUploadRejectsTaskChecksumThatDoesNotMat
 	mockTask := newDoneReceiveTask(taskChecksums, true, false)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
@@ -548,7 +572,7 @@ func TestHandleDoneReceivePieceTask_RejectsClientUploadWhenChainHasNoChecksums(t
 	mockTask := newDoneReceiveTask(taskChecksums, false, false)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
@@ -578,7 +602,7 @@ func TestHandleDoneReceivePieceTask_RejectsAgentUploadWhenSealedObjectHasNoCheck
 	mockTask := newDoneReceiveTask(taskChecksums, true, false)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
@@ -608,7 +632,7 @@ func TestHandleDoneReceivePieceTask_ChainChecksumsWinOverTaskChecksumsForAgentUp
 	mockTask := newDoneReceiveTask(taskChecksums, true, false)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)
@@ -639,7 +663,7 @@ func TestHandleDoneReceivePieceTask_UpdatingObjectUsesShadowChecksums(t *testing
 	mockTask := newDoneReceiveTask(shadowChecksums, false, true)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 	mockSPDB.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	mockSPDB.EXPECT().DeleteAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
@@ -685,7 +709,7 @@ func TestHandleDoneReceivePieceTask_DelegatedUpdateUsesTaskChecksumsWhenShadowHa
 	mockTask := newDoneReceiveTask(taskChecksums, true, true)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 	mockSPDB.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	mockSPDB.EXPECT().DeleteAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
@@ -741,7 +765,7 @@ func TestHandleDoneReceivePieceTask_RejectsUpdatingObjectWhenShadowRecordMissing
 	mockTask := newDoneReceiveTask(taskChecksums, true, true)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	r.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil).Times(1)
 
 	mockConsensus := consensus.NewMockConsensus(ctrl)
 	r.baseApp.SetConsensus(mockConsensus)

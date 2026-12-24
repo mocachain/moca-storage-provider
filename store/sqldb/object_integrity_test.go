@@ -519,12 +519,12 @@ func TestSpDBImpl_GetAllReplicatePieceChecksumOptimizedSuccess(t *testing.T) {
 		pieceChecksum = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
 	)
 	s, mock := setupDB(t)
-	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? LIMIT 1").
-		WithArgs(objectID, redundancyIdx).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? and version = ? ORDER BY segment_index LIMIT 1").
+		WithArgs(objectID, redundancyIdx, 2).WillReturnRows(sqlmock.NewRows([]string{
 		"object_id", "segment_index",
 		"redundancy_index", "piece_checksum",
 	}).AddRow(objectID, segmentIdx, redundancyIdx, pieceChecksum))
-	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount)
+	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, 2, pieceCount)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
 }
@@ -536,9 +536,9 @@ func TestSpDBImpl_GetAllReplicatePieceChecksumOptimizedFailure(t *testing.T) {
 		pieceCount    = uint32(1)
 	)
 	s, mock := setupDB(t)
-	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? LIMIT 1").
+	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? and version = ? ORDER BY segment_index LIMIT 1").
 		WillReturnError(mockDBInternalError)
-	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount)
+	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, 2, pieceCount)
 	assert.Equal(t, mockDBInternalError, err)
 	assert.Nil(t, result)
 }

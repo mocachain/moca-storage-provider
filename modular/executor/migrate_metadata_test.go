@@ -16,7 +16,7 @@ func TestExecuteModular_setMigratePiecesMetadataWithoutChecksum(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := setup(t)
 			db := spdb.NewMockSPDB(gomock.NewController(t))
-			db.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1}}, nil)
+			db.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1}}, nil)
 			e.baseApp.SetGfSpDB(db)
 			objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), Checksums: checksums}
 			assert.ErrorIs(t, e.setMigratePiecesMetadata(objectInfo, 1, 5), ErrMigratedPieceChecksum)
