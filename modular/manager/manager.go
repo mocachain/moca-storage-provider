@@ -375,21 +375,11 @@ func (m *ManageModular) gcObjectStaleVersionPiece(ctx context.Context) {
 		return
 	}
 	for _, meta := range shadowIntegrityMetas {
-		task := &gfsptask.GfSpGCStaleVersionObjectTask{}
-		task.InitGCStaleVersionObjectTask(m.baseApp.TaskPriority(task),
-			meta.ObjectID,
-			meta.RedundancyIndex,
-			meta.IntegrityChecksum,
-			meta.PieceChecksumList,
-			meta.Version,
-			meta.ObjectSize,
-			m.baseApp.TaskTimeout(task, 0))
-		err = m.gcStaleVersionObjectQueue.Push(task)
-		if err != nil {
+		if err = m.pushGCStaleVersionObjectTask(meta); err != nil {
 			log.CtxErrorw(ctx, "failed to push gc stale version object task task", "error", err)
 			continue
 		}
-		log.CtxDebugw(ctx, "succeed to push gc stale version object task to queue", "task_info", task.Info())
+		log.CtxDebugw(ctx, "succeed to push gc stale version object task to queue", "object_id", meta.ObjectID)
 	}
 }
 

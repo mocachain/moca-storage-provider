@@ -649,169 +649,119 @@ func (e *ExecuteModular) HandleGCStaleVersionObjectTask(ctx context.Context, tas
 }
 
 func (e *ExecuteModular) gcStaleVersionObjectFromShadowIntegrityMeta(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
-	var err error
-	objectID := task.GetObjectId()
-	metaSegmentCount := uint32(len(task.GetPieceChecksumList()))
-
-	gcStaleVersionPieces := func(objectID uint64, segmentCount uint32, version int64, redundancyIndex int32) error {
-		for segIdx := uint32(0); segIdx < segmentCount; segIdx++ {
-			var pieceKey string
-			if task.GetRedundancyIndex() == piecestore.PrimarySPRedundancyIndex {
-				pieceKey = e.baseApp.PieceOp().SegmentPieceKey(objectID, segIdx, version)
-			} else {
-				pieceKey = e.baseApp.PieceOp().ECPieceKey(objectID, segIdx, uint32(redundancyIndex), version)
-			}
-			err = e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to delete the stale sp pieces", "object_id", objectID,
-					"piece_key", pieceKey, "error", err)
-				if strings.Contains(err.Error(), "The specified key does not exist") {
-					continue
-				} else {
-					return err
-				}
-			}
-		}
-		err = e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(objectID, task.GetRedundancyIndex())
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to delete shadow object integrity meta", "object_id", objectID, "error", err)
-			return err
-		}
-		return nil
-	}
-
-	objectInfo, err := e.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(objectID))
+	objectInfo, err := e.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(task.GetObjectId()))
 	if err != nil {
 		log.Errorw("failed to query object info", "object_id", task.GetObjectId(), "error", err)
-
+		// if the object is deleted, can gc the piece according to the shadow integrity meta
 		if strings.Contains(err.Error(), "No such object") {
-			// if the object is deleted, can gc the piece according to the shadow integrity meta
-			err = gcStaleVersionPieces(task.GetObjectId(), metaSegmentCount, task.GetVersion(), task.GetRedundancyIndex())
-			if err != nil {
-				log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
-					"segment_count", metaSegmentCount, "redundancy_index", task.GetRedundancyIndex(), "error", err)
-				return err
-			}
-			return nil
+			return e.gcShadowVersion(ctx, task)
 		}
 		return err
 	}
 
-	if task.GetVersion() < objectInfo.Version {
-		err = gcStaleVersionPieces(task.GetObjectId(), metaSegmentCount, task.GetVersion(), task.GetRedundancyIndex())
-		if err != nil {
-			log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
-				"segment_count", metaSegmentCount, "redundancy_index", task.GetRedundancyIndex(), "error", err)
-			return err
-		}
-	} else if task.GetVersion() == objectInfo.Version {
-		// the shadowIntegrityMeta is stale, the object is experiencing another update
-		if objectInfo.IsUpdating {
-			err = gcStaleVersionPieces(task.GetObjectId(), metaSegmentCount, task.GetVersion(), task.GetRedundancyIndex())
-			if err != nil {
-				log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
-					"segment_count", metaSegmentCount, "redundancy_index", task.GetRedundancyIndex(), "error", err)
-				return err
-			}
-		} else {
-			var staleIntegrityMeta *spdb.IntegrityMeta
-			if task.GetRedundancyIndex() == piecestore.PrimarySPRedundancyIndex {
-				staleIntegrityMeta, err = e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
-				if err != nil {
-					log.Errorw("failed to get object integrity meta", "object_id", task.GetObjectId(), "error", err)
-					return err
-				}
-				for segIdx := uint32(0); segIdx < uint32(len(staleIntegrityMeta.PieceChecksumList)); segIdx++ {
-					pieceKey := e.baseApp.PieceOp().SegmentPieceKey(task.GetObjectId(), segIdx, task.GetVersion()-1)
-					err = e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
-					if err != nil {
-						log.CtxErrorw(ctx, "failed to delete the stale sp pieces", "object_info", objectInfo,
-							"piece_key", pieceKey, "error", err)
-						if strings.Contains(err.Error(), "The specified key does not exist") {
-							continue
-						} else {
-							return err
-						}
-					}
-				}
-			} else {
-				// the SP might have 2 integrityMetas for an objet if SP play as primary and 1 of secondary in GVG
-				staleIntegrityMetas, err := e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(objectID), int64(objectID)+1, true)
-				if err != nil {
-					return err
-				}
-				for _, sim := range staleIntegrityMetas {
-					if sim.RedundancyIndex != piecestore.PrimarySPRedundancyIndex {
-						staleIntegrityMeta = sim
-						break
-					}
-				}
-				// it might be already GC by the GCZombie job
-				if staleIntegrityMeta == nil {
-					integrityMeta := &spdb.IntegrityMeta{
-						ObjectID:          task.GetObjectId(),
-						RedundancyIndex:   task.GetRedundancyIndex(),
-						IntegrityChecksum: task.GetIntegrityChecksum(),
-						PieceChecksumList: task.GetPieceChecksumList(),
-					}
-					err = e.baseApp.GfSpDB().SetObjectIntegrity(integrityMeta)
-					if err != nil {
-						return err
-					}
-					err = e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
-					if err != nil {
-						log.Errorw("failed to delete shadow object integrity meta", "object_id", task.GetObjectId())
-						return err
-					}
-					return nil
-				}
-				for segIdx := uint32(0); segIdx < uint32(len(staleIntegrityMeta.PieceChecksumList)); segIdx++ {
-					pieceKey := e.baseApp.PieceOp().ECPieceKey(task.GetObjectId(), segIdx, uint32(staleIntegrityMeta.RedundancyIndex), task.GetVersion()-1)
-					err = e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
-					if err != nil {
-						log.CtxErrorw(ctx, "failed to delete the stale sp pieces", "object_info", objectInfo,
-							"piece_key", pieceKey, "error", err)
-						// the piece might have been gc the the gcZombiePiece Task if object is deleted and the gcStale tasks are not executed for a while
-						if strings.Contains(err.Error(), "The specified key does not exist") {
-							continue
-						} else {
-							return err
-						}
-					}
-				}
-			}
-			err = e.baseApp.GfSpDB().DeleteObjectIntegrity(objectID, staleIntegrityMeta.RedundancyIndex)
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to delete the object integrity meta", "object_id", objectID, "error", err)
-				return err
-			}
-			integrityMeta := &spdb.IntegrityMeta{
-				ObjectID:          task.GetObjectId(),
-				RedundancyIndex:   task.GetRedundancyIndex(),
-				IntegrityChecksum: task.GetIntegrityChecksum(),
-				PieceChecksumList: task.GetPieceChecksumList(),
-				ObjectSize:        task.GetObjectSize(),
-			}
-			err = e.baseApp.GfSpDB().SetObjectIntegrity(integrityMeta)
-			if err != nil {
-				return err
-			}
-			err = e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
-			if err != nil {
-				log.Errorw("failed to delete shadow object integrity meta", "object_id", task.GetObjectId())
-				return err
-			}
-		}
-	} else {
+	switch {
+	case task.GetVersion() < objectInfo.Version:
+		return e.gcShadowVersion(ctx, task)
+	case task.GetVersion() > objectInfo.Version:
 		// user cancels the update
 		if !objectInfo.IsUpdating {
-			err = gcStaleVersionPieces(task.GetObjectId(), metaSegmentCount, task.GetVersion(), task.GetRedundancyIndex())
-			if err != nil {
-				log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
-					"segment_count", metaSegmentCount, "redundancy_index", task.GetRedundancyIndex(), "error", err)
-				return err
-			}
+			return e.gcShadowVersion(ctx, task)
+		}
+		return nil
+	case objectInfo.IsUpdating:
+		// the shadowIntegrityMeta is stale, the object is experiencing another update
+		return e.gcShadowVersion(ctx, task)
+	default:
+		return e.promoteShadowVersion(ctx, task)
+	}
+}
+
+// gcShadowVersion deletes the pieces of the version of the shadow integrity meta, and the shadow integrity meta.
+func (e *ExecuteModular) gcShadowVersion(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
+	err := e.deleteVersionPieces(ctx, task.GetObjectId(), uint32(len(task.GetPieceChecksumList())), task.GetRedundancyIndex(), task.GetVersion())
+	if err != nil {
+		log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
+			"redundancy_index", task.GetRedundancyIndex(), "error", err)
+		return err
+	}
+	return e.deleteShadowIntegrityMeta(ctx, task)
+}
+
+// promoteShadowVersion deletes the pieces and the integrity meta of the previous version, and makes the shadow
+// integrity meta the integrity meta of the object.
+func (e *ExecuteModular) promoteShadowVersion(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
+	staleIntegrityMeta, err := e.staleIntegrityMeta(task)
+	if err != nil {
+		log.Errorw("failed to get object integrity meta", "object_id", task.GetObjectId(), "error", err)
+		return err
+	}
+	if staleIntegrityMeta != nil {
+		err = e.deleteVersionPieces(ctx, task.GetObjectId(), uint32(len(staleIntegrityMeta.PieceChecksumList)),
+			staleIntegrityMeta.RedundancyIndex, task.GetVersion()-1)
+		if err != nil {
+			return err
+		}
+		err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectId(), staleIntegrityMeta.RedundancyIndex)
+		if err != nil {
+			log.CtxErrorw(ctx, "failed to delete the object integrity meta", "object_id", task.GetObjectId(), "error", err)
+			return err
+		}
+	}
+	err = e.baseApp.GfSpDB().SetObjectIntegrity(&spdb.IntegrityMeta{
+		ObjectID:          task.GetObjectId(),
+		RedundancyIndex:   task.GetRedundancyIndex(),
+		IntegrityChecksum: task.GetIntegrityChecksum(),
+		PieceChecksumList: task.GetPieceChecksumList(),
+		ObjectSize:        task.GetObjectSize(),
+	})
+	if err != nil {
+		return err
+	}
+	return e.deleteShadowIntegrityMeta(ctx, task)
+}
+
+// staleIntegrityMeta returns the integrity meta of the previous version of the object. A secondary SP gets nil if
+// it has none, as the GCZombie job might have deleted it.
+func (e *ExecuteModular) staleIntegrityMeta(task coretask.GCStaleVersionObjectTask) (*spdb.IntegrityMeta, error) {
+	if task.GetRedundancyIndex() == piecestore.PrimarySPRedundancyIndex {
+		return e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+	}
+	// the SP might have 2 integrityMetas for an objet if SP play as primary and 1 of secondary in GVG
+	integrityMetas, err := e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetObjectId()), int64(task.GetObjectId())+1, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, integrityMeta := range integrityMetas {
+		if integrityMeta.RedundancyIndex != piecestore.PrimarySPRedundancyIndex {
+			return integrityMeta, nil
+		}
+	}
+	return nil, nil
+}
+
+// deleteVersionPieces deletes the pieces of a version of the object that the SP stores for the redundancy index.
+func (e *ExecuteModular) deleteVersionPieces(ctx context.Context, objectID uint64, segmentCount uint32, redundancyIndex int32, version int64) error {
+	for segIdx := uint32(0); segIdx < segmentCount; segIdx++ {
+		var pieceKey string
+		if redundancyIndex == piecestore.PrimarySPRedundancyIndex {
+			pieceKey = e.baseApp.PieceOp().SegmentPieceKey(objectID, segIdx, version)
+		} else {
+			pieceKey = e.baseApp.PieceOp().ECPieceKey(objectID, segIdx, uint32(redundancyIndex), version)
+		}
+		err := e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
+		// the piece might have been gc by the gcZombiePiece task
+		if err != nil && !strings.Contains(err.Error(), "The specified key does not exist") {
+			log.CtxErrorw(ctx, "failed to delete the stale sp pieces", "object_id", objectID, "piece_key", pieceKey, "error", err)
+			return err
 		}
 	}
 	return nil
+}
+
+func (e *ExecuteModular) deleteShadowIntegrityMeta(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
+	err := e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to delete shadow object integrity meta", "object_id", task.GetObjectId(), "error", err)
+	}
+	return err
 }

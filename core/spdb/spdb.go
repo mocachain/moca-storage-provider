@@ -6,6 +6,7 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
 // SPDB contains all sp db operations
@@ -85,10 +86,6 @@ type SignatureDB interface {
 	SetObjectIntegrity(integrity *IntegrityMeta) error
 	// DeleteObjectIntegrity deletes the integrity hash.
 	DeleteObjectIntegrity(objectID uint64, redundancyIndex int32) error
-	// UpdateIntegrityChecksum update IntegrityMetaTable's integrity checksum
-	UpdateIntegrityChecksum(integrity *IntegrityMeta) error
-	// UpdatePieceChecksum if the IntegrityMetaTable already exists, it will be appended to the existing PieceChecksumList.
-	UpdatePieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, dataLength uint64) error
 	// UpdateIntegrityMeta update both piece checksum and integrity
 	UpdateIntegrityMeta(integrity *IntegrityMeta) error
 	// ListIntegrityMetaByObjectIDRange list integrity meta in range
@@ -122,16 +119,23 @@ type SignatureDB interface {
 	*/
 	// GetShadowObjectIntegrity gets the shadow object integrity meta info by object id and redundancy index.
 	GetShadowObjectIntegrity(objectID uint64, redundancyIndex int32) (*ShadowIntegrityMeta, error)
-	// SetShadowObjectIntegrity sets(maybe overwrite) shadow integrity hash info to db.
-	SetShadowObjectIntegrity(integrity *ShadowIntegrityMeta) error
 	// DeleteShadowObjectIntegrity deletes the shadow integrity hash.
 	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error
-	// UpdateShadowIntegrityChecksum update ShadowIntegrityMetaTable's integrity checksum
-	UpdateShadowIntegrityChecksum(integrity *ShadowIntegrityMeta) error
-	// UpdateShadowPieceChecksum if the IntegrityMetaTable already exists, it will be appended to the existing PieceChecksumList.
-	UpdateShadowPieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, version int64, dataLength uint64) error
 	// ListShadowIntegrityMeta list Shadow IntegrityMeta records with default limit
 	ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error)
+
+	/*
+	  Pending integrity is the integrity of an upload that is not sealed yet. It is the ShadowObjectIntegrity for an
+	  object that is being updated, and the object integrity otherwise.
+	*/
+	// SetPendingIntegrity sets the integrity meta info of the upload of the object.
+	SetPendingIntegrity(object *storagetypes.ObjectInfo, integrity *IntegrityMeta) error
+	// GetPendingIntegrity gets the integrity meta info of the upload of the object by redundancy index.
+	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
+	// AppendPendingPieceChecksum appends to the PieceChecksumList of the upload of the object, or creates it.
+	AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error
+	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
+	SetPendingIntegrityChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error
 }
 
 // TrafficDB defines a series of traffic interfaces.
