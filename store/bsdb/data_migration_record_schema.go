@@ -1,9 +1,9 @@
 package bsdb
 
 const (
-	ProcessKeyUpdateBucketSize      = "key_update_bucket_size"
-	ProcessKeyUpdateSlashPrefixTree = "key_update_slash_prefix_tree"
-	ProcessKeySyncPolicyStatements  = "key_sync_policy_statements"
+	ProcessKeyUpdateBucketSize     = "key_update_bucket_size"
+	ProcessKeySyncFolderRows       = "key_sync_folder_rows"
+	ProcessKeySyncPolicyStatements = "key_sync_policy_statements"
 )
 
 // DataMigrationRecord stores records of data migration processes.

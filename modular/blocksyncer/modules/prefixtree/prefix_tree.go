@@ -56,14 +56,14 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 			log.Errorw("type assert error", "type", "EventCreateObject", "event", typedEvent)
 			return nil, errors.New("create object event assert error")
 		}
-		return m.createObject(ctx, createObject.BucketName, createObject.ObjectName, common.BigToHash(createObject.ObjectId.BigInt())), nil
+		return m.CreateObject(ctx, createObject.BucketName, createObject.ObjectName, common.BigToHash(createObject.ObjectId.BigInt())), nil
 	case EventCopyObject:
 		copyObject, ok := typedEvent.(*storagetypes.EventCopyObject)
 		if !ok {
 			log.Errorw("type assert error", "type", "EventCopyObject", "event", typedEvent)
 			return nil, errors.New("copy object event assert error")
 		}
-		return m.createObject(ctx, copyObject.DstBucketName, copyObject.DstObjectName, common.BigToHash(copyObject.DstObjectId.BigInt())), nil
+		return m.CreateObject(ctx, copyObject.DstBucketName, copyObject.DstObjectName, common.BigToHash(copyObject.DstObjectId.BigInt())), nil
 	case EventDeleteObject:
 		deleteObject, ok := typedEvent.(*storagetypes.EventDeleteObject)
 		if !ok {
@@ -94,8 +94,8 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	}
 }
 
-// createObject adds the rows of a file and of the folders on its path that do not exist yet.
-func (m *Module) createObject(ctx context.Context, bucketName, objectName string, objectID common.Hash) database.SQLStatements {
+// CreateObject adds the rows of a file and of the folders on its path that do not exist yet.
+func (m *Module) CreateObject(ctx context.Context, bucketName, objectName string, objectID common.Hash) database.SQLStatements {
 	var res database.SQLStatements
 	nodes := pathNodes(bucketName, objectName)
 	nodes[len(nodes)-1].ObjectID = objectID

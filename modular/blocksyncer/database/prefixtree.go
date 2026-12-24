@@ -31,12 +31,3 @@ func (db *DB) DeletePrefixTreeNode(ctx context.Context, node *bsdb.SlashPrefixTr
 	}
 	return fmt.Sprintf(sql, bsdb.GetPrefixesTableName(node.BucketName)), vars
 }
-
-// GetPrefixTreesByBucketAndPathName get prefix tree node by bucket name and path name
-func (db *DB) GetPrefixTreesByBucketAndPathName(ctx context.Context, bucketName, pathName string) ([]*bsdb.SlashPrefixTreeNode, error) {
-	var prefixTreeNode []*bsdb.SlashPrefixTreeNode
-	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("bucket_name = ? AND path_name = ?", bucketName, pathName).Find(&prefixTreeNode).Error
-	return prefixTreeNode, err
-}

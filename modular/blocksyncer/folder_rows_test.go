@@ -1,12 +1,15 @@
 package blocksyncer
 
 import (
+	"context"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/cosmos/gogoproto/proto"
+	"github.com/forbole/juno/v4/parser"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 )
@@ -115,4 +118,31 @@ func TestFolderRowsOfARepeatedBlock(t *testing.T) {
 	require.NoError(t, index.db.Db.Exec("RENAME TABLE epoch_away TO epoch").Error)
 	require.NoError(t, index.Process(uint64(index.height)))
 	require.ElementsMatch(t, []string{"dir a/", "a/x"}, index.folderRows(t, "bucket"))
+}
+
+func TestSyncFolderRows(t *testing.T) {
+	index := newTestIndex(t, strictSQLMode, "bucket", "object", "prefix_tree")
+	index.migrateTables(t)
+	require.NoError(t, index.indexBlock(t,
+		createObject("bucket", "a/b/x", 1), createObject("bucket", "a/y", 2), createObject("bucket", "A/y", 3),
+		createObject("bucket", "c/z", 4), deleteObject("bucket", "c/z", 4),
+	))
+	want := []string{"dir a/", "dir a/b/", "a/b/x", "a/y", "dir A/", "A/y"}
+	require.ElementsMatch(t, want, index.folderRows(t, "bucket"))
+
+	// rows that differ from the objects
+	table := index.db.Db.Table(bsdb.GetPrefixesTableName("bucket")).Session(&gorm.Session{})
+	require.NoError(t, table.Where("path_name IN ('a/', '/')").Delete(&bsdb.SlashPrefixTreeNode{}).Error)
+	require.NoError(t, table.Create([]*bsdb.SlashPrefixTreeNode{
+		{BucketName: "bucket", IsFolder: true, PathName: "/", FullName: "c/", Name: "c/"},
+		{BucketName: "bucket", IsFolder: true, PathName: "c/", FullName: "c/d/", Name: "d/"},
+	}).Error)
+
+	syncer := &BlockSyncerModular{parserCtx: &parser.Context{Database: index.DB}}
+	require.NoError(t, syncer.syncFolderRows(context.Background()))
+	require.ElementsMatch(t, want, index.folderRows(t, "bucket"))
+
+	require.NoError(t, table.Where("full_name = 'a/y'").Delete(&bsdb.SlashPrefixTreeNode{}).Error)
+	require.NoError(t, syncer.syncFolderRows(context.Background()))
+	require.Len(t, index.folderRows(t, "bucket"), len(want)-2, "the step runs once")
 }
