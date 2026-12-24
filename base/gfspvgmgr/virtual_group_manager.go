@@ -274,6 +274,8 @@ func NewVirtualGroupManager(selfOperatorAddress string, chainClient consensus.Co
 		selfOperatorAddress: selfOperatorAddress,
 		chainClient:         chainClient,
 		gfspClient:          gfspClient,
+		spManager:           &spManager{},
+		vgfManager:          &virtualGroupFamilyManager{},
 		freezeSPPool:        NewFreezeSPPool(),
 		healthChecker:       healthChecker,
 		gvgGCMap:            sync.Map{},
@@ -394,8 +396,8 @@ func (vgm *virtualGroupManager) refreshGVGMeta(byChain bool) {
 			}
 			deposited, deleted, err := vgm.monitorGVGUsage(gvg, vgParams, byChain)
 			if err != nil {
+				// the group stays in the list with its present size and stake
 				log.Errorw("failed to monitor global virtual group usage", "gvgID", gvg.Id, "error", err)
-				return
 			}
 			if deleted {
 				continue
@@ -543,14 +545,6 @@ func (vgm *virtualGroupManager) ReleaseAllSP() {
 func (vgm *virtualGroupManager) releaseSPAndGVGLoop() {
 	ticker := time.NewTicker(ReleaseSPJobInterval)
 	for range ticker.C {
-		vgm.mutex.RLock()
-		if vgm.spManager == nil {
-			log.Warnw("failed to init sp manager")
-			vgm.mutex.RUnlock()
-			continue
-		}
-		vgm.mutex.RUnlock()
-
 		vgm.freezeSPPool.ReleaseSP()
 		vgm.mutex.RLock()
 		aliveSP := make([]*sptypes.StorageProvider, 0)

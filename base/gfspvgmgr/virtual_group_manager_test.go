@@ -5,12 +5,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	sdkmath "cosmossdk.io/math"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	corevgmgr "github.com/mocachain/moca-storage-provider/core/vgmgr"
@@ -239,4 +243,81 @@ func TestHealthChecker_IsVGFHealthy1(t *testing.T) {
 		},
 	})
 	assert.Equal(t, res, false)
+}
+
+func TestRefreshGVGMeta_FailedDepositOrRemovalKeepsRefreshing(t *testing.T) {
+	const operator = "0x1000000000000000000000000000000000000001"
+	cases := []struct {
+		name       string
+		storedSize uint64
+		fail       func(*gfspclient.MockGfSpClientAPI)
+	}{
+		{"deposit", 99, func(c *gfspclient.MockGfSpClientAPI) {
+			c.EXPECT().Deposit(gomock.Any(), gomock.Any()).Return("", errors.New("insufficient funds"))
+		}},
+		{"removal of an empty group", 0, func(c *gfspclient.MockGfSpClientAPI) {
+			c.EXPECT().DeleteGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return("", errors.New("insufficient funds"))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			chain := consensus.NewMockConsensus(ctrl)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			chain.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{{Id: 1, OperatorAddress: operator}}, nil)
+			chain.EXPECT().QueryVirtualGroupParams(gomock.Any()).Return(
+				&virtualgrouptypes.Params{DepositDenom: "amoca", GvgStakingPerBytes: sdkmath.OneInt()}, nil)
+			chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return(
+				[]*virtualgrouptypes.GlobalVirtualGroupFamily{{Id: 5, GlobalVirtualGroupIds: []uint32{10, 11}}}, nil)
+			for id, storedSize := range map[uint32]uint64{10: tc.storedSize, 11: 20} {
+				chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), id).Return(
+					&virtualgrouptypes.GlobalVirtualGroup{Id: id, StoredSize: storedSize, TotalDeposit: sdkmath.NewInt(100)}, nil).AnyTimes()
+			}
+			tc.fail(client)
+
+			vgm := &virtualGroupManager{
+				selfOperatorAddress: operator,
+				chainClient:         chain,
+				gfspClient:          client,
+				freezeSPPool:        NewFreezeSPPool(),
+				vgfManager:          &virtualGroupFamilyManager{},
+			}
+			vgm.gvgGCMap.Store(uint32(10), time.Now().Unix()-1)
+			vgm.refreshGVGMeta(true)
+
+			family := vgm.vgfManager.vgfIDToVgf[5]
+			if !assert.NotNil(t, family, "the refreshed list was not saved") || !assert.Len(t, family.GVGMap, 2) {
+				return
+			}
+			assert.Equal(t, tc.storedSize, family.GVGMap[10].UsedStorageSize)
+			assert.Equal(t, uint64(20), family.GVGMap[11].UsedStorageSize)
+			if tc.storedSize > 0 {
+				gvg, err := vgm.PickGlobalVirtualGroup(5, nil)
+				if assert.NoError(t, err) {
+					assert.Equal(t, uint32(11), gvg.ID, "the full group must not be picked")
+				}
+			}
+		})
+	}
+}
+
+func TestVirtualGroupManager_FailedFirstRefresh(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().ListSPs(gomock.Any()).Return(nil, errors.New("node is down")).AnyTimes()
+	chain.EXPECT().QuerySPByID(gomock.Any(), uint32(2)).Return(&sptypes.StorageProvider{Id: 2}, nil)
+	vgm, err := NewVirtualGroupManager("operator", chain, gfspclient.NewMockGfSpClientAPI(ctrl), false)
+	assert.NoError(t, err)
+
+	_, err = vgm.PickVirtualGroupFamily(corevgmgr.NewPickVGFByGVGFilter(nil))
+	assert.ErrorIs(t, err, ErrFailedPickVGF)
+	_, err = vgm.PickGlobalVirtualGroup(5, nil)
+	assert.ErrorIs(t, err, ErrStaledMetadata)
+	_, err = vgm.PickGlobalVirtualGroupForBucketMigrate(nil)
+	assert.ErrorIs(t, err, ErrFailedPickVGF)
+	_, err = vgm.PickSPByFilter(nil)
+	assert.ErrorIs(t, err, ErrFailedPickDestSP)
+	sp, err := vgm.QuerySPByID(2)
+	assert.NoError(t, err)
+	assert.Equal(t, uint32(2), sp.GetId())
 }
