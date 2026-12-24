@@ -374,7 +374,6 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 		gvgList         []*virtualgrouptypes.GlobalVirtualGroup
 		err             error
 		objectErr       error  // the first error of an object, the other objects are still handled
-		startAfter      uint64 = 0
 		limit           uint32 = 100
 		objectList      []*metadatatypes.ObjectDetails
 		gcNum           uint64 = 0
@@ -425,6 +424,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 			err = errors.New("gvg family id mismatch")
 			return
 		}
+		startAfter := uint64(0)
 		for {
 			if objectList, err = e.baseApp.GfSpClient().ListObjectsByGVGAndBucketForGC(ctx, gvg.GetId(), bucketID, startAfter, limit); err != nil {
 				log.CtxErrorw(ctx, "failed to list objectList by gvg and bucket for gc", "bucket_id", bucketID, "gvg", gvg, "error", err)
@@ -480,7 +480,8 @@ func (e *ExecuteModular) gcZombiePieceFromIntegrityMeta(ctx context.Context, tas
 		objInfoFromChain               *storagetypes.ObjectInfo
 	)
 
-	if waitingVerifyGCIntegrityPieces, err = e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetStartObjectId()), int64(task.GetEndObjectId()), true); err != nil {
+	// the list ends before its end object id, and the task includes it
+	if waitingVerifyGCIntegrityPieces, err = e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetStartObjectId()), int64(task.GetEndObjectId())+1, true); err != nil {
 		log.CtxErrorw(ctx, "failed to query gc integrity pieces list", "task_info", task.Info(), "error", err)
 		return err
 	}

@@ -67,3 +67,21 @@ func TestGCZombiePieceTaskGoesOnAfterAnUpdatingObject(t *testing.T) {
 		})
 	}
 }
+
+// A task is for the object ids from its start to its end, and the next task starts after that end. The list of the
+// integrity metas ends before the id that it is given, so it is given the id after the end of the task.
+func TestGCZombiePieceTaskChecksItsLastObjectID(t *testing.T) {
+	e := setup(t)
+	ctrl := gomock.NewController(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	e.baseApp.SetGfSpClient(client)
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().ListIntegrityMetaByObjectIDRange(int64(101), int64(202), true).Return(nil, nil)
+	db.EXPECT().ListReplicatePieceChecksumByObjectIDRange(int64(101), int64(201)).Return(nil, nil)
+	e.baseApp.SetGfSpDB(db)
+
+	e.HandleGCZombiePieceTask(context.Background(), &gfsptask.GfSpGCZombiePieceTask{
+		Task: &gfsptask.GfSpTask{}, StartObjectId: 101, EndObjectId: 201,
+	})
+}
