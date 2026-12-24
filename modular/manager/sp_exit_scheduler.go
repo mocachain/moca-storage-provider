@@ -484,9 +484,7 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 		}
 
 		sUnit := &SwapOutUnit{
-			isFamily:     false,
 			isConflicted: false,
-			isSecondary:  true,
 			swapOut:      swapOut,
 		}
 		plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
@@ -543,10 +541,8 @@ func (s *SPExitScheduler) listSecondaryGVGsFromChain() ([]*virtualgrouptypes.Glo
 
 // SwapOutUnit is used by swap out plan and task runner.
 type SwapOutUnit struct {
-	isFamily           bool                          // is used by src sp.
 	isConflicted       bool                          // is used by src sp.
 	conflictedFamilyID uint32                        // is meaningful when swap out is conflicted
-	isSecondary        bool                          // is used by src sp.
 	swapOut            *virtualgrouptypes.MsgSwapOut // is used by srd/dest sp.
 
 	// check completed swap out's gvg, and send tx
@@ -571,7 +567,7 @@ func (s *SwapOutUnit) CheckAndSendCompleteSwapOutTx(gUnit *SPExitGVGExecuteUnit,
 	}
 
 	needCompleted := make([]uint32, 0)
-	if s.isFamily {
+	if s.swapOut.GetGlobalVirtualGroupFamilyId() != virtualgrouptypes.NoSpecifiedFamilyID {
 		familyGVGs, err := runner.manager.baseApp.Consensus().ListGlobalVirtualGroupsByFamilyID(context.Background(), s.swapOut.GetGlobalVirtualGroupFamilyId())
 		if err != nil {
 			log.Errorw("failed to query family gvg", "family_id", s.swapOut.GetGlobalVirtualGroupFamilyId(), "error", err)
@@ -660,9 +656,7 @@ func (plan *SrcSPSwapOutPlan) recheckConflictAndAddFamilySwapOut(s *SwapOutUnit)
 		return err
 	}
 	sUnit := &SwapOutUnit{
-		isFamily:     true,
 		isConflicted: false,
-		isSecondary:  false,
 		swapOut:      swapOut,
 	}
 
@@ -1179,10 +1173,8 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 					}
 
 					swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-						isFamily:           false,
 						isConflicted:       true,
 						conflictedFamilyID: checker.vgf.GetId(),
-						isSecondary:        true,
 						swapOut:            swapOut,
 					})
 				}
@@ -1212,9 +1204,7 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 			}
 
 			swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-				isFamily:     true,
 				isConflicted: false,
-				isSecondary:  false,
 				swapOut:      swapOut,
 			})
 		}

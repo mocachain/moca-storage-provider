@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 
@@ -80,8 +82,7 @@ func TestSPExitSchedulerProduceSwapOutPlanLoadsSecondaryGVGsFromChain(t *testing
 
 	unit, ok := plan.swapOutUnitMap[makeSwapOutKey(expectedSwapOut)]
 	require.True(t, ok)
-	require.True(t, unit.isSecondary)
-	require.False(t, unit.isFamily)
+	require.Zero(t, unit.swapOut.GetGlobalVirtualGroupFamilyId())
 	require.False(t, unit.isConflicted)
 	require.Equal(t, []uint32{uint32(18)}, unit.swapOut.GetGlobalVirtualGroupIds())
 	require.Equal(t, uint32(9), unit.swapOut.GetSuccessorSpId())
@@ -162,6 +163,65 @@ func TestSPExitSchedulerUpdateMigrateProgressPersistsCompletedMigration(t *testi
 	require.NoError(t, scheduler.UpdateMigrateProgress(task))
 	require.Equal(t, uint64(99), unit.LastMigratedObjectID)
 	require.Equal(t, Migrated, unit.MigrateStatus)
+}
+
+// A family swap out is completed once, after every gvg that the family has on chain is copied.
+func TestDestSPTaskRunnerCompletesFamilySwapOutAfterLastGVG(t *testing.T) {
+	const familyID = uint32(7)
+	swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-2", GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1}
+	swapOutKey := makeSwapOutKey(swapOut)
+
+	for name, addSwapOut := range map[string]func(*DestSPTaskRunner, *spdb.MockSPDB, *consensus.MockConsensus) error{
+		"new swap out": func(runner *DestSPTaskRunner, db *spdb.MockSPDB, _ *consensus.MockConsensus) error {
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			return runner.AddNewSwapOut(swapOut)
+		},
+		"swap out loaded after a restart": func(runner *DestSPTaskRunner, db *spdb.MockSPDB, chain *consensus.MockConsensus) error {
+			db.EXPECT().ListDestSPSwapOutUnits().Return([]*spdb.SwapOutMeta{{SwapOutKey: swapOutKey, SwapOutMsg: swapOut}}, nil)
+			chain.EXPECT().QuerySP(gomock.Any(), "operator-2").Return(&sptypes.StorageProvider{Id: 2}, nil)
+			return runner.LoadFromDB()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+
+			runner := NewDestSPTaskRunner(manager, nil)
+			require.NoError(t, addSwapOut(runner, db, chain))
+
+			gvgs := []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: familyID}, {Id: 19, FamilyId: familyID}}
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).Return(gvgs, nil).AnyTimes()
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(nil).Times(len(gvgs))
+			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(swapOutKey, gomock.Any()).Return(nil).Times(len(gvgs))
+			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(nil).Times(len(gvgs))
+
+			completed := 0
+			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, msg *virtualgrouptypes.MsgCompleteSwapOut) (string, error) {
+					require.Equal(t, familyID, msg.GetGlobalVirtualGroupFamilyId())
+					completed++
+					return "", nil
+				}).AnyTimes()
+
+			for i, gvg := range gvgs {
+				unit := &SPExitGVGExecuteUnit{
+					BasicGVGMigrateExecuteUnit: BasicGVGMigrateExecuteUnit{SrcGVG: gvg},
+					RedundancyIndex:            piecestore.PrimarySPRedundancyIndex,
+					SwapOutKey:                 swapOutKey,
+				}
+				require.NoError(t, runner.AddNewMigrateGVGUnit(unit))
+				require.Zero(t, completed, "completed after %d of %d gvgs", i, len(gvgs))
+				require.NoError(t, runner.UpdateMigrateGVGStatus(unit.Key(), Migrated))
+			}
+			require.Equal(t, 1, completed)
+		})
+	}
 }
 
 // A swap-out whose send keeps failing is reported, not treated as already on chain.
