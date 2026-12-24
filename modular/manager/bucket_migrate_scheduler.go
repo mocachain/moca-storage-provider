@@ -24,6 +24,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	"github.com/mocachain/moca-storage-provider/util"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -330,14 +331,30 @@ func (plan *BucketMigrateExecutePlan) syncBucketQuotaFromSrcSP(bucketID uint64, 
 		return err
 	}
 
+	if quota.GetBucketId() != bucketID {
+		return fmt.Errorf("src sp %d returned the quota of bucket %d instead of bucket %d", srcSPInfo.GetId(), quota.GetBucketId(), bucketID)
+	}
+
+	bucketInfo, err := plan.manager.baseApp.Consensus().QueryBucketInfoById(plan.ctx, bucketID)
+	if err != nil {
+		log.Errorw("failed to query bucket from chain", "bucket_id", bucketID, "error", err)
+		return err
+	}
+	srcSPFreeQuota, err := plan.manager.baseApp.Consensus().QuerySPFreeQuota(plan.ctx, srcSPInfo.GetOperatorAddress())
+	if err != nil {
+		log.Errorw("failed to query free quota of src sp from chain", "src_sp", srcSPInfo, "error", err)
+		return err
+	}
+
+	// the month is the last one in which the src sp counted a read, it can be a past one
 	update := &spdb.BucketTraffic{
-		BucketID:              quota.GetBucketId(),
-		YearMonth:             quota.GetMonth(),
-		BucketName:            quota.GetBucketName(),
+		BucketID:              bucketID,
+		YearMonth:             min(quota.GetMonth(), sqldb.GetCurrentYearMonth()),
+		BucketName:            bucketInfo.GetBucketName(),
 		ReadConsumedSize:      quota.GetReadConsumedSize(),
 		FreeQuotaConsumedSize: quota.GetFreeQuotaConsumedSize(),
-		FreeQuotaSize:         quota.GetFreeQuotaSize(),
-		ChargedQuotaSize:      quota.GetChargedQuotaSize(),
+		FreeQuotaSize:         min(quota.GetFreeQuotaSize(), srcSPFreeQuota),
+		ChargedQuotaSize:      bucketInfo.GetChargedReadQuota(),
 	}
 
 	// set dest sp bucket quota info
