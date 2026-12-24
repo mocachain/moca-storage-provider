@@ -18,6 +18,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
+	"github.com/mocachain/moca-common/go/redundancy"
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
@@ -149,7 +150,6 @@ func (c *replicateCase) run(t *testing.T) *httptest.ResponseRecorder {
 		}).AnyTimes()
 
 	g := setup(t)
-	g.maxPayloadSize = 1 << 20
 	g.baseApp.SetConsensus(chain)
 	g.baseApp.SetGfSpClient(client)
 	g.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
@@ -297,4 +297,39 @@ func TestReplicateComparesThePieceWithTheObject(t *testing.T) {
 			assert.Nil(t, c.receivedTask)
 		})
 	}
+}
+
+func TestReplicateAcceptsEveryPieceOfAnObject(t *testing.T) {
+	for _, size := range []uint64{1, 3, 4, 15, 16, 17, 33, 40} {
+		payload := bytes.Repeat([]byte("a"), int(size))
+		for segment := uint64(0); segment*16 < size; segment++ {
+			data := payload[segment*16 : min(size, (segment+1)*16)]
+			pieces, err := redundancy.EncodeRawSegment(data, 4, 2)
+			require.NoError(t, err)
+			for redundancyType, body := range map[storagetypes.RedundancyType][]byte{
+				storagetypes.REDUNDANCY_EC_TYPE:      pieces[1],
+				storagetypes.REDUNDANCY_REPLICA_TYPE: data,
+			} {
+				c := newReplicateCase()
+				c.object.PayloadSize, c.object.RedundancyType = size, redundancyType
+				c.sendObject(c.object)
+				c.task.SetSegmentIdx(uint32(segment))
+				c.body = body
+				assert.Equal(t, http.StatusOK, c.run(t).Code, "size %d, segment %d, %s", size, segment, redundancyType)
+
+				c.body = append(body[:len(body):len(body)], 'a')
+				c.receivedTask = nil
+				assert.Contains(t, c.run(t).Body.String(), ErrExceptionStream.GetDescription())
+				assert.Nil(t, c.receivedTask)
+			}
+		}
+	}
+}
+
+func TestReplicateReadsNoPieceAfterTheLastOne(t *testing.T) {
+	c := newReplicateCase()
+	c.finish()
+	c.body = []byte("1")
+	assert.Contains(t, c.run(t).Body.String(), ErrExceptionStream.GetDescription())
+	assert.Nil(t, c.receivedTask)
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -660,7 +659,7 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	readDataTime := time.Now()
-	data, err = readReplicateBody(r.Body, g.maxPayloadSize)
+	data, err = readReplicateBody(r.Body, g.replicatePieceSize(&receiveTask))
 	metrics.PerfReceivePieceTimeHistogram.WithLabelValues("receive_piece_read_piece_time").Observe(time.Since(readDataTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to read replicate piece data", "error", err)
@@ -690,15 +689,25 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	log.CtxDebug(reqCtx.Context(), "succeed to replicate piece")
 }
 
-func readReplicateBody(body io.Reader, maxSize uint64) ([]byte, error) {
-	if maxSize > math.MaxInt64 {
-		maxSize = math.MaxInt64
+// replicatePieceSize returns the size of the piece of the task, which is 0 after the last piece.
+func (g *GateModular) replicatePieceSize(receiveTask *gfsptask.GfSpReceivePieceTask) int64 {
+	if receiveTask.GetFinished() {
+		return 0
 	}
-	data, err := io.ReadAll(io.LimitReader(body, int64(maxSize)+1))
+	objectInfo, params := receiveTask.GetObjectInfo(), receiveTask.GetStorageParams()
+	if objectInfo.GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
+		return g.baseApp.PieceOp().ECPieceSize(objectInfo.GetPayloadSize(), receiveTask.GetSegmentIdx(),
+			params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
+	}
+	return g.baseApp.PieceOp().SegmentPieceSize(objectInfo.GetPayloadSize(), receiveTask.GetSegmentIdx(), params.GetMaxSegmentSize())
+}
+
+func readReplicateBody(body io.Reader, maxSize int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if uint64(len(data)) > maxSize {
+	if int64(len(data)) > maxSize {
 		return nil, ErrInvalidPayloadSize
 	}
 	return data, nil
