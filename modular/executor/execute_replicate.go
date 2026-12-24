@@ -450,7 +450,7 @@ func veritySecondarySpBlsSignature(secondarySp *sptypes.StorageProvider, signatu
 }
 
 func (e *ExecuteModular) makeCheckSumsForAgentUpload(ctx context.Context, objectInfo *storagetypes.ObjectInfo, redundancyCount int, params *storagetypes.Params) ([][]byte, error) {
-	integrityMeta, err := e.baseApp.GfSpDB().GetObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
+	integrityMeta, err := e.baseApp.GfSpDB().GetPendingIntegrity(objectInfo, piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get object integrity",
 			"objectID", objectInfo.Id.Uint64(), "error", err)
