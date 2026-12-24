@@ -124,7 +124,10 @@ func (s *GfSpClient) ResumableUploadObject(ctx context.Context, task coretask.Re
 		n, streamErr := stream.Read(buf)
 		sendSize += n
 		if streamErr == io.EOF {
-			if n != 0 {
+			// A completed request at the payload end has no body and only finishes the upload.
+			finishOnly := sendSize == 0 && task.GetCompleted() &&
+				task.GetResumeOffset() == task.GetObjectInfo().GetPayloadSize()
+			if n != 0 || finishOnly {
 				req := &gfspserver.GfSpResumableUploadObjectRequest{
 					ResumableUploadObjectTask: task.(*gfsptask.GfSpResumableUploadObjectTask),
 					Payload:                   buf[0:n],

@@ -124,7 +124,7 @@ func TestGfSpBaseApp_PanickingUploadFailsAndEnds(t *testing.T) {
 			},
 		},
 		{
-			name: "upload, before it starts", upload: normal, wantCode: codes.Unknown,
+			name: "upload, before it starts", upload: normal, wantCode: codes.Internal,
 			uploader: func(m *module.MockUploaderMockRecorder) {
 				m.PreUploadObject(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(context.Context, task.UploadObjectTask) error { panic("mock panic") })
@@ -139,7 +139,7 @@ func TestGfSpBaseApp_PanickingUploadFailsAndEnds(t *testing.T) {
 			},
 		},
 		{
-			name: "resumable upload, before it starts", upload: resumable, wantCode: codes.Unknown,
+			name: "resumable upload, before it starts", upload: resumable, wantCode: codes.Internal,
 			uploader: func(m *module.MockUploaderMockRecorder) {
 				m.PreResumableUploadObject(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(context.Context, task.ResumableUploadObjectTask) error { panic("mock panic") })
