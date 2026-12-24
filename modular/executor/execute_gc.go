@@ -565,7 +565,7 @@ func (e *ExecuteModular) gcZombiePieceFromPieceHash(ctx context.Context, task co
 					// from the prev one(onchain or metadata still have it until the object is sealed).
 					// Need to make sure these updated pieces will not be GC.
 					if objInfoFromChain.IsUpdating {
-						return nil
+						continue
 					}
 					// 2) If there is an error querying metadata but the chain contains object information, recheck the meta.
 					if e.gcWorker.checkGVGMatchSP(ctx, objInfoFromChain, piece.RedundancyIndex) == ErrInvalidRedundancyIndex {
@@ -579,7 +579,7 @@ func (e *ExecuteModular) gcZombiePieceFromPieceHash(ctx context.Context, task co
 			// from the prev one(onchain or metadata still have it until the object is sealed).
 			// Need to make sure these updated pieces will not be GC.
 			if objectInfoFromMetadata.IsUpdating {
-				return nil
+				continue
 			}
 			// 3) Validate using Metadata information.
 			if e.gcWorker.checkGVGMatchSP(ctx, objectInfoFromMetadata, piece.RedundancyIndex) == ErrInvalidRedundancyIndex {
