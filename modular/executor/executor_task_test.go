@@ -16,6 +16,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
@@ -507,6 +508,43 @@ func TestExecuteModular_HandleReceivePieceTask(t *testing.T) {
 			tt.fn().HandleReceivePieceTask(context.TODO(), tt.task)
 		})
 	}
+}
+
+func TestExecuteModular_HandleReceivePieceTask_DeletesEveryPieceOfAMismatch(t *testing.T) {
+	e := setup(t)
+	e.spID = 1
+	ctrl := gomock.NewController(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 40, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}
+	client.EXPECT().GetObjectByID(gomock.Any(), uint64(1)).Return(object, nil)
+	client.EXPECT().GetBucketByBucketName(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}}, nil)
+	client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&virtual_types.GlobalVirtualGroup{SecondarySpIds: []uint32{2}}, nil)
+	e.baseApp.SetGfSpClient(client)
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().DeleteObjectIntegrity(uint64(1), int32(0)).Return(nil)
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	var deleted []string
+	store := piecestore.NewMockPieceStore(ctrl)
+	store.EXPECT().DeletePiece(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string) error {
+		deleted = append(deleted, key)
+		return nil
+	}).AnyTimes()
+	e.baseApp.SetPieceStore(store)
+
+	task := &gfsptask.GfSpReceivePieceTask{
+		Task:       &gfsptask.GfSpTask{},
+		ObjectInfo: object,
+		StorageParams: &storagetypes.Params{
+			VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},
+			MaxPayloadSize:  1 << 20,
+		},
+	}
+	e.HandleReceivePieceTask(context.Background(), task)
+	assert.Equal(t, ErrSecondaryMismatch, task.Error())
+	assert.Equal(t, []string{"e1_s0_p0", "e1_s1_p0", "e1_s2_p0"}, deleted)
 }
 
 func TestExecuteModular_HandleGCObjectTask(t *testing.T) {
