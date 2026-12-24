@@ -235,7 +235,7 @@ func TestUploadModular_HandleUploadObjectTaskFailure2(t *testing.T) {
 
 	uploadObjectTask := &gfsptask.GfSpUploadObjectTask{
 		Task:          &gfsptask.GfSpTask{TaskPriority: 1},
-		ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)},
+		ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 1},
 		StorageParams: &storagetypes.Params{},
 	}
 	err := u.HandleUploadObjectTask(context.TODO(), uploadObjectTask, m)
@@ -393,7 +393,7 @@ func TestUploadModular_HandleUploadObjectTaskFailure6(t *testing.T) {
 	uploadObjectTask := &gfsptask.GfSpUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},
 		ObjectInfo: &storagetypes.ObjectInfo{
-			Id: sdkmath.NewUint(1),
+			Id: sdkmath.NewUint(1), PayloadSize: 1,
 		},
 		StorageParams: &storagetypes.Params{},
 	}
@@ -861,6 +861,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure5(t *testing.T) {
 	m4.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{[]byte("test")},
 	}, nil).AnyTimes()
+	m4.EXPECT().DropPendingIntegrity(gomock.Any(), gomock.Any()).Return(mockErr)
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},

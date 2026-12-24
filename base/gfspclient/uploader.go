@@ -48,21 +48,25 @@ func (s *GfSpClient) UploadObject(ctx context.Context, task coretask.UploadObjec
 		metrics.PerfPutObjectTime.WithLabelValues("client_put_object_read_data_cost").Observe(time.Since(startReadFromSDK).Seconds())
 		metrics.PerfPutObjectTime.WithLabelValues("client_put_object_read_data_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
 		sendSize += n
-		if streamErr == io.EOF {
-			if n != 0 {
-				req := &gfspserver.GfSpUploadObjectRequest{
-					UploadObjectTask: task.(*gfsptask.GfSpUploadObjectTask),
-					Payload:          buf[0:n],
-				}
-				startSendUploader := time.Now()
-				err = client.Send(req)
-				metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_cost").Observe(time.Since(startSendUploader).Seconds())
-				metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_end").Observe(time.Since(startTime).Seconds())
-				if err != nil {
-					log.CtxErrorw(ctx, "failed to send the last upload stream data", "error", err)
-					return ErrRPCUnknownWithDetail("failed to send the last upload stream data, error: ", err)
-				}
+		if streamErr != nil && streamErr != io.EOF {
+			log.CtxErrorw(ctx, "failed to read upload data stream", "error", streamErr)
+			return ErrExceptionsStream
+		}
+		if n != 0 {
+			startSendUploader := time.Now()
+			err = client.Send(&gfspserver.GfSpUploadObjectRequest{
+				UploadObjectTask: task.(*gfsptask.GfSpUploadObjectTask),
+				Payload:          buf[0:n],
+			})
+			metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_cost").Observe(time.Since(startSendUploader).Seconds())
+			metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+			if err != nil && err != io.EOF {
+				log.CtxErrorw(ctx, "failed to send the upload stream data", "error", err)
+				return ErrRPCUnknownWithDetail("failed to send the upload stream data, error: ", err)
 			}
+		}
+		// Send returns io.EOF when the uploader has ended the upload
+		if streamErr == io.EOF || err == io.EOF {
 			startCloseClient := time.Now()
 			resp, closeErr := client.CloseAndRecv()
 			metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_last_cost").Observe(time.Since(startCloseClient).Seconds())
@@ -75,22 +79,6 @@ func (s *GfSpClient) UploadObject(ctx context.Context, task coretask.UploadObjec
 				return resp.GetErr()
 			}
 			return nil
-		}
-		if streamErr != nil {
-			log.CtxErrorw(ctx, "failed to read upload data stream", "error", streamErr)
-			return ErrExceptionsStream
-		}
-		req := &gfspserver.GfSpUploadObjectRequest{
-			UploadObjectTask: task.(*gfsptask.GfSpUploadObjectTask),
-			Payload:          buf[0:n],
-		}
-		startSendUploader := time.Now()
-		err = client.Send(req)
-		metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_cost").Observe(time.Since(startSendUploader).Seconds())
-		metrics.PerfPutObjectTime.WithLabelValues("client_put_object_send_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to send the upload stream data", "error", err)
-			return ErrRPCUnknownWithDetail("failed to send the upload stream data, error: ", err)
 		}
 	}
 }
@@ -123,21 +111,25 @@ func (s *GfSpClient) ResumableUploadObject(ctx context.Context, task coretask.Re
 	for {
 		n, streamErr := stream.Read(buf)
 		sendSize += n
-		if streamErr == io.EOF {
-			// A completed request at the payload end has no body and only finishes the upload.
-			finishOnly := sendSize == 0 && task.GetCompleted() &&
-				task.GetResumeOffset() == task.GetObjectInfo().GetPayloadSize()
-			if n != 0 || finishOnly {
-				req := &gfspserver.GfSpResumableUploadObjectRequest{
-					ResumableUploadObjectTask: task.(*gfsptask.GfSpResumableUploadObjectTask),
-					Payload:                   buf[0:n],
-				}
-				err = client.Send(req)
-				if err != nil {
-					log.CtxErrorw(ctx, "failed to send the last upload stream data", "error", err)
-					return ErrRPCUnknownWithDetail("failed to send the last upload stream data, error: ", err)
-				}
+		if streamErr != nil && streamErr != io.EOF {
+			log.CtxErrorw(ctx, "failed to read upload data stream", "error", streamErr)
+			return ErrExceptionsStream
+		}
+		// A completed request at the payload end has no body and only finishes the upload.
+		finishOnly := streamErr == io.EOF && sendSize == 0 && task.GetCompleted() &&
+			task.GetResumeOffset() == task.GetObjectInfo().GetPayloadSize()
+		if n != 0 || finishOnly {
+			err = client.Send(&gfspserver.GfSpResumableUploadObjectRequest{
+				ResumableUploadObjectTask: task.(*gfsptask.GfSpResumableUploadObjectTask),
+				Payload:                   buf[0:n],
+			})
+			if err != nil && err != io.EOF {
+				log.CtxErrorw(ctx, "failed to send the upload stream data", "error", err)
+				return ErrRPCUnknownWithDetail("failed to send the upload stream data, error: ", err)
 			}
+		}
+		// Send returns io.EOF when the uploader has ended the upload
+		if streamErr == io.EOF || err == io.EOF {
 			resp, closeErr := client.CloseAndRecv()
 			if closeErr != nil {
 				log.CtxErrorw(ctx, "failed to close upload stream", "error", closeErr)
@@ -147,19 +139,6 @@ func (s *GfSpClient) ResumableUploadObject(ctx context.Context, task coretask.Re
 				return resp.GetErr()
 			}
 			return nil
-		}
-		if streamErr != nil {
-			log.CtxErrorw(ctx, "failed to read upload data stream", "error", streamErr)
-			return ErrExceptionsStream
-		}
-		req := &gfspserver.GfSpResumableUploadObjectRequest{
-			ResumableUploadObjectTask: task.(*gfsptask.GfSpResumableUploadObjectTask),
-			Payload:                   buf[0:n],
-		}
-		err = client.Send(req)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to send the upload stream data", "error", err)
-			return ErrRPCUnknownWithDetail("failed to send the upload stream data, error: ", err)
 		}
 	}
 }

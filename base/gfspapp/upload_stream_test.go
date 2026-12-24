@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
@@ -75,6 +77,11 @@ func newUploadServer(t *testing.T, register func(ctx context.Context) error,
 	return gfspclient.NewGfSpClient(addr, addr, addr, addr, addr, addr, addr, addr, addr, insecure.NewCredentials(), false)
 }
 
+// zeros reads as zero bytes.
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { return min(len(b), 1024), nil }
+
 func waitFor[T any](t *testing.T, ch <-chan T, failure string) (v T) {
 	select {
 	case v = <-ch:
@@ -108,6 +115,21 @@ func TestResumableUploadFinishesWithoutPayload(t *testing.T) {
 		}, strings.NewReader(""))
 	}()
 	require.NoError(t, waitFor(t, answer, "the upload got no answer"))
+}
+
+func TestUploadGetsTheErrorThatEndsIt(t *testing.T) {
+	refusal := gfsperrors.Register("uploader", http.StatusBadRequest, 1, "too much")
+	for name, upload := range uploads {
+		t.Run(name, func(t *testing.T) {
+			client := newUploadServer(t, register, func(_ context.Context, payload io.Reader) error {
+				_, _ = payload.Read(make([]byte, 1))
+				return refusal
+			})
+			answer := make(chan error, 1)
+			go func() { answer <- upload(context.Background(), client, zeros{}) }()
+			require.EqualError(t, waitFor(t, answer, "the upload got no answer"), refusal.Error())
+		})
+	}
 }
 
 func TestUploadEndsWithItsClient(t *testing.T) {

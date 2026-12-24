@@ -53,9 +53,10 @@ type uploadBench struct {
 	integrity spdb.IntegrityMeta
 	pieces    map[string]string
 
-	onPut    func(piece string)    // runs before a piece is stored
-	onBegin  func() error          // runs before a first request or a renewal reaches the manager
-	onRecord func(types.TaskState) // runs before a state is recorded
+	onPut    func(piece string)          // runs before a piece is stored
+	onBegin  func() error                // runs before a first request or a renewal reaches the manager
+	onRecord func(types.TaskState)       // runs before a state is recorded
+	onDelete func(context.Context) error // runs before a piece is deleted
 }
 
 type (
@@ -90,7 +91,17 @@ func newUploadBench(t *testing.T) *uploadBench {
 	ctrl := gomock.NewController(t)
 	con := consensus.NewMockConsensus(ctrl)
 	con.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").DoAndReturn(
-		func(context.Context, string) (*storagetypes.ObjectInfo, error) { return b.onChain, nil }).AnyTimes()
+		func(context.Context, string) (*storagetypes.ObjectInfo, error) {
+			if b.onChain == nil {
+				return nil, errors.New("No such object")
+			}
+			return b.onChain, nil
+		}).AnyTimes()
+	con.EXPECT().ListenRejectUnSealObject(gomock.Any(), uint64(1), gomock.Any()).DoAndReturn(
+		func(context.Context, uint64, int) (bool, error) {
+			b.onChain = nil
+			return true, nil
+		}).AnyTimes()
 	vgm := vgmgr.NewMockVirtualGroupManager(ctrl)
 	vgm.EXPECT().PickGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&vgmgr.GlobalVirtualGroupMeta{}, nil).AnyTimes()
 
@@ -109,6 +120,7 @@ func newUploadBench(t *testing.T) *uploadBench {
 		app := &gfspapp.GfSpBaseApp{}
 		app.SetGfSpClient(benchClient{uploadBench: b})
 		app.SetGfSpDB(benchDB{uploadBench: b})
+		app.SetConsensus(con)
 		app.SetPieceStore(benchStore{uploadBench: b})
 		app.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
 		cfg := &gfspconfig.GfSpConfig{Customize: &gfspconfig.Customize{NewStrategyTQueueFunc: gfsptqueue.NewGfSpTQueue}}
@@ -166,6 +178,10 @@ func (b *uploadBench) assertStored(t *testing.T) {
 	defer b.mux.Unlock()
 	assert.Equal(t, map[string]string{"s1_s0": uploadPayload[:8], "s1_s1": uploadPayload[8:16], "s1_s2": uploadPayload[16:]}, b.pieces)
 	assert.False(t, types.CheckAllowUploadStatus(b.state), "state %s", b.state)
+}
+
+func (b benchClient) RejectUnSealObject(context.Context, *storagetypes.MsgRejectSealObject) (string, error) {
+	return "tx", nil
 }
 
 func (b benchClient) CreateUploadObject(ctx context.Context, task coretask.UploadObjectTask) error {
@@ -286,6 +302,18 @@ func (b benchStore) PutPiece(_ context.Context, key string, value []byte) error 
 	b.mux.Lock()
 	defer b.mux.Unlock()
 	b.pieces[key] = string(value)
+	return nil
+}
+
+func (b benchStore) DeletePiece(ctx context.Context, key string) error {
+	if b.onDelete != nil {
+		if err := b.onDelete(ctx); err != nil {
+			return err
+		}
+	}
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	delete(b.pieces, key)
 	return nil
 }
 
@@ -515,36 +543,52 @@ func TestUploadRenewsAgainAfterAnError(t *testing.T) {
 	}
 }
 
-// TestRepeatedUploadKeepsTheChecksumsOfTheFirst: the object is stored and waits for its seal. A second upload of it
-// stops after its first piece.
-func TestRepeatedUploadKeepsTheChecksumsOfTheFirst(t *testing.T) {
+// TestRepeatedUploadKeepsTheFirst: the object is stored and waits for its seal. Whatever a second upload brings, its
+// pieces and checksums stay.
+func TestRepeatedUploadKeepsTheFirst(t *testing.T) {
+	gone := errors.New("connection reset")
 	for name, tc := range map[string]struct {
-		piece string
-		keeps bool
+		body            string
+		ends            error // what the client's side ends with
+		atOnce, inParts error
 	}{
-		"the same piece": {uploadPayload[:8], true},
-		"another piece":  {"xxxxxxxx", false},
+		"one piece":                {uploadPayload[:8], gone, uploader.ErrClosedStream, uploader.ErrClosedStream},
+		"another first piece":      {"xxxxxxxx" + uploadPayload[8:], nil, uploader.ErrInvalidIntegrity, uploader.ErrInvalidIntegrity},
+		"another last piece":       {uploadPayload[:16] + "xxxxxxxx", nil, uploader.ErrInvalidIntegrity, uploader.ErrInvalidIntegrity},
+		"a shorter last piece":     {uploadPayload[:20], nil, uploader.ErrInvalidIntegrity, uploader.ErrInvalidIntegrity},
+		"more than the whole size": {uploadPayload + "x", nil, uploader.ErrPayloadSize, uploader.ErrPayloadSize},
+		"the same":                 {uploadPayload, nil, nil, nil},
+		// an upload in parts goes on after the pieces that are stored
+		"fewer pieces": {uploadPayload[:16], nil, uploader.ErrInvalidIntegrity, nil},
+		"no pieces":    {"", nil, uploader.ErrInvalidIntegrity, nil},
 	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b := newUploadBench(t)
-				require.NoError(t, b.upload(t.Context(), b.uploaders[0], atOnce, strings.NewReader(uploadPayload)))
-				synctest.Wait()
-				b.manager.replicateQueue.PopByKey(gfsptask.GfSpReplicatePieceTaskKey("bucket", "object", "1"))
-				b.state = types.TaskState_TASK_STATE_SEAL_OBJECT_ERROR
-				first := b.integrity
+		for kindName, kind := range uploadKinds {
+			t.Run(name+", "+kindName, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					require.NoError(t, b.upload(t.Context(), b.uploaders[0], atOnce, strings.NewReader(uploadPayload)))
+					synctest.Wait()
+					b.manager.replicateQueue.PopByKey(gfsptask.GfSpReplicatePieceTaskKey("bucket", "object", "1"))
+					b.state = types.TaskState_TASK_STATE_SEAL_OBJECT_ERROR
+					first := b.integrity
 
-				client, result := b.open(t, b.uploaders[0], atOnce, tc.piece)
-				client.CloseWithError(errors.New("connection reset"))
-				require.Error(t, <-result)
-
-				if tc.keeps {
+					body, client := io.Pipe()
+					go func() {
+						_, _ = io.WriteString(client, tc.body)
+						_ = client.CloseWithError(tc.ends)
+					}()
+					err := b.upload(t.Context(), b.uploaders[1], kind, body)
+					_ = body.Close()
+					if kind.resumable {
+						assert.ErrorIs(t, err, tc.inParts)
+					} else {
+						assert.ErrorIs(t, err, tc.atOnce)
+					}
 					assert.Equal(t, first, b.integrity)
-				} else {
-					assert.Empty(t, b.integrity)
-				}
+					assert.Equal(t, map[string]string{"s1_s0": uploadPayload[:8], "s1_s1": uploadPayload[8:16], "s1_s2": uploadPayload[16:]}, b.pieces)
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -561,5 +605,58 @@ func TestUploadAtOnceEndsTheOneInParts(t *testing.T) {
 		assert.ErrorIs(t, err, uploader.ErrInvalidResumeOffset)
 		require.NoError(t, b.upload(t.Context(), b.uploaders[0], inOnePart, strings.NewReader(uploadPayload)))
 		b.assertStored(t)
+	})
+}
+
+func TestUploadStopsAfterTheDeclaredSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBench(t)
+		body := strings.NewReader(uploadPayload + "more and more")
+		assert.ErrorIs(t, b.upload(t.Context(), b.uploaders[0], atOnce, body), uploader.ErrPayloadSize)
+		assert.Equal(t, len("ore and more"), body.Len())
+		assert.Empty(t, b.pieces)
+		assert.Zero(t, b.manager.replicateQueue.Len())
+
+		require.NoError(t, b.upload(t.Context(), b.uploaders[0], atOnce, strings.NewReader(uploadPayload)))
+		b.assertStored(t)
+	})
+}
+
+func TestUploadOfOtherContentLeavesNoPieces(t *testing.T) {
+	for name, kind := range uploadKinds {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				err := b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(strings.Repeat("x", len(uploadPayload))))
+				assert.ErrorIs(t, err, uploader.ErrInvalidIntegrity)
+				assert.Empty(t, b.pieces)
+
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+				b.assertStored(t)
+			})
+		})
+	}
+}
+
+// TestUploadStopsDeletingBeforeTheReservationEnds: the store hangs on the delete of a refused piece, after a renewal that
+// took 29 seconds. The time for the delete counts from before the renewal, as the reservation may.
+func TestUploadStopsDeletingBeforeTheReservationEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBench(t)
+		b.onDelete = func(ctx context.Context) error {
+			b.onBegin = nil
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		var asked time.Time
+		client, result := b.open(t, b.uploaders[0], atOnce, uploadPayload[:8])
+		b.onBegin = func() error {
+			asked = time.Now()
+			time.Sleep(29 * time.Second)
+			return nil
+		}
+		client.Close()
+		require.ErrorIs(t, <-result, uploader.ErrInvalidIntegrity)
+		assert.Equal(t, 45*time.Second, time.Since(asked))
 	})
 }

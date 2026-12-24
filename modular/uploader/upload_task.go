@@ -122,10 +122,15 @@ func (u *UploadModular) putPiece(ctx context.Context, task coretask.ObjectTask, 
 }
 
 // dropOtherChecksums deletes the checksums that the object has from an earlier upload, if the piece is not the one that
-// they have at its place. It returns the checksums that the object still has.
-func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.ObjectTask, stored [][]byte, segIdx uint32, checksum []byte) ([][]byte, error) {
+// they have at its place. It returns the checksums that the object still has. The checksums of the whole object stay, and
+// another piece is an error.
+func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.UploadObjectTask, stored [][]byte, segIdx uint32, checksum []byte) ([][]byte, error) {
 	if int(segIdx) >= len(stored) || bytes.Equal(stored[segIdx], checksum) {
 		return stored, nil
+	}
+	if isWholeObject(task, stored) {
+		log.CtxErrorw(ctx, "failed to upload object, a piece differs from the stored object", "segment_idx", segIdx)
+		return stored, ErrInvalidIntegrity
 	}
 	if err := u.reserveObject(ctx, task); err != nil {
 		log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
@@ -136,6 +141,34 @@ func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.Ob
 		return stored, ErrGfSpDBWithDetail("failed to drop the checksums of an earlier upload, error: " + err.Error())
 	}
 	return nil, nil
+}
+
+// isWholeObject reports whether the checksums are the ones that the chain has for the object.
+func isWholeObject(task coretask.UploadObjectTask, checksums [][]byte) bool {
+	return !task.GetIsAgentUpload() && len(checksums) > 0 && bytes.Equal(hash.GenerateIntegrityHash(checksums),
+		util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex))
+}
+
+// discardPieces deletes the first pieces of the object and their checksums while the object is reserved for the task.
+func (u *UploadModular) discardPieces(ctx context.Context, task coretask.ObjectTask, count int) {
+	ctx = context.WithoutCancel(ctx)
+	object := task.GetObjectInfo()
+	err := u.reserveObject(ctx, task)
+	if err == nil {
+		err = u.baseApp.GfSpDB().DropPendingIntegrity(object, piecestore.PrimarySPRedundancyIndex)
+	}
+	for segIdx := 0; err == nil && segIdx < count; segIdx++ {
+		deadline := time.Now().Add(pieceTimeout)
+		if err = u.reserveObject(ctx, task); err != nil {
+			break
+		}
+		deleteCtx, cancel := context.WithDeadline(ctx, deadline)
+		err = u.baseApp.PieceStore().DeletePiece(deleteCtx, u.baseApp.PieceOp().SegmentPieceKey(object.Id.Uint64(), uint32(segIdx), object.GetVersion()))
+		cancel()
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to delete the pieces of a refused upload", "error", err)
+	}
 }
 
 // endUpload tells the manager how the upload ended, which frees the object. With wait, it returns when the manager knows.
@@ -186,6 +219,7 @@ func (u *UploadModular) PreUploadObject(ctx context.Context, uploadObjectTask co
 }
 
 func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObjectTask coretask.UploadObjectTask, stream io.Reader) error {
+	payloadSize := int64(uploadObjectTask.GetObjectInfo().GetPayloadSize())
 	var (
 		err       error
 		segIdx    uint32 = 0
@@ -203,6 +237,9 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", uploadObjectTask.Info(),
 			"read_size", readSize, "error", err)
+		if (errors.Is(err, ErrPayloadSize) || errors.Is(err, ErrInvalidIntegrity)) && !isWholeObject(uploadObjectTask, stored) {
+			u.discardPieces(ctx, uploadObjectTask, len(checksums))
+		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_end_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		u.endUpload(ctx, uploadObjectTask, err != nil)
@@ -228,13 +265,18 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		if err != nil {
 			return err
 		}
-		data = data[0:segmentSize]
+		data = data[0:min(segmentSize, payloadSize-int64(readSize)+1)]
 		startReadFromGateway := time.Now()
 		readN, err = StreamReadAt(stream, data)
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_read_data_cost").Observe(time.Since(startReadFromGateway).Seconds())
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_read_data_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		readSize += readN
 		data = data[0:readN]
+		if int64(readSize) > payloadSize {
+			log.CtxErrorw(ctx, "failed to upload object, more data than the payload size", "payload_size", payloadSize)
+			err = ErrPayloadSize
+			return err
+		}
 
 		if err == io.EOF {
 			err = nil
@@ -266,7 +308,8 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			if uint64(readSize) != uploadObjectTask.GetObjectInfo().GetPayloadSize() {
 				log.CtxErrorw(ctx, "readSize is not equal payloadSize", "objectID", uploadObjectTask.GetObjectInfo().Id.Uint64(), "readSize", readSize, "payloadSize", uploadObjectTask.GetObjectInfo().GetPayloadSize())
 				go u.rejectCreateObject(ctx, uploadObjectTask.GetObjectInfo())
-				return ErrPayloadSize
+				err = ErrPayloadSize
+				return err
 			}
 			if err = u.reserveObject(ctx, uploadObjectTask); err != nil {
 				log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
@@ -449,6 +492,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				if !task.GetIsAgentUpload() && !bytes.Equal(integrityHash, expectedChecksum) {
 					log.CtxErrorw(ctx, "invalid integrity hash", "object_info", task.GetObjectInfo(),
 						"actual", hex.EncodeToString(integrityHash), "expected", hex.EncodeToString(expectedChecksum))
+					u.discardPieces(ctx, task, len(pieceChecksumList))
 					err = ErrInvalidIntegrity
 					return ErrInvalidIntegrity
 				}

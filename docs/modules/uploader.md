@@ -78,7 +78,9 @@ The manager reserves an object for one upload, whether it comes at once or in pa
 
 The reservation ends with the request. The uploader renews it before it writes a piece. When a request brings no piece for 60 seconds, the next request for the object gets the reservation, and the earlier one is refused with code 60002 as soon as it goes on.
 
-An upload at once writes all pieces of the object. As soon as one of them differs from the piece that an earlier upload stored at its place, the checksums of the earlier upload are deleted, and with them its progress.
+A request with more data than the payload size of the object is refused with code 110008 at the first byte beyond it. When the size or the checksum of an upload is wrong, its pieces are deleted and the object can be uploaded again.
+
+An upload at once writes all pieces of the object. As soon as one of them differs from the piece that an earlier upload stored at its place, the checksums of the earlier upload are deleted, and with them its progress. The pieces and checksums of the whole object stay: once they match the checksum on the chain, a request with other data is refused as an upload with a wrong checksum, and nothing is deleted.
 
 The uploader and the manager have to agree on the reservation. When they run in separate processes, upgrade the manager first, and roll it back last.
 
