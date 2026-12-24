@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
+	"github.com/cosmos/gogoproto/proto"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/require"
 
@@ -14,13 +15,20 @@ func createObject(bucket, name string, id uint64) *storagetypes.EventCreateObjec
 	return &storagetypes.EventCreateObject{BucketName: bucket, ObjectName: name, ObjectId: sdkmath.NewUint(id)}
 }
 
-// folderRows returns the full names of the file and folder rows of a bucket. A folder row ends with "/".
+func deleteObject(bucket, name string, id uint64) *storagetypes.EventDeleteObject {
+	return &storagetypes.EventDeleteObject{BucketName: bucket, ObjectName: name, ObjectId: sdkmath.NewUint(id)}
+}
+
+// folderRows returns the names of the files and folders that have a row, a folder as "dir a/".
 func (i *testIndex) folderRows(t *testing.T, bucket string) []string {
 	t.Helper()
 	var nodes []bsdb.SlashPrefixTreeNode
 	i.rows(t, bsdb.GetPrefixesTableName(bucket), &nodes, "bucket_name = ?", bucket)
 	names := []string{}
 	for _, node := range nodes {
+		if node.IsFolder {
+			node.FullName = "dir " + node.FullName
+		}
 		names = append(names, node.FullName)
 	}
 	return names
@@ -33,9 +41,78 @@ func TestFolderRowsOfARejectedObject(t *testing.T) {
 
 	require.NoError(t, index.indexBlock(t, createObject("bucket", "a/x", 1)))
 	require.NoError(t, index.indexBlock(t, reject))
-	require.ElementsMatch(t, []string{"a/", "a/x"}, index.folderRows(t, "bucket"))
+	require.ElementsMatch(t, []string{"dir a/", "a/x"}, index.folderRows(t, "bucket"))
 
 	reject.ForUpdate = false
 	require.NoError(t, index.indexBlock(t, reject))
 	require.Empty(t, index.folderRows(t, "bucket"))
+}
+
+func TestFolderRows(t *testing.T) {
+	index := newTestIndex(t, strictSQLMode, "prefix_tree")
+	index.migrateTables(t)
+
+	type block = []proto.Message
+	for _, tc := range []struct {
+		bucket string // the case, and the bucket it uses
+		blocks []block
+		want   []string
+	}{
+		{"nested-folders", []block{
+			{createObject("nested-folders", "a/b/x", 1), createObject("nested-folders", "a/y", 2)},
+			{deleteObject("nested-folders", "a/b/x", 1)},
+		}, []string{"dir a/", "a/y"}},
+		{"last-file", []block{
+			{createObject("last-file", "a/b/x", 1)},
+			{deleteObject("last-file", "a/b/x", 1)},
+		}, nil},
+		{"same-folder-in-another-bucket", []block{
+			{createObject("another-bucket", "a/x", 1), createObject("same-folder-in-another-bucket", "a/x", 2)},
+			{deleteObject("another-bucket", "a/x", 1)},
+		}, []string{"dir a/", "a/x"}},
+		{"deleted-and-created-again", []block{
+			{createObject("deleted-and-created-again", "a/x", 1)},
+			{deleteObject("deleted-and-created-again", "a/x", 1), createObject("deleted-and-created-again", "a/x", 2)},
+		}, []string{"dir a/", "a/x"}},
+		{"replaced-in-one-block", []block{
+			{createObject("replaced-in-one-block", "a/x", 1)},
+			{createObject("replaced-in-one-block", "a/y", 2), deleteObject("replaced-in-one-block", "a/x", 1)},
+		}, []string{"dir a/", "a/y"}},
+		{"new-folder-in-one-block", []block{
+			{createObject("new-folder-in-one-block", "a/x", 1), createObject("new-folder-in-one-block", "a/y", 2), deleteObject("new-folder-in-one-block", "a/x", 1)},
+		}, []string{"dir a/", "a/y"}},
+		{"names-in-another-case", []block{
+			{createObject("names-in-another-case", "a/x", 1), createObject("names-in-another-case", "A/x", 2), createObject("names-in-another-case", "A/X", 3)},
+			{deleteObject("names-in-another-case", "a/x", 1), deleteObject("names-in-another-case", "A/X", 3)},
+		}, []string{"dir A/", "A/x"}},
+		{"name-ends-with-a-slash", []block{
+			{createObject("name-ends-with-a-slash", "a/", 1), createObject("name-ends-with-a-slash", "a/x", 2)},
+			{deleteObject("name-ends-with-a-slash", "a/x", 2)},
+		}, []string{"dir a/", "a/"}},
+		{"name-starts-with-a-slash", []block{
+			{createObject("name-starts-with-a-slash", "/x", 1), createObject("name-starts-with-a-slash", "/a/x", 2)},
+			{deleteObject("name-starts-with-a-slash", "/x", 1)},
+			{deleteObject("name-starts-with-a-slash", "/a/x", 2)},
+		}, nil},
+	} {
+		t.Run(tc.bucket, func(t *testing.T) {
+			for _, events := range tc.blocks {
+				require.NoError(t, index.indexBlock(t, events...))
+			}
+			require.ElementsMatch(t, tc.want, index.folderRows(t, tc.bucket))
+		})
+	}
+}
+
+func TestFolderRowsOfARepeatedBlock(t *testing.T) {
+	index := newTestIndex(t, strictSQLMode, "prefix_tree")
+	index.migrateTables(t)
+
+	require.NoError(t, index.db.Db.Exec("RENAME TABLE epoch TO epoch_away").Error)
+	require.Error(t, index.indexBlock(t, createObject("bucket", "a/x", 1)))
+	require.Empty(t, index.folderRows(t, "bucket"))
+
+	require.NoError(t, index.db.Db.Exec("RENAME TABLE epoch_away TO epoch").Error)
+	require.NoError(t, index.Process(uint64(index.height)))
+	require.ElementsMatch(t, []string{"dir a/", "a/x"}, index.folderRows(t, "bucket"))
 }

@@ -2,57 +2,34 @@ package database
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
-
-	"github.com/forbole/juno/v4/common"
-	"gorm.io/gorm"
 )
 
-// CreatePrefixTree create prefix tree nodes by input slice
-func (db *DB) CreatePrefixTree(ctx context.Context, prefixTree []*bsdb.SlashPrefixTreeNode) (string, []interface{}) {
-	// because the passed in prefixTree is one object, the array members have same bucketName, we can use the first one
-	shardTableName := bsdb.GetPrefixesTableName(prefixTree[0].BucketName)
-	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(shardTableName).Create(&prefixTree).Statement
-	return stat.SQL.String(), stat.Vars
+// prefixTreeNodeByName finds the row of a node. It compares the name twice: through the index, and
+// byte by byte, because the collation of the column may treat "A/" and "a/" as the same name.
+const prefixTreeNodeByName = "bucket_name = ? AND full_name = ? AND CAST(full_name AS BINARY) = ? AND is_object = ?"
+
+// CreatePrefixTreeNode adds the row of a file or folder if it does not exist.
+func (db *DB) CreatePrefixTreeNode(ctx context.Context, node *bsdb.SlashPrefixTreeNode) (string, []interface{}) {
+	sql := `INSERT INTO %[1]s (path_name, full_name, name, is_object, is_folder, bucket_name, object_id, object_name) SELECT ?, ?, ?, ?, ?, ?, ?, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM %[1]s WHERE ` + prefixTreeNodeByName + `)`
+	vars := []interface{}{node.PathName, node.FullName, node.Name, node.IsObject, node.IsFolder, node.BucketName, node.ObjectID, node.ObjectName}
+	vars = append(vars, node.BucketName, node.FullName, node.FullName, node.IsObject)
+	return fmt.Sprintf(sql, bsdb.GetPrefixesTableName(node.BucketName)), vars
 }
 
-// DeletePrefixTree delete prefix tree nodes by given conditions
-func (db *DB) DeletePrefixTree(ctx context.Context, prefixTree []*bsdb.SlashPrefixTreeNode) (string, []interface{}) {
-	if len(prefixTree) == 0 {
-		return "", nil
+// DeletePrefixTreeNode deletes the row of a file, or the row of a folder if nothing is left in it.
+func (db *DB) DeletePrefixTreeNode(ctx context.Context, node *bsdb.SlashPrefixTreeNode) (string, []interface{}) {
+	sql := `DELETE FROM %[1]s WHERE ` + prefixTreeNodeByName
+	vars := []interface{}{node.BucketName, node.FullName, node.FullName, node.IsObject}
+	if node.IsFolder {
+		// MySQL reads the table it deletes from only through a derived table, and LIMIT keeps it from being merged.
+		// The folder "/" is listed in the root, which is its own path.
+		sql += ` AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM %[1]s WHERE bucket_name = ? AND path_name = ? AND CAST(path_name AS BINARY) = ? AND (is_object OR full_name <> '/') LIMIT 1) AS content)`
+		vars = append(vars, node.BucketName, node.FullName, node.FullName)
 	}
-	// because the passed in prefixTree is one object, the array members have same bucketName, we can use the first one
-	shardTableName := bsdb.GetPrefixesTableName(prefixTree[0].BucketName)
-	tx := db.Db.Session(&gorm.Session{DryRun: true}).Table(shardTableName)
-	stmt := tx.Where("bucket_name = ? AND ? AND is_object = ?",
-		prefixTree[0].BucketName,
-		bsdb.ExactName("full_name", prefixTree[0].FullName),
-		prefixTree[0].IsObject)
-
-	for _, object := range prefixTree[1:] {
-		stmt = stmt.Or("bucket_name = ? AND ? AND is_object = ?",
-			object.BucketName,
-			bsdb.ExactName("full_name", object.FullName),
-			object.IsObject)
-	}
-	stmt2 := stmt.Unscoped().Delete(&bsdb.SlashPrefixTreeNode{}).Statement
-	return stmt2.SQL.String(), stmt2.Vars
-}
-
-// GetPrefixTree get prefix tree node by full name and bucket name
-func (db *DB) GetPrefixTree(ctx context.Context, fullName, bucketName string) (*bsdb.SlashPrefixTreeNode, error) {
-	var prefixTreeNode *bsdb.SlashPrefixTreeNode
-	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("bucket_name = ? AND is_object = ?", bucketName, false).Where(bsdb.ExactName("full_name", fullName)).Take(&prefixTreeNode).Error
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return prefixTreeNode, nil
+	return fmt.Sprintf(sql, bsdb.GetPrefixesTableName(node.BucketName)), vars
 }
 
 // GetPrefixTreesByBucketAndPathName get prefix tree node by bucket name and path name
@@ -62,46 +39,4 @@ func (db *DB) GetPrefixTreesByBucketAndPathName(ctx context.Context, bucketName,
 	err := db.Db.WithContext(ctx).Table(shardTableName).
 		Where("bucket_name = ? AND path_name = ?", bucketName, pathName).Find(&prefixTreeNode).Error
 	return prefixTreeNode, err
-}
-
-// GetPrefixTreesByBucketAndPathNameAndFullName get prefix tree node by bucket name and path name and full name
-func (db *DB) GetPrefixTreesByBucketAndPathNameAndFullName(ctx context.Context, bucketName, pathName, fullName string) (*bsdb.SlashPrefixTreeNode, error) {
-	var prefixTreeNode *bsdb.SlashPrefixTreeNode
-	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("bucket_name = ? AND path_name = ? and full_name = ?", bucketName, pathName, fullName).Take(&prefixTreeNode).Error
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return prefixTreeNode, nil
-}
-
-// GetPrefixTreeObject get prefix tree node object by object id
-func (db *DB) GetPrefixTreeObject(ctx context.Context, objectID common.Hash, bucketName string) (*bsdb.SlashPrefixTreeNode, error) {
-	var prefixTreeNode *bsdb.SlashPrefixTreeNode
-	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("object_id = ?", objectID).Take(&prefixTreeNode).Error
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return prefixTreeNode, nil
-}
-
-// GetPrefixTreeCount get prefix tree nodes count by path and bucket name
-func (db *DB) GetPrefixTreeCount(ctx context.Context, pathName, bucketName string) (int64, error) {
-	var count int64
-	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("bucket_name = ?", bucketName).Where(bsdb.ExactName("path_name", pathName)).Count(&count).Error
-	if err != nil {
-		return 0, err
-	}
-	return count, nil
 }

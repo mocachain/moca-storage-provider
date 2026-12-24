@@ -57,10 +57,6 @@ type Impl struct {
 	ServiceName string
 }
 
-type ctxClearer interface {
-	ClearCtx()
-}
-
 func (i *Impl) ExportEpoch(block *coretypes.ResultBlock) error {
 	return nil
 }
@@ -153,10 +149,6 @@ func (i *Impl) Process(height uint64) error {
 	finalizeBlockEvents := events.FinalizeBlockEvents
 	txCount := len(txs)
 
-	// Global context added in the module to store event information for each block height.
-	// Example: Prefix tree module stores the count of folders and object creation status within the same block height.
-	// Context information is managed using Set(), Get(), and Clear() functions.
-	// This addition introduces a new process to the procedure and enables event handlers within the same block height to communicate with each other.
 	ctx := context.Background()
 	// 1. handle events in txs
 	allSQL, err := i.ExportEventsInTxs(ctx, block, txs, txHash)
@@ -210,13 +202,6 @@ func (i *Impl) Process(height uint64) error {
 		eventMap.Delete(heightKey)
 		txMap.Delete(heightKey)
 		txHashMap.Delete(heightKey)
-	}
-
-	// after each block height ends, clear the corresponding key value in ctx
-	for _, module := range i.Modules {
-		if eventModule, ok := module.(ctxClearer); ok {
-			eventModule.ClearCtx()
-		}
 	}
 
 	return nil
