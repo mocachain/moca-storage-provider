@@ -83,9 +83,85 @@ func TestSPExitSchedulerProduceSwapOutPlanLoadsSecondaryGVGsFromChain(t *testing
 	unit, ok := plan.swapOutUnitMap[makeSwapOutKey(expectedSwapOut)]
 	require.True(t, ok)
 	require.Zero(t, unit.swapOut.GetGlobalVirtualGroupFamilyId())
-	require.False(t, unit.isConflicted)
 	require.Equal(t, []uint32{uint32(18)}, unit.swapOut.GetGlobalVirtualGroupIds())
 	require.Equal(t, uint32(9), unit.swapOut.GetSuccessorSpId())
+}
+
+// A family with no successor outside its secondaries is left out of the plan, without a swap out,
+// and the other families and secondary gvgs are still planned.
+func TestSPExitSchedulerProduceSwapOutPlanSkipsFamilyWithoutSuccessor(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	manager := setup(t)
+	manager.baseApp.SetOperatorAddress("operator-1")
+	chain := consensus.NewMockConsensus(ctrl)
+	manager.baseApp.SetConsensus(chain)
+	manager.baseApp.SetGfSpClient(gfspclient.NewMockGfSpClientAPI(ctrl))
+	db := spdb.NewMockSPDB(ctrl)
+	manager.baseApp.SetGfSpDB(db)
+	virtualGroupManager := vgmgr.NewMockVirtualGroupManager(ctrl)
+	manager.virtualGroupManager = virtualGroupManager
+
+	selfSP := &sptypes.StorageProvider{Id: 1, OperatorAddress: "operator-1"}
+	chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return([]*virtualgrouptypes.GlobalVirtualGroupFamily{
+		{Id: 5, PrimarySpId: 1},
+		{Id: 6, PrimarySpId: 1},
+	}, nil)
+	chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(5)).Return([]*virtualgrouptypes.GlobalVirtualGroup{
+		{Id: 51, FamilyId: 5, PrimarySpId: 1, SecondarySpIds: []uint32{2, 8}},
+		{Id: 52, FamilyId: 5, PrimarySpId: 1, SecondarySpIds: []uint32{3, 9}},
+	}, nil)
+	chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(6)).Return([]*virtualgrouptypes.GlobalVirtualGroup{
+		{Id: 61, FamilyId: 6, PrimarySpId: 1, SecondarySpIds: []uint32{2, 3}},
+	}, nil)
+	chain.EXPECT().ListGlobalVirtualGroupFamilies(gomock.Any()).Return([]*virtualgrouptypes.GlobalVirtualGroupFamily{
+		{Id: 5, PrimarySpId: 1},
+		{Id: 6, PrimarySpId: 1},
+		{Id: 7, PrimarySpId: 2},
+	}, nil)
+	chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(7)).Return([]*virtualgrouptypes.GlobalVirtualGroup{
+		{Id: 71, FamilyId: 7, PrimarySpId: 2, SecondarySpIds: []uint32{1, 3}},
+	}, nil)
+
+	// sp 8 and sp 9 are the only candidates, and both are secondaries in family 5. The other sps leave, too.
+	chain.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
+		{Id: 1, Status: sptypes.STATUS_GRACEFUL_EXITING}, {Id: 2}, {Id: 3}, {Id: 8}, {Id: 9},
+		{Id: 10, Status: sptypes.STATUS_GRACEFUL_EXITING}, {Id: 11, Status: sptypes.STATUS_FORCED_EXITING},
+	}, nil)
+	virtualGroupManager.EXPECT().PickSPByFilter(gomock.Any()).DoAndReturn(
+		func(filter vgmgr.SPPickFilter) (*sptypes.StorageProvider, error) {
+			for _, id := range []uint32{8, 9} {
+				if filter.Check(id) {
+					return &sptypes.StorageProvider{Id: id}, nil
+				}
+			}
+			return nil, errors.New("no sp to pick")
+		}).AnyTimes()
+
+	familySwapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupFamilyId: 6, SuccessorSpId: 8}
+	secondarySwapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{71}, SuccessorSpId: 8}
+	sent := map[string]*virtualgrouptypes.MsgSwapOut{
+		makeSwapOutKey(familySwapOut):    familySwapOut,
+		makeSwapOutKey(secondarySwapOut): secondarySwapOut,
+	}
+	db.EXPECT().QuerySwapOutUnitInSrcSP(gomock.Any()).DoAndReturn(func(key string) (*spdb.SwapOutMeta, error) {
+		if msg, ok := sent[key]; ok {
+			return &spdb.SwapOutMeta{SwapOutMsg: msg}, nil
+		}
+		return nil, nil
+	}).AnyTimes()
+	db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil).Times(2)
+
+	scheduler := &SPExitScheduler{manager: manager, selfSP: selfSP}
+	plan, err := scheduler.produceSwapOutPlan(true)
+	require.NoError(t, err)
+
+	keys := make([]string, 0, len(plan.swapOutUnitMap))
+	for key := range plan.swapOutUnitMap {
+		keys = append(keys, key)
+	}
+	require.ElementsMatch(t, []string{makeSwapOutKey(familySwapOut), makeSwapOutKey(secondarySwapOut)}, keys)
 }
 
 func TestSPExitSchedulerListSecondaryGVGsFromChainScansFamiliesOnce(t *testing.T) {

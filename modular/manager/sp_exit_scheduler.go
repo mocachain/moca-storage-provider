@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,15 +53,6 @@ var _ vgmgr.SPPickFilter = &PickDestSPFilter{}
 // which is used by src sp to pick dest sp.
 type PickDestSPFilter struct {
 	excludedSPIDs []uint32
-}
-
-// NewPickDestSPFilterWithMap returns a PickDestSPFilter instance.
-func NewPickDestSPFilterWithMap(m map[uint32]int) *PickDestSPFilter {
-	spIDs := make([]uint32, 0)
-	for spID := range m {
-		spIDs = append(spIDs, spID)
-	}
-	return &PickDestSPFilter{excludedSPIDs: spIDs}
 }
 
 // NewPickDestSPFilterWithSlice returns a PickDestSPFilter instance.
@@ -489,8 +481,7 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 		}
 
 		sUnit := &SwapOutUnit{
-			isConflicted: false,
-			swapOut:      swapOut,
+			swapOut: swapOut,
 		}
 		plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
 	}
@@ -546,9 +537,7 @@ func (s *SPExitScheduler) listSecondaryGVGsFromChain() ([]*virtualgrouptypes.Glo
 
 // SwapOutUnit is used by swap out plan and task runner.
 type SwapOutUnit struct {
-	isConflicted       bool                          // is used by src sp.
-	conflictedFamilyID uint32                        // is meaningful when swap out is conflicted
-	swapOut            *virtualgrouptypes.MsgSwapOut // is used by srd/dest sp.
+	swapOut *virtualgrouptypes.MsgSwapOut // is used by srd/dest sp.
 
 	// check completed swap out's gvg, and send tx
 	completedGVGMutex sync.RWMutex
@@ -637,71 +626,12 @@ func NewSrcSPSwapOutPlan(m *ManageModular, s *SPExitScheduler, v vgmgr.VirtualGr
 	}
 }
 
-// add family swap out if all conflicted is resolved.
-func (plan *SrcSPSwapOutPlan) recheckConflictAndAddFamilySwapOut(s *SwapOutUnit) error {
-	var (
-		err                    error
-		familyGVGs             []*virtualgrouptypes.GlobalVirtualGroup
-		familySecondarySPIDMap = make(map[uint32]int)
-		destFamilySP           *sptypes.StorageProvider
-	)
-	if familyGVGs, err = plan.manager.baseApp.Consensus().ListGlobalVirtualGroupsByFamilyID(context.Background(),
-		s.conflictedFamilyID); err != nil {
-		log.Errorw("failed to query family gvg", "family_id", s.conflictedFamilyID, "error", err)
-		return err
-	}
-	for _, gvg := range familyGVGs {
-		for _, secondarySPID := range gvg.GetSecondarySpIds() {
-			familySecondarySPIDMap[secondarySPID] = familySecondarySPIDMap[secondarySPID] + 1
-		}
-	}
-	if destFamilySP, err = plan.virtualGroupManager.PickSPByFilter(NewPickDestSPFilterWithMap(familySecondarySPIDMap)); err != nil {
-		// still has conflict
-		return nil
-	}
-
-	// conflict has been resolved, produce family swap out.
-	swapOut := &virtualgrouptypes.MsgSwapOut{
-		StorageProvider:            plan.scheduler.selfSP.GetOperatorAddress(),
-		GlobalVirtualGroupFamilyId: s.conflictedFamilyID,
-		SuccessorSpId:              destFamilySP.GetId(),
-	}
-
-	swapOut, err = GetSwapOutApprovalAndSendTx(plan.manager.baseApp, destFamilySP, swapOut)
-	if err != nil {
-		return err
-	}
-	sUnit := &SwapOutUnit{
-		isConflicted: false,
-		swapOut:      swapOut,
-	}
-
-	plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
-
-	if err = plan.manager.baseApp.GfSpDB().InsertSwapOutUnit(&spdb.SwapOutMeta{
-		SwapOutKey: makeSwapOutKey(sUnit.swapOut),
-		IsDestSP:   false,
-		SwapOutMsg: sUnit.swapOut,
-	}); err != nil {
-		log.Infow("failed to store swap out plan to db", "swap_unit", sUnit, "error", err)
-		return err
-	}
-	return nil
-}
-
 func (plan *SrcSPSwapOutPlan) checkAllCompletedAndSendCompleteSPExitTx() error {
 	// check completed
-	for key, runningSwapOut := range plan.swapOutUnitMap {
+	for key := range plan.swapOutUnitMap {
 		if _, found := plan.completedSwapOut[key]; !found { // not completed
 			log.Infow("swap out list are not all completed", "not_completed_swap_out", key)
 			return nil
-		}
-		if runningSwapOut.isConflicted {
-			swapKey := swapOutFamilyKeyPrefix + util.Uint32ToString(runningSwapOut.conflictedFamilyID)
-			if _, found := plan.completedSwapOut[swapKey]; !found { // not completed
-				log.Infow("swap out list are not all completed", "not_completed_swap_out", swapKey)
-				return nil
-			}
 		}
 	}
 
@@ -717,20 +647,12 @@ func (plan *SrcSPSwapOutPlan) checkAllCompletedAndSendCompleteSPExitTx() error {
 // CheckAndSendCompleteSPExitTx is used to update swap out status anc check whether all swap out are finished.
 // Send sp exit tx when all swap out are completed.
 func (plan *SrcSPSwapOutPlan) CheckAndSendCompleteSPExitTx(event *virtualgrouptypes.EventCompleteSwapOut) error {
-	var err error
 	plan.swapOutUnitMapMutex.Lock()
 	defer plan.swapOutUnitMapMutex.Unlock()
 
-	if _, found := plan.swapOutUnitMap[makeEventSwapOutKey(event)]; !found {
+	unit, found := plan.swapOutUnitMap[makeEventSwapOutKey(event)]
+	if !found {
 		return fmt.Errorf("not found swap out key")
-	}
-
-	unit := plan.swapOutUnitMap[makeEventSwapOutKey(event)]
-	if unit.isConflicted {
-		err = plan.recheckConflictAndAddFamilySwapOut(unit)
-		if err != nil {
-			return err
-		}
 	}
 	plan.completedSwapOut[makeEventSwapOutKey(event)] = unit
 	return plan.checkAllCompletedAndSendCompleteSPExitTx()
@@ -1090,28 +1012,12 @@ func (runner *DestSPTaskRunner) startDestSPSchedule() {
 
 /*
 FamilyConflictChecker
-1.Current virtual group and sp status
 
 	sp_list=[sp1,sp2,sp3,sp4,sp5,sp6,sp7,sp8]
 	family1 = {primary=sp1, gvg1=(sp1,sp2,sp3,sp4,sp5,sp6,sp7), gvg2=(sp1,sp2,sp3,sp4,sp5,sp6,sp8))}
 
-2.Resolve conflict
-
-	sp1 exit, cannot pick a sp to replace sp1, there is a conflict.
-	resolveConflictGVGMigrateUnits = gvg1=(sp1,sp2,sp3,sp4,sp5,sp6,sp7)->gvg1=(sp1,sp2,sp3,sp4,sp5,sp6,sp8)
-
-3.After resolve conflict
-
-	family1 = {primary=sp1, gvg1=(sp1,sp2,sp3,sp4,sp5,sp6,sp8), gvg2=(sp1,sp2,sp3,sp4,sp5,sp6,sp8))}
-
-4.Primary migrate
-
-	pick dst_primary_sp=sp7, and migrate family:
-	family1 = {primary=sp7, gvg1=(sp1,sp2,sp3,sp4,sp5,sp6,sp8), gvg2=(sp7,sp2,sp3,sp4,sp5,sp6,sp8))}
-
-5.Complete sp exit
-
-	sp1 complete sp exit.
+	sp1 exits. Every other sp is a secondary of a gvg in family1, so no sp can replace sp1 as its primary:
+	family1 is left out of the swap out plan, and another sp takes it over with a family swap in.
 */
 type FamilyConflictChecker struct {
 	vgf    *virtualgrouptypes.GlobalVirtualGroupFamily
@@ -1131,75 +1037,33 @@ func NewFamilyConflictChecker(f *virtualgrouptypes.GlobalVirtualGroupFamily, p *
 // GenerateSwapOutUnits generate the family swap out units.
 func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) ([]*SwapOutUnit, error) {
 	var (
-		err                    error
-		familyGVGs             []*virtualgrouptypes.GlobalVirtualGroup
-		hasPrimaryGVG          bool
-		familySecondarySPIDMap = make(map[uint32]int)
-		destFamilySP           *sptypes.StorageProvider
-		swapOutUnits           = make([]*SwapOutUnit, 0)
+		err                  error
+		familyGVGs           []*virtualgrouptypes.GlobalVirtualGroup
+		hasPrimaryGVG        bool
+		familySecondarySPIDs []uint32
+		destFamilySP         *sptypes.StorageProvider
+		swapOutUnits         = make([]*SwapOutUnit, 0)
 	)
 	if familyGVGs, err = checker.plan.manager.baseApp.Consensus().ListGlobalVirtualGroupsByFamilyID(context.Background(), checker.vgf.GetId()); err != nil {
 		log.Errorw("failed to generate swap out units due to list virtual groups by family id", "error", err)
 		return nil, err
 	}
 	for _, gvg := range familyGVGs {
-		for _, secondarySPID := range gvg.GetSecondarySpIds() {
-			familySecondarySPIDMap[secondarySPID] = familySecondarySPIDMap[secondarySPID] + 1
-		}
+		familySecondarySPIDs = append(familySecondarySPIDs, gvg.GetSecondarySpIds()...)
 		hasPrimaryGVG = true
 	}
 	if hasPrimaryGVG {
 		// check conflicts.
-		if destFamilySP, err = checker.plan.virtualGroupManager.PickSPByFilter(NewPickDestSPFilterWithMap(familySecondarySPIDMap)); err != nil {
-			// primary family migrate has conflicts, choose a sp with fewer conflicts.
-			secondarySPIDBindingLeastGVGs := familyGVGs[0].GetSecondarySpIds()[0]
-			for spID, count := range familySecondarySPIDMap {
-				if count < familySecondarySPIDMap[secondarySPIDBindingLeastGVGs] {
-					secondarySPIDBindingLeastGVGs = spID
-				}
+		if destFamilySP, err = checker.plan.virtualGroupManager.PickSPByFilter(NewPickDestSPFilterWithSlice(familySecondarySPIDs)); err != nil {
+			exists, listErr := checker.successorExists(familySecondarySPIDs)
+			if listErr != nil {
+				return nil, fmt.Errorf("failed to list the sps that can take over family %d: %w", checker.vgf.GetId(), listErr)
 			}
-			// resolve conflict, swap out secondarySPIDBindingLeastGVGs.
-			for _, gvg := range familyGVGs {
-				if redundancyIndex, _ := util.GetSecondarySPIndexFromGVG(gvg, secondarySPIDBindingLeastGVGs); redundancyIndex >= 0 {
-					// gvg has conflicts.
-					destSecondarySP, pickErr := checker.plan.virtualGroupManager.PickSPByFilter(NewPickDestSPFilterWithSlice(gvg.GetSecondarySpIds()))
-					if pickErr != nil {
-						log.Errorw("failed to check conflict due to pick secondary sp", "gvg", gvg, "error", pickErr)
-						return nil, pickErr
-					}
-
-					swapOut := &virtualgrouptypes.MsgSwapOut{
-						StorageProvider:            checker.selfSP.GetOperatorAddress(),
-						GlobalVirtualGroupFamilyId: 0,
-						GlobalVirtualGroupIds:      []uint32{gvg.GetId()},
-						SuccessorSpId:              destSecondarySP.GetId(),
-					}
-
-					needSendTX := true
-					if buildMetaByDB {
-						// check db meta, avoid repeated send tx
-						swapOutDBMeta, _ := checker.plan.manager.baseApp.GfSpDB().QuerySwapOutUnitInSrcSP(makeSwapOutKey(swapOut))
-						if swapOutDBMeta != nil {
-							if swapOutDBMeta.SwapOutMsg.SuccessorSpId == swapOut.SuccessorSpId {
-								needSendTX = false
-							}
-						}
-					}
-
-					if needSendTX {
-						swapOut, err = GetSwapOutApprovalAndSendTx(checker.plan.manager.baseApp, destSecondarySP, swapOut)
-						if err != nil {
-							return nil, err
-						}
-					}
-
-					swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-						isConflicted:       true,
-						conflictedFamilyID: checker.vgf.GetId(),
-						swapOut:            swapOut,
-					})
-				}
+			if exists {
+				return nil, fmt.Errorf("the successor of family %d is not available: %w", checker.vgf.GetId(), err)
 			}
+			log.Warnw("leave a family without a free successor out of the swap out plan",
+				"family_id", checker.vgf.GetId(), "error", err)
 		} else { // has no conflicts
 			swapOut := &virtualgrouptypes.MsgSwapOut{
 				StorageProvider:            checker.selfSP.GetOperatorAddress(),
@@ -1225,12 +1089,24 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 			}
 
 			swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-				isConflicted: false,
-				swapOut:      swapOut,
+				swapOut: swapOut,
 			})
 		}
 	}
 	return swapOutUnits, nil
+}
+
+// successorExists reports whether the chain has an sp that can replace the exiting sp as the primary of the family, now or
+// after its maintenance.
+func (checker *FamilyConflictChecker) successorExists(secondarySPIDs []uint32) (bool, error) {
+	sps, err := checker.plan.manager.baseApp.Consensus().ListSPs(context.Background())
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(sps, func(sp *sptypes.StorageProvider) bool {
+		return sp.GetId() != checker.selfSP.GetId() && !slices.Contains(secondarySPIDs, sp.GetId()) &&
+			(sp.IsInService() || sp.GetStatus() == sptypes.STATUS_IN_MAINTENANCE)
+	}), nil
 }
 
 // GetSwapOutApprovalAndSendTx is used to get approval from dest sp and notify it to start migrate swap out's gvg tasks.
