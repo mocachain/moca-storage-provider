@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	sdktypes "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 
+	"github.com/mocachain/moca/v2/types/common"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
@@ -439,10 +441,39 @@ func TestGetSwapOutApprovalAndSendTxReturnsSendError(t *testing.T) {
 	approval := &virtualgrouptypes.MsgSwapOut{StorageProvider: "0xoperator", SuccessorSpId: 2, GlobalVirtualGroupFamilyId: 1}
 	client.EXPECT().GetSwapOutApproval(gomock.Any(), destSP.GetEndpoint(), msg).Return(approval, nil)
 	sendErr := errors.New("failed to broadcast swap out tx")
-	client.EXPECT().SwapOut(gomock.Any(), approval).Return("", sendErr).Times(confirmRetryNumber)
+	client.EXPECT().SwapOut(gomock.Any(), msg).Return("", sendErr).Times(confirmRetryNumber)
 
 	got, err := GetSwapOutApprovalAndSendTx(manager.baseApp, destSP, msg)
 
 	require.ErrorIs(t, err, sendErr)
 	require.Nil(t, got)
+}
+
+// The exiting SP sends the swap out that it asked for with the approval of the successor's reply.
+func TestGetSwapOutApprovalAndSendTxSendsOwnMessage(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	manager := setup(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	manager.baseApp.SetGfSpClient(client)
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().ConfirmTransaction(gomock.Any(), "hash").Return(&sdktypes.TxResponse{}, nil)
+	manager.baseApp.SetConsensus(chain)
+
+	approval := &common.Approval{ExpiredHeight: 100, Sig: []byte("signature")}
+	client.EXPECT().GetSwapOutApproval(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtualgrouptypes.MsgSwapOut{
+		StorageProvider: "operator-2", GlobalVirtualGroupIds: []uint32{19}, SuccessorSpId: 3, SuccessorSpApproval: approval,
+	}, nil)
+	want := &virtualgrouptypes.MsgSwapOut{
+		StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{18}, SuccessorSpId: 2, SuccessorSpApproval: approval,
+	}
+	client.EXPECT().SwapOut(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, sent *virtualgrouptypes.MsgSwapOut) (string, error) {
+			require.Equal(t, want, sent)
+			return "hash", nil
+		})
+
+	got, err := GetSwapOutApprovalAndSendTx(manager.baseApp, &sptypes.StorageProvider{Id: 2},
+		&virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{18}, SuccessorSpId: 2})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }

@@ -1109,35 +1109,34 @@ func (checker *FamilyConflictChecker) successorExists(secondarySPIDs []uint32) (
 	}), nil
 }
 
-// GetSwapOutApprovalAndSendTx is used to get approval from dest sp and notify it to start migrate swap out's gvg tasks.
-func GetSwapOutApprovalAndSendTx(baseApp *gfspapp.GfSpBaseApp, destSP *sptypes.StorageProvider, originMsg *virtualgrouptypes.MsgSwapOut) (*virtualgrouptypes.MsgSwapOut, error) {
-	var (
-		ctx             = context.Background()
-		err             error
-		approvalSwapOut *virtualgrouptypes.MsgSwapOut
-	)
-	if approvalSwapOut, err = baseApp.GfSpClient().GetSwapOutApproval(ctx, destSP.GetEndpoint(), originMsg); err != nil {
-		log.Errorw("failed to get swap out approval from dest sp", "dest_sp", destSP.GetEndpoint(), "swap_out_msg", approvalSwapOut, "error", err)
+// GetSwapOutApprovalAndSendTx adds the approval of the dest sp to the swap out and sends it to the chain.
+func GetSwapOutApprovalAndSendTx(baseApp *gfspapp.GfSpBaseApp, destSP *sptypes.StorageProvider, swapOut *virtualgrouptypes.MsgSwapOut) (*virtualgrouptypes.MsgSwapOut, error) {
+	ctx := context.Background()
+	approved, err := baseApp.GfSpClient().GetSwapOutApproval(ctx, destSP.GetEndpoint(), swapOut)
+	if err != nil {
+		log.Errorw("failed to get swap out approval from dest sp", "dest_sp", destSP.GetEndpoint(), "swap_out_msg", swapOut, "error", err)
 		return nil, err
 	}
+	// the approval comes from the reply
+	swapOut.SuccessorSpApproval = approved.GetSuccessorSpApproval()
 	if err = SendAndConfirmTx(baseApp.Consensus(),
 		func() (string, error) {
 			var (
 				txHash string
 				txErr  error
 			)
-			if txHash, txErr = baseApp.GfSpClient().SwapOut(ctx, approvalSwapOut); txErr != nil && !isAlreadyExists(txErr) {
-				log.Errorw("failed to send swap out tx to chain", "swap_out_msg", approvalSwapOut, "error", txErr)
+			if txHash, txErr = baseApp.GfSpClient().SwapOut(ctx, swapOut); txErr != nil && !isAlreadyExists(txErr) {
+				log.Errorw("failed to send swap out tx to chain", "swap_out_msg", swapOut, "error", txErr)
 				return "", txErr
 			}
 			return txHash, nil
 		}); err != nil {
-		log.Errorw("failed to send swap out tx and confirm", "swap_out_msg", approvalSwapOut, "error", err)
+		log.Errorw("failed to send swap out tx and confirm", "swap_out_msg", swapOut, "error", err)
 		return nil, err
 	}
 
-	log.Infow("succeed to get approval and send swap out tx", "dest_sp", destSP.GetEndpoint(), "swap_out_msg", approvalSwapOut)
-	return approvalSwapOut, nil
+	log.Infow("succeed to get approval and send swap out tx", "dest_sp", destSP.GetEndpoint(), "swap_out_msg", swapOut)
+	return swapOut, nil
 }
 
 func SendAndConfirmCompleteSwapOutTx(baseApp *gfspapp.GfSpBaseApp, msg *virtualgrouptypes.MsgCompleteSwapOut) error {
