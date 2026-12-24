@@ -2,6 +2,8 @@ package p2pnode
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -14,9 +16,12 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/consensus"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -80,6 +85,37 @@ func TestApprovalHandlers_IgnoreInvalidObjectID(t *testing.T) {
 
 	protocol.onGetApprovalRequest(newReceivedStream(t, task))
 	protocol.onGetApprovalResponse(newReceivedStream(t, task))
+}
+
+func TestOnGetApprovalRequest_ExpiredHeightUsesChainParams(t *testing.T) {
+	km, err := setupKM()
+	require.NoError(t, err)
+	protocol := newApprovalProtocol(km.GetAddr().String(), "0x2000000000000000000000000000000000000002")
+	ctrl := gomock.NewController(t)
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(1000), nil)
+	chain.EXPECT().QueryStorageParams(gomock.Any()).Return(
+		&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{RedundantDataChunkNum: 4}}, nil).MaxTimes(1)
+	protocol.node.baseApp.SetConsensus(chain)
+	var approvedHeight uint64
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().SignReplicatePieceApproval(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, task coretask.ApprovalReplicatePieceTask) ([]byte, error) {
+			approvedHeight = task.GetExpiredHeight()
+			return nil, errors.New("not signed")
+		}).MaxTimes(1)
+	protocol.node.baseApp.SetGfSpClient(client)
+
+	task := newApprovalTask()
+	task.ObjectInfo.PayloadSize = 5 * 8 * 5000 << 20
+	task.StorageParams.VersionedParams.RedundantDataChunkNum = 9
+	task.SetAskSpOperatorAddress(km.GetAddr().String())
+	signature, err := km.Sign(task.GetSignBytes())
+	require.NoError(t, err)
+	task.SetAskSignature(signature)
+
+	protocol.onGetApprovalRequest(newReceivedStream(t, task))
+	assert.Equal(t, uint64(1000+5000+100), approvedHeight)
 }
 
 func TestNotifyApprovalResponse_DoesNotBlockWhenChannelFull(t *testing.T) {

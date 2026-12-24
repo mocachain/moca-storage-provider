@@ -3,7 +3,6 @@ package p2pnode
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -108,18 +107,20 @@ func (a *ApprovalProtocol) notifyApprovalResponse(
 	}
 }
 
-func (a *ApprovalProtocol) ComputeApprovalExpiredHeight(task coretask.ApprovalReplicatePieceTask) (uint64, error) {
-	if task == nil || task.GetObjectInfo() == nil || task.GetStorageParams() == nil {
-		return 0, fmt.Errorf("ask replicate piece approval param invalied")
+// ComputeApprovalExpiredHeight returns for how many blocks the approval of an object of payloadSize bytes is valid, with
+// the number of data chunks that the storage params of the chain set.
+func (a *ApprovalProtocol) ComputeApprovalExpiredHeight(ctx context.Context, payloadSize uint64) (uint64, error) {
+	params, err := a.node.baseApp.Consensus().QueryStorageParams(ctx)
+	if err != nil {
+		return 0, err
 	}
 	var (
 		computeUnit      uint64 = 1024 * 1024
 		speedUnit        uint64 = 8
 		redundancyHeight uint64 = 100
 	)
-	totalUnit := task.GetObjectInfo().GetPayloadSize() /
-		uint64(task.GetStorageParams().VersionedParams.GetRedundantDataChunkNum()+1) / computeUnit
-	return totalUnit/speedUnit + redundancyHeight, nil
+	totalUnit := payloadSize / (uint64(params.GetRedundantDataChunkNum()) + 1) / computeUnit
+	return max(totalUnit/speedUnit+redundancyHeight, a.node.secondaryApprovalExpiredHeight), nil
 }
 
 var (
@@ -175,9 +176,11 @@ func (a *ApprovalProtocol) onGetApprovalRequest(s network.Stream) {
 			"remote", s.Conn().RemotePeer(), "error", err)
 		return
 	}
-	expiredHeight, _ := a.ComputeApprovalExpiredHeight(req)
-	if expiredHeight < a.node.secondaryApprovalExpiredHeight {
-		expiredHeight = a.node.secondaryApprovalExpiredHeight
+	expiredHeight, err := a.ComputeApprovalExpiredHeight(ctx, req.GetObjectInfo().GetPayloadSize())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to compute the approval expired height", "local", s.Conn().LocalPeer(),
+			"remote", s.Conn().RemotePeer(), "error", err)
+		return
 	}
 	log.CtxErrorw(ctx, "allow replicate piece approval", "expired_height", expiredHeight)
 	req.SetExpiredHeight(current + expiredHeight)
