@@ -1,0 +1,401 @@
+package manager
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	sdkmath "cosmossdk.io/math"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/core/vgmgr"
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/test"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
+	"github.com/mocachain/moca-storage-provider/store/config"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
+	storetypes "github.com/mocachain/moca-storage-provider/store/types"
+
+	sptypes "github.com/mocachain/moca/v2/x/sp/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
+)
+
+// The tests in this file run the bucket migrate scheduler on the SP database of a MySQL server: the one that
+// "make test-mysql" provides on 127.0.0.1:3306 (root/root), or the one that BLOCKSYNCER_TEST_DB_ADDRESS/_USER/_PASSWORD
+// point at. They are skipped when nothing listens there.
+
+const (
+	migrateTestBucket = uint64(7)
+	migrateTestSrcSP  = uint32(2)
+	migrateTestDestSP = uint32(1)
+)
+
+func migrateTestEnv(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+// newMigrateStore returns the SP database on a new schema of the test MySQL server.
+func newMigrateStore(t *testing.T) spdb.SPDB {
+	t.Helper()
+	user := migrateTestEnv("BLOCKSYNCER_TEST_DB_USER", "root")
+	password := migrateTestEnv("BLOCKSYNCER_TEST_DB_PASSWORD", "root")
+	address := migrateTestEnv("BLOCKSYNCER_TEST_DB_ADDRESS", "127.0.0.1:3306")
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Skipf("no mysql server at %s, 'make test-mysql' starts one: %v", address, err)
+	}
+	_ = conn.Close()
+	name := test.CreateDatabase(t, user, password, address, "manager_migrate")
+	store, err := sqldb.NewSpDB(&config.SQLDBConfig{User: user, Passwd: password, Address: address, Database: name})
+	require.NoError(t, err)
+	return store
+}
+
+// migrateWorld is what the destination SP of a bucket migration sees of the chain and of the source SP. It outlives
+// the processes of the destination SP.
+type migrateWorld struct {
+	mu           sync.Mutex
+	gvgs         []*virtualgrouptypes.GlobalVirtualGroup // the gvgs of the bucket at the source SP
+	bucketErr    func() error                            // what the chain answers when it is asked for the bucket, nil for the bucket
+	bucketStatus storagetypes.BucketStatus
+	quotaErr     error // what the source SP answers when it is asked for the quota of the bucket
+	destGVGs     []uint32
+	firstDestGVG uint32 // the id of the first of them, 77 if it is not set
+	preDeducts   int
+	completed    []*storagetypes.MsgCompleteMigrateBucket
+	posts        []*gfsptask.GfSpBucketMigrationInfo
+}
+
+func (w *migrateWorld) set(change func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	change()
+}
+
+func (w *migrateWorld) completeMsgs() []*storagetypes.MsgCompleteMigrateBucket {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]*storagetypes.MsgCompleteMigrateBucket(nil), w.completed...)
+}
+
+func (w *migrateWorld) openEvent() *metadatatypes.ListMigrateBucketEvents {
+	return &metadatatypes.ListMigrateBucketEvents{Event: &storagetypes.EventMigrationBucket{
+		BucketName: "bucket", BucketId: sdkmath.NewUint(migrateTestBucket), DstPrimarySpId: migrateTestDestSP,
+	}}
+}
+
+// migrateProcess is one run of the manager of the destination SP.
+type migrateProcess struct {
+	manager   *ManageModular
+	scheduler *BucketMigrateScheduler
+}
+
+// start runs a new process of the destination SP on store, as after a restart.
+func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	// the deposits are set, as in what the chain answers: a task with an unset one is changed when it is encoded
+	srcSP := &sptypes.StorageProvider{Id: migrateTestSrcSP, Endpoint: "http://src", TotalDeposit: sdkmath.ZeroInt()}
+	destSP := &sptypes.StorageProvider{Id: migrateTestDestSP, Endpoint: "http://dest", TotalDeposit: sdkmath.ZeroInt()}
+	destGVG := func(id uint32) *virtualgrouptypes.GlobalVirtualGroup {
+		return &virtualgrouptypes.GlobalVirtualGroup{Id: id, FamilyId: 9, PrimarySpId: migrateTestDestSP, TotalDeposit: sdkmath.ZeroInt()}
+	}
+	for _, gvg := range w.gvgs {
+		if gvg.TotalDeposit.IsNil() {
+			gvg.TotalDeposit = sdkmath.ZeroInt()
+		}
+	}
+
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(destSP, nil).AnyTimes()
+	chain.EXPECT().QuerySPFreeQuota(gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	chain.EXPECT().QueryBucketInfoById(gomock.Any(), migrateTestBucket).DoAndReturn(
+		func(context.Context, uint64) (*storagetypes.BucketInfo, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.bucketErr != nil {
+				if err := w.bucketErr(); err != nil {
+					return nil, err
+				}
+			}
+			return &storagetypes.BucketInfo{
+				Id: sdkmath.NewUint(migrateTestBucket), BucketName: "bucket", BucketStatus: w.bucketStatus, GlobalVirtualGroupFamilyId: 5,
+			}, nil
+		}).AnyTimes()
+	chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(5)).Return(
+		&virtualgrouptypes.GlobalVirtualGroupFamily{Id: 5, PrimarySpId: migrateTestSrcSP}, nil).AnyTimes()
+	chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, id uint32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			for _, picked := range w.destGVGs {
+				if picked == id {
+					return destGVG(id), nil
+				}
+			}
+			return nil, errors.New("not a gvg that this sp picked for the migration")
+		}).AnyTimes()
+
+	groups := vgmgr.NewMockVirtualGroupManager(ctrl)
+	groups.EXPECT().QuerySPByID(migrateTestSrcSP).Return(srcSP, nil).AnyTimes()
+	groups.EXPECT().QuerySPByID(migrateTestDestSP).Return(destSP, nil).AnyTimes()
+	groups.EXPECT().PickGlobalVirtualGroupForBucketMigrate(gomock.Any()).DoAndReturn(
+		func(vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			id := cmp.Or(w.firstDestGVG, 77) + uint32(len(w.destGVGs))
+			w.destGVGs = append(w.destGVGs, id)
+			return &vgmgr.GlobalVirtualGroupMeta{ID: id, FamilyID: 9, PrimarySPID: migrateTestDestSP}, nil
+		}).AnyTimes()
+	groups.EXPECT().PickVirtualGroupFamily(gomock.Any()).Return(&vgmgr.VirtualGroupFamilyMeta{ID: 9}, nil).AnyTimes()
+
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().ListMigrateBucketEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		[]*metadatatypes.ListMigrateBucketEvents{w.openEvent()}, nil).AnyTimes()
+	client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), migrateTestBucket).DoAndReturn(
+		func(context.Context, uint64, ...any) ([]*virtualgrouptypes.GlobalVirtualGroup, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.gvgs, nil
+		}).AnyTimes()
+	client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("signature"), nil).AnyTimes()
+	client.EXPECT().PreMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
+		func(context.Context, string, *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+			w.set(func() { w.preDeducts++ })
+			return gfsptask.GfSpBucketQuotaInfo{}, nil
+		}).AnyTimes()
+	client.EXPECT().QueryLatestBucketQuota(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
+		func(context.Context, string, *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return gfsptask.GfSpBucketQuotaInfo{BucketId: migrateTestBucket, Month: "2026-12", BucketName: "bucket"}, w.quotaErr
+		}).AnyTimes()
+	client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(migrateTestBucket), true).DoAndReturn(
+		func(context.Context, int64, bool, ...any) (*metadatatypes.Bucket, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return &metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{
+				Id: sdkmath.NewUint(migrateTestBucket), BucketName: "bucket", BucketStatus: w.bucketStatus,
+			}}, nil
+		}).AnyTimes()
+	client.EXPECT().CompleteMigrateBucket(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, msg *storagetypes.MsgCompleteMigrateBucket) (string, error) {
+			w.set(func() { w.completed = append(w.completed, msg) })
+			return "tx", nil
+		}).AnyTimes()
+	client.EXPECT().PostMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+			w.set(func() { w.posts = append(w.posts, msg) })
+			return gfsptask.GfSpBucketQuotaInfo{}, nil
+		}).AnyTimes()
+	// the cleanup after a cancelled or rejected migration starts ten seconds later, on its own
+	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in these tests")).AnyTimes()
+
+	manager := setup(t)
+	manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
+	manager.migrateGVGQueue.SetRetireTaskStrategy(manager.GCMigrateGVGQueue)
+	manager.migrateGVGQueue.SetFilterTaskStrategy(manager.FilterGVGTask)
+	manager.virtualGroupManager = groups
+	manager.baseApp.SetGfSpDB(store)
+	manager.baseApp.SetGfSpClient(client)
+	manager.baseApp.SetConsensus(chain)
+
+	scheduler := &BucketMigrateScheduler{}
+	manager.bucketMigrateScheduler = scheduler
+	require.NoError(t, scheduler.Init(manager))
+	process := &migrateProcess{manager: manager, scheduler: scheduler}
+	t.Cleanup(process.kill)
+	return process
+}
+
+// poll does what one round of the scheduler's subscribe loop does with the open migration of the bucket.
+func (p *migrateProcess) poll(w *migrateWorld) {
+	_ = p.scheduler.processEvents(w.openEvent())
+}
+
+// kill stops the plans of the process.
+func (p *migrateProcess) kill() {
+	if plan, err := p.scheduler.getExecutePlanByBucketID(migrateTestBucket); err == nil {
+		plan.stopSPSchedule()
+	}
+}
+
+func migrateTestTaskKey(srcGVG uint32) coretask.TKey {
+	return gfsptask.GfSpMigrateGVGTaskKey(srcGVG, migrateTestBucket, piecestore.PrimarySPRedundancyIndex)
+}
+
+// task waits for the task of a gvg in the queue and returns a copy of it, as the executor that it is dispatched to
+// has one.
+func (p *migrateProcess) task(t *testing.T, srcGVG uint32) *gfsptask.GfSpMigrateGVGTask {
+	t.Helper()
+	key := migrateTestTaskKey(srcGVG)
+	require.Eventually(t, func() bool { return p.manager.migrateGVGQueue.Has(key) }, 5*time.Second, 10*time.Millisecond,
+		"no task in the queue for gvg %d", srcGVG)
+	queued := p.manager.migrateGVGQueue.PopByKey(key).(*gfsptask.GfSpMigrateGVGTask)
+	require.NoError(t, p.manager.migrateGVGQueue.Push(queued))
+	sent, err := queued.Marshal()
+	require.NoError(t, err)
+	dispatched := &gfsptask.GfSpMigrateGVGTask{}
+	require.NoError(t, dispatched.Unmarshal(sent))
+	return dispatched
+}
+
+// A bucket migration goes on after each restart of the destination SP: a gvg that was being copied is copied on from
+// the object it had reached and into the gvg that was picked for it, the source SP is asked to deduct quota once, the
+// transaction that completes the migration is sent although it could not be sent when the last gvg was reported, it is
+// sent again while the chain has not completed the migration, and the migration ends although the chain completed it
+// while the SP was down.
+func TestBucketMigrationGoesOnAfterRestart(t *testing.T) {
+	store := newMigrateStore(t)
+	ctx := context.Background()
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+		gvgs: []*virtualgrouptypes.GlobalVirtualGroup{
+			{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}, {Id: 19, FamilyId: 5, PrimarySpId: migrateTestSrcSP},
+		},
+	}
+	savedDestGVGs := func() map[uint32]uint32 {
+		units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+		require.NoError(t, err)
+		saved := make(map[uint32]uint32)
+		for _, unit := range units {
+			saved[unit.GlobalVirtualGroupID] = unit.DestGlobalVirtualGroupID
+		}
+		return saved
+	}
+	state := func() storetypes.BucketMigrationState {
+		saved, err := store.QueryMigrateBucketState(migrateTestBucket)
+		require.NoError(t, err)
+		return storetypes.BucketMigrationState(saved)
+	}
+
+	first := world.start(t, store)
+	first.poll(world)
+	half, whole := first.task(t, 18), first.task(t, 19)
+	picked := savedDestGVGs()
+	require.Len(t, picked, 2)
+	half.SetLastMigratedObjectID(40)
+	require.NoError(t, first.manager.HandleMigrateGVGTask(ctx, half))
+	whole.SetLastMigratedObjectID(90)
+	whole.SetFinished(true)
+	require.NoError(t, first.manager.HandleMigrateGVGTask(ctx, whole))
+	first.kill()
+
+	second := world.start(t, store)
+	second.poll(world)
+	half = second.task(t, 18)
+	require.Equal(t, uint64(40), half.GetLastMigratedObjectID())
+	require.Equal(t, picked[18], half.GetDestGvg().GetId())
+	require.Equal(t, picked, savedDestGVGs())
+	require.Equal(t, 1, world.preDeducts)
+
+	world.set(func() { world.quotaErr = errors.New("the source sp does not answer") })
+	half.SetLastMigratedObjectID(80)
+	half.SetFinished(true)
+	require.Error(t, second.manager.HandleMigrateGVGTask(ctx, half))
+	require.Empty(t, world.completeMsgs())
+	second.kill()
+
+	world.set(func() { world.quotaErr = nil })
+	third := world.start(t, store)
+	third.poll(world)
+	require.Eventually(t, func() bool { return len(world.completeMsgs()) == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the transaction that completes the migration is not sent")
+	mapping := make(map[uint32]uint32)
+	for _, gvg := range world.completeMsgs()[0].GvgMappings {
+		mapping[gvg.SrcGlobalVirtualGroupId] = gvg.DstGlobalVirtualGroupId
+	}
+	require.Equal(t, picked, mapping)
+	require.Eventually(t, func() bool {
+		return state() == storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE
+	}, 5*time.Second, 10*time.Millisecond)
+	third.kill()
+
+	fourth := world.start(t, store)
+	fourth.poll(world)
+	require.Eventually(t, func() bool { return len(world.completeMsgs()) == 2 }, 5*time.Second, 10*time.Millisecond,
+		"the transaction that completes the migration is not sent again")
+	fourth.kill()
+	require.Equal(t, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE, state())
+
+	world.set(func() { world.bucketStatus = storagetypes.BUCKET_STATUS_CREATED })
+	fifth := world.start(t, store)
+	fifth.poll(world)
+	fifth.scheduler.confirmCompleteTxEvents(ctx, &spdb.MigrateBucketProgressMeta{BucketID: migrateTestBucket, MigrateState: int(state())})
+	require.Equal(t, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED, state())
+	require.Empty(t, savedDestGVGs())
+	require.Len(t, world.posts, 1)
+	require.True(t, world.posts[0].GetFinished())
+	require.Len(t, world.completeMsgs(), 2)
+}
+
+// After a restart, a migration goes on when its source SP is known: the plan asks it for the quota of the bucket. An
+// error of the chain leaves the migration to the next round.
+func TestBucketMigrationWaitsForItsSourceSP(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+		gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+	}
+	before := world.start(t, store)
+	before.poll(world)
+	before.task(t, 18)
+	before.kill()
+
+	process := world.start(t, store)
+	queries := 0
+	world.set(func() {
+		world.bucketErr = func() error {
+			if queries++; queries == 2 { // the first one is for the status of the bucket
+				return errors.New("no answer")
+			}
+			return nil
+		}
+	})
+	process.poll(world)
+	_, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+	require.Error(t, err)
+
+	process.poll(world)
+	plan, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+	require.NoError(t, err)
+	require.Equal(t, migrateTestSrcSP, plan.srcSP.GetId())
+	process.task(t, 18)
+	require.Equal(t, 1, world.preDeducts)
+}
+
+// The migration of a bucket without objects ends when the chain has completed it.
+func TestEmptyBucketMigrationEnds(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING}
+
+	process := world.start(t, store)
+	process.poll(world)
+	require.NotEmpty(t, world.completeMsgs())
+	world.set(func() { world.bucketStatus = storagetypes.BUCKET_STATUS_CREATED })
+	saved, err := store.QueryMigrateBucketState(migrateTestBucket)
+	require.NoError(t, err)
+	process.scheduler.confirmCompleteTxEvents(context.Background(), &spdb.MigrateBucketProgressMeta{BucketID: migrateTestBucket, MigrateState: saved})
+
+	saved, err = store.QueryMigrateBucketState(migrateTestBucket)
+	require.NoError(t, err)
+	require.Equal(t, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED), saved)
+	require.Equal(t, 0, world.preDeducts)
+	require.Empty(t, world.posts)
+}
