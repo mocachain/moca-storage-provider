@@ -135,6 +135,9 @@ type SignatureDB interface {
 	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
 	// AppendPendingPieceChecksum appends to the PieceChecksumList of the upload of the object, or creates it.
 	AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error
+	// GetSealedIntegrity gets the integrity meta info whose piece checksums make the given integrity checksum, the
+	// one of the sealed object. If only the shadow integrity meta info does, it becomes the one of the object.
+	GetSealedIntegrity(objectID uint64, redundancyIndex int32, integrityChecksum []byte) (*IntegrityMeta, error)
 	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
 	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error
 	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.

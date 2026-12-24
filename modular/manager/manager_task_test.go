@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	sdkmath "cosmossdk.io/math"
 	types2 "github.com/mocachain/moca/v2/x/sp/types"
@@ -17,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
@@ -463,6 +465,41 @@ func TestManageModular_HandleSealObjectTask(t *testing.T) {
 
 	err := m.HandleSealObjectTask(context.TODO(), sealTask)
 	assert.Equal(t, nil, err)
+}
+
+func TestManageModular_ChecksumsOfAnUpdateFollowTheSeal(t *testing.T) {
+	object := &types0.ObjectInfo{Id: sdkmath.NewUint(1), IsUpdating: true}
+	cases := []struct {
+		name            string
+		redundancyIndex int32
+		report          func(m *ManageModular) error
+	}{
+		{"primary, seal object task", piecestore.PrimarySPRedundancyIndex, func(m *ManageModular) error {
+			return m.HandleSealObjectTask(context.Background(), &gfsptask.GfSpSealObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}})
+		}},
+		{"secondary, receive piece task", 3, func(m *ManageModular) error {
+			return m.HandleReceivePieceTask(context.Background(), &gfsptask.GfSpReceivePieceTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}, RedundancyIdx: 3, Sealed: true})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setup(t)
+			m.sealQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+			m.receiveQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+			m.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+			db := spdb.NewMockSPDB(gomock.NewController(t))
+			m.baseApp.SetGfSpDB(db)
+			db.EXPECT().InsertPutEvent(gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().DeleteUploadProgress(gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().GetShadowObjectIntegrity(uint64(1), tc.redundancyIndex).
+				Return(&spdb.ShadowIntegrityMeta{ObjectID: 1, RedundancyIndex: tc.redundancyIndex, Version: 2}, nil).AnyTimes()
+
+			assert.NoError(t, tc.report(m))
+			assert.Eventually(t, func() bool { return m.gcStaleVersionObjectQueue.Len() == 1 }, time.Second, 10*time.Millisecond,
+				"no gc stale version object task for the shadow integrity meta")
+		})
+	}
 }
 
 func TestManageModular_HandleFailedSealObjectTask(t *testing.T) {

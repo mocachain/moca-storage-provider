@@ -1,8 +1,10 @@
 package sqldb
 
 import (
+	"bytes"
 	"errors"
 
+	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"gorm.io/gorm"
 
@@ -71,6 +73,37 @@ func (s *SpDBImpl) DropPendingIntegrity(object *storagetypes.ObjectInfo, redunda
 		return nil
 	}
 	return s.DeleteShadowObjectIntegrity(object.Id.Uint64(), redundancyIndex, object.GetVersion())
+}
+
+// GetSealedIntegrity gets the integrity meta info whose piece checksums make the given integrity checksum, which is
+// the one of the sealed object. If only the shadow integrity meta info does, it becomes the one of the object.
+func (s *SpDBImpl) GetSealedIntegrity(objectID uint64, redundancyIndex int32, integrityChecksum []byte) (*corespdb.IntegrityMeta, error) {
+	meta, err := s.GetObjectIntegrity(objectID, redundancyIndex)
+	if err == nil && bytes.Equal(hash.GenerateIntegrityHash(meta.PieceChecksumList), integrityChecksum) {
+		meta.IntegrityChecksum = integrityChecksum
+		return meta, nil
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	shadow, err := s.GetShadowObjectIntegrity(objectID, redundancyIndex)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(hash.GenerateIntegrityHash(shadow.PieceChecksumList), integrityChecksum) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	meta = &corespdb.IntegrityMeta{
+		ObjectID:          objectID,
+		RedundancyIndex:   redundancyIndex,
+		IntegrityChecksum: integrityChecksum,
+		PieceChecksumList: shadow.PieceChecksumList,
+		ObjectSize:        shadow.ObjectSize,
+	}
+	if err = s.SetObjectIntegrity(meta); err != nil {
+		return nil, err
+	}
+	return meta, s.DeleteShadowObjectIntegrity(objectID, redundancyIndex, shadow.Version)
 }
 
 // keepSealedShadowIntegrity makes the shadow integrity meta info of an earlier version of the object, which is

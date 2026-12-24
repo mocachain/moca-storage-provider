@@ -487,7 +487,8 @@ func (d *DownloadModular) HandleChallengePiece(ctx context.Context, challengePie
 
 	pieceKey := d.baseApp.PieceOp().ChallengePieceKey(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetSegmentIdx(), challengePieceTask.GetRedundancyIdx(), challengePieceTask.GetObjectInfo().GetVersion())
 	getIntegrityTime := time.Now()
-	integrity, err = d.baseApp.GfSpDB().GetObjectIntegrity(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetRedundancyIdx())
+	integrity, err = d.baseApp.GfSpDB().GetSealedIntegrity(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetRedundancyIdx(),
+		util.GetExpectedChecksum(challengePieceTask.GetObjectInfo().GetChecksums(), challengePieceTask.GetRedundancyIdx()))
 	metrics.PerfChallengeTimeHistogram.WithLabelValues("challenge_get_integrity_time").Observe(time.Since(getIntegrityTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get integrity hash", "task", challengePieceTask, "error", err)

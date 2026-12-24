@@ -607,7 +607,8 @@ func (e *ExecuteModular) getECPieceBySegment(ctx context.Context, redundancyIdx 
 }
 
 func (e *ExecuteModular) checkRecoveryChecksum(ctx context.Context, task coretask.RecoveryPieceTask, recoveryChecksum []byte) error {
-	integrityMeta, err := e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx())
+	integrityMeta, err := e.baseApp.GfSpDB().GetSealedIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(),
+		util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), task.GetEcIdx()))
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get object integrity hash in db when recovery", "objectName:",
 			task.GetObjectInfo().ObjectName, "error", err)

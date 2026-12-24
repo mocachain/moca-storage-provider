@@ -1,15 +1,18 @@
 package sqldb
 
 import (
+	"encoding/hex"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/assert"
 	"gorm.io/gorm"
 
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
+	"github.com/mocachain/moca-storage-provider/util"
 )
 
 const (
@@ -142,5 +145,57 @@ func TestSpDBImpl_SetPendingIntegrityChecksum(t *testing.T) {
 		mock.ExpectCommit()
 		assert.NoError(t, s.SetPendingIntegrityChecksum(mockPendingObject(updating), 2, []byte("c")))
 		assert.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestSpDBImpl_GetSealedIntegrity(t *testing.T) {
+	sealedList := [][]byte{hash.GenerateChecksum([]byte("a")), hash.GenerateChecksum([]byte("b"))}
+	sealed := hash.GenerateIntegrityHash(sealedList)
+	sealedRow, otherRow := util.BytesSliceToString(sealedList), util.BytesSliceToString(sealedList[:1])
+	cases := []struct {
+		name      string
+		row       string
+		shadowRow string
+		found     bool
+	}{
+		{"the row of the object", sealedRow, "", true},
+		{"the shadow row, which becomes the row of the object", otherRow, sealedRow, true},
+		{"the shadow row of an object without a row", "", sealedRow, true},
+		{"no row of the sealed object", otherRow, otherRow, false},
+		{"no row", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock := setupDB(t)
+			rows, shadowRows := sqlmock.NewRows(mockIntegrityColumns[:4]), sqlmock.NewRows(mockIntegrityColumns)
+			if tc.row != "" {
+				rows.AddRow(10, 2, "", tc.row)
+			}
+			if tc.shadowRow != "" {
+				shadowRows.AddRow(10, 2, "", tc.shadowRow, 3, 7)
+			}
+			mock.ExpectQuery(mockSelectIntegrity).WillReturnRows(rows)
+			if tc.row != sealedRow {
+				mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(shadowRows)
+			}
+			if tc.found && tc.row != sealedRow {
+				mock.ExpectBegin()
+				mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, hex.EncodeToString(sealed), sealedRow, 7).WillReturnResult(sqlmock.NewResult(0, 2))
+				mock.ExpectCommit()
+				mock.ExpectBegin()
+				mock.ExpectExec("DELETE FROM `shadow_integrity_meta` WHERE version = ? AND (`shadow_integrity_meta`.`object_id`,`shadow_integrity_meta`.`redundancy_index`) IN ((?,?))").
+					WithArgs(3, 10, 2).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			}
+			meta, err := s.GetSealedIntegrity(10, 2, sealed)
+			if tc.found {
+				assert.NoError(t, err)
+				assert.Equal(t, sealed, meta.IntegrityChecksum)
+				assert.Equal(t, sealedList, meta.PieceChecksumList)
+			} else {
+				assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			}
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
 	}
 }

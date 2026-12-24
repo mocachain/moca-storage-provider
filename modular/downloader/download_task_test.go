@@ -491,9 +491,35 @@ func TestHandleChallengePiece(t *testing.T) {
 	mockPieceStoreAPI.EXPECT().GetPiece(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{'1'}, nil).Times(1)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	d.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("mock")}}, nil).Times(1)
+	mockSPDB.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("mock")}}, nil).Times(1)
 	_, _, _, err = d.HandleChallengePiece(context.TODO(), mockTask1)
 	assert.Nil(t, err)
+}
+
+func TestHandleChallengePiece_ReadsTheIntegrityOfTheSealedObject(t *testing.T) {
+	d := setup(t)
+	d.challengeParallel = 100
+	d.pieceCache, _ = lru.New(100)
+	d.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	ctrl := gomock.NewController(t)
+	pieces := piecestore.NewMockPieceStore(ctrl)
+	d.baseApp.SetPieceStore(pieces)
+	pieces.EXPECT().GetPiece(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte("piece"), nil)
+	db := spdb.NewMockSPDB(ctrl)
+	d.baseApp.SetGfSpDB(db)
+	sealed := &spdb.IntegrityMeta{IntegrityChecksum: []byte("secondary 1"), PieceChecksumList: [][]byte{[]byte("a")}}
+	db.EXPECT().GetSealedIntegrity(uint64(7), int32(1), []byte("secondary 1")).Return(sealed, nil)
+
+	task := &gfsptask.GfSpChallengePieceTask{
+		Task:          &gfsptask.GfSpTask{},
+		StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16, RedundantDataChunkNum: 4}},
+		RedundancyIdx: 1,
+		ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), Checksums: [][]byte{[]byte("primary"), []byte("secondary 0"), []byte("secondary 1")}},
+	}
+	integrity, checksums, _, err := d.HandleChallengePiece(context.Background(), task)
+	assert.NoError(t, err)
+	assert.Equal(t, sealed.IntegrityChecksum, integrity)
+	assert.Equal(t, sealed.PieceChecksumList, checksums)
 }
 
 func TestPostChallengePiece(t *testing.T) {

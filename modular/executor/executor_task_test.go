@@ -1172,7 +1172,7 @@ func TestExecuteModular_recoverByPrimarySPSuccess(t *testing.T) {
 	e.baseApp.SetConsensus(m1)
 
 	m2 := corespdb.NewMockSPDB(ctrl)
-	m2.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	m2.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{{
 			35, 13, 131, 88, 220, 142, 136, 144, 180, 197, 141, 238, 182, 41, 18, 238, 47,
 			32, 53, 122, 233, 42, 92, 200, 97, 185, 142, 104, 254, 49, 172, 181,
@@ -1249,7 +1249,7 @@ func TestExecuteModular_recoverByPrimarySPSuccessorSkipsLocalIntegrityLookup(t *
 	ctrl := gomock.NewController(t)
 
 	// two segments expected, one accumulated: recovery proceeds without assembly
-	// and without ever calling GetObjectIntegrity (the mock rejects it)
+	// and without ever calling GetSealedIntegrity (the mock rejects it)
 	successorRecoverByPrimarySPFixture(e, ctrl, 2, [][]byte{hash.GenerateChecksum([]byte("body"))})
 
 	err := e.recoverByPrimarySP(context.TODO(), successorRecoveryTask())
@@ -1374,7 +1374,7 @@ func TestExecuteModular_recoverBySecondarySPCancelsAndJoinsWorkersBeforePersisti
 	e.baseApp.SetConsensus(con)
 
 	db := corespdb.NewMockSPDB(ctrl)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(0)).Return(&corespdb.IntegrityMeta{
+	db.EXPECT().GetSealedIntegrity(uint64(1), int32(0), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{hash.GenerateChecksum(pieceData)},
 	}, nil).Times(1)
 	e.baseApp.SetGfSpDB(db)
@@ -1545,7 +1545,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
 				e.baseApp.SetGfSpDB(m)
 				return e
 			},
@@ -1558,7 +1558,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 					PieceChecksumList: [][]byte{[]byte("a")},
 				}, nil).Times(1)
 				e.baseApp.SetGfSpDB(m)
@@ -1573,7 +1573,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 					PieceChecksumList: [][]byte{[]byte("test")},
 				}, nil).Times(1)
 				e.baseApp.SetGfSpDB(m)
@@ -1605,7 +1605,7 @@ func TestExecuteModular_checkRecoveryChecksum_RejectsOutOfRangeSegmentIndex(t *t
 	ctrl := gomock.NewController(t)
 	db := corespdb.NewMockSPDB(ctrl)
 	e.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{[]byte("test")},
 	}, nil).Times(1)
 	task := &gfsptask.GfSpRecoverPieceTask{

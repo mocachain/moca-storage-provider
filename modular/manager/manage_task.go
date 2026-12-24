@@ -503,6 +503,7 @@ func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.Seal
 		m.sealQueue.PopByKey(task.Key())
 		task.AppendLog(fmt.Sprintf("manager-handle-succeed-seal-task-retry:%d", task.GetRetry()))
 		_ = m.baseApp.GfSpDB().InsertPutEvent(task)
+		m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 		if err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
 			ObjectID:  task.GetObjectInfo().Id.Uint64(),
 			TaskState: types.TaskState_TASK_STATE_SEAL_OBJECT_DONE,
@@ -589,6 +590,7 @@ func (m *ManageModular) handleFailedSealObjectTask(ctx context.Context, handleTa
 func (m *ManageModular) HandleReceivePieceTask(ctx context.Context, task task.ReceivePieceTask) error {
 	if task.GetSealed() {
 		go m.receiveQueue.PopByKey(task.Key())
+		go m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), task.GetRedundancyIdx())
 		metrics.ManagerCounter.WithLabelValues(ManagerSuccessConfirmReceive).Inc()
 		metrics.ManagerTime.WithLabelValues(ManagerSuccessConfirmReceive).Observe(
 			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
