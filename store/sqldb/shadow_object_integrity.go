@@ -8,6 +8,7 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/util"
@@ -58,11 +59,8 @@ func (s *SpDBImpl) SetShadowObjectIntegrity(meta *corespdb.ShadowIntegrityMeta) 
 		Version:           meta.Version,
 		ObjectSize:        meta.ObjectSize,
 	}
-	result := s.db.Table(ShadowIntegrityMetaTableName).Create(insertIntegrityMetaRecord)
-	if result.Error != nil && MysqlErrCode(result.Error) == ErrDuplicateEntryCode {
-		return nil
-	}
-	if result.Error != nil || result.RowsAffected != 1 {
+	result := s.db.Table(ShadowIntegrityMetaTableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(insertIntegrityMetaRecord)
+	if result.Error != nil {
 		err = fmt.Errorf("failed to insert integrity meta record: %s", result.Error)
 		return err
 	}
@@ -80,8 +78,9 @@ func (s *SpDBImpl) UpdateShadowIntegrityChecksum(meta *corespdb.ShadowIntegrityM
 	return nil
 }
 
-func (s *SpDBImpl) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) (err error) {
-	err = s.db.Table(ShadowIntegrityMetaTableName).Delete(&ShadowIntegrityMetaTable{
+// DeleteShadowObjectIntegrity deletes the shadow integrity hash info if it is of the version
+func (s *SpDBImpl) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) (err error) {
+	err = s.db.Table(ShadowIntegrityMetaTableName).Where("version = ?", version).Delete(&ShadowIntegrityMetaTable{
 		ObjectID:        objectID, // should be the primary key
 		RedundancyIndex: redundancyIndex,
 	}).Error
@@ -132,53 +131,4 @@ func (s *SpDBImpl) ListShadowIntegrityMeta() ([]*corespdb.ShadowIntegrityMeta, e
 		resIntegrityMetas = append(resIntegrityMetas, meta)
 	}
 	return resIntegrityMetas, err
-}
-
-// UpdateShadowPieceChecksum 1) If the ShadowIntegrityMetaTable does not exist, it will be created.
-// 2) If the ShadowIntegrityMetaTable already exists, it will be appended to the existing PieceChecksumList.
-func (s *SpDBImpl) UpdateShadowPieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, version int64, dataLength uint64) (err error) {
-	startTime := time.Now()
-	defer func() {
-		if err != nil {
-			metrics.SPDBCounter.WithLabelValues(SPDBFailureUpdatePieceChecksum).Inc()
-			metrics.SPDBTime.WithLabelValues(SPDBFailureUpdatePieceChecksum).Observe(
-				time.Since(startTime).Seconds())
-			return
-		}
-		metrics.SPDBCounter.WithLabelValues(SPDBSuccessUpdatePieceChecksum).Inc()
-		metrics.SPDBTime.WithLabelValues(SPDBSuccessUpdatePieceChecksum).Observe(
-			time.Since(startTime).Seconds())
-	}()
-
-	integrityMeta, err := s.GetShadowObjectIntegrity(objectID, redundancyIndex)
-	var checksums [][]byte
-	var integrity []byte
-	if err == gorm.ErrRecordNotFound {
-		integrityMetaNew := &corespdb.ShadowIntegrityMeta{
-			ObjectID:          objectID,
-			RedundancyIndex:   redundancyIndex,
-			PieceChecksumList: append(checksums, checksum),
-			IntegrityChecksum: integrity,
-			Version:           version,
-			ObjectSize:        dataLength,
-		}
-		err = s.SetShadowObjectIntegrity(integrityMetaNew)
-		if err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else {
-		newChecksums := append(integrityMeta.PieceChecksumList, checksum)
-		integrityMeta.PieceChecksumList = newChecksums
-		result := s.db.Table(ShadowIntegrityMetaTableName).Where("object_id = ? and redundancy_index = ?", objectID, redundancyIndex).
-			Updates(&ShadowIntegrityMetaTable{
-				PieceChecksumList: util.BytesSliceToString(newChecksums),
-				ObjectSize:        integrityMeta.ObjectSize + dataLength,
-			})
-		if result.Error != nil {
-			return fmt.Errorf("failed to update integrity meta table: %s", result.Error)
-		}
-	}
-	return nil
 }

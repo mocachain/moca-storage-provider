@@ -1,7 +1,10 @@
 package sqldb
 
 import (
+	"errors"
+
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	"gorm.io/gorm"
 
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 )
@@ -10,6 +13,9 @@ import (
 func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *corespdb.IntegrityMeta) error {
 	if !object.GetIsUpdating() {
 		return s.SetObjectIntegrity(meta)
+	}
+	if err := s.keepSealedShadowIntegrity(object, meta.RedundancyIndex); err != nil {
+		return err
 	}
 	return s.SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
 		ObjectID:          meta.ObjectID,
@@ -30,6 +36,9 @@ func (s *SpDBImpl) GetPendingIntegrity(object *storagetypes.ObjectInfo, redundan
 	if err != nil {
 		return nil, err
 	}
+	if meta.Version != object.GetVersion() {
+		return nil, gorm.ErrRecordNotFound
+	}
 	return &corespdb.IntegrityMeta{
 		ObjectID:          meta.ObjectID,
 		RedundancyIndex:   meta.RedundancyIndex,
@@ -44,7 +53,35 @@ func (s *SpDBImpl) AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, r
 	if !object.GetIsUpdating() {
 		return s.UpdatePieceChecksum(object.Id.Uint64(), redundancyIndex, checksum, dataLength)
 	}
-	return s.UpdateShadowPieceChecksum(object.Id.Uint64(), redundancyIndex, checksum, object.GetVersion(), dataLength)
+	meta, err := s.GetPendingIntegrity(object, redundancyIndex)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		meta, err = &corespdb.IntegrityMeta{ObjectID: object.Id.Uint64(), RedundancyIndex: redundancyIndex}, nil
+	}
+	if err != nil {
+		return err
+	}
+	meta.PieceChecksumList = append(meta.PieceChecksumList, checksum)
+	meta.ObjectSize += dataLength
+	return s.SetPendingIntegrity(object, meta)
+}
+
+// keepSealedShadowIntegrity makes the shadow integrity meta info of an earlier version of the object, which is
+// sealed by now, the integrity meta info of the object. That is the version before the one of the object info.
+func (s *SpDBImpl) keepSealedShadowIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error {
+	meta, err := s.GetShadowObjectIntegrity(object.Id.Uint64(), redundancyIndex)
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && meta.Version != object.GetVersion()-1) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.SetObjectIntegrity(&corespdb.IntegrityMeta{
+		ObjectID:          meta.ObjectID,
+		RedundancyIndex:   meta.RedundancyIndex,
+		IntegrityChecksum: meta.IntegrityChecksum,
+		PieceChecksumList: meta.PieceChecksumList,
+		ObjectSize:        meta.ObjectSize,
+	})
 }
 
 // SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.

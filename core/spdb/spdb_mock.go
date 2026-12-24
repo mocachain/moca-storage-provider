@@ -343,17 +343,17 @@ func (mr *MockSPDBMockRecorder) DeleteReplicatePieceChecksumsByObjectID(objectID
 }
 
 // DeleteShadowObjectIntegrity mocks base method.
-func (m *MockSPDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error {
+func (m *MockSPDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex)
+	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteShadowObjectIntegrity indicates an expected call of DeleteShadowObjectIntegrity.
-func (mr *MockSPDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // DeleteUploadProgress mocks base method.
@@ -2030,17 +2030,17 @@ func (mr *MockSignatureDBMockRecorder) DeleteReplicatePieceChecksumsByObjectID(o
 }
 
 // DeleteShadowObjectIntegrity mocks base method.
-func (m *MockSignatureDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error {
+func (m *MockSignatureDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex)
+	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteShadowObjectIntegrity indicates an expected call of DeleteShadowObjectIntegrity.
-func (mr *MockSignatureDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex any) *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // GetAllReplicatePieceChecksum mocks base method.

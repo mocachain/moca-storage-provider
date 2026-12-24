@@ -119,8 +119,8 @@ type SignatureDB interface {
 	*/
 	// GetShadowObjectIntegrity gets the shadow object integrity meta info by object id and redundancy index.
 	GetShadowObjectIntegrity(objectID uint64, redundancyIndex int32) (*ShadowIntegrityMeta, error)
-	// DeleteShadowObjectIntegrity deletes the shadow integrity hash.
-	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error
+	// DeleteShadowObjectIntegrity deletes the shadow integrity hash if it is of the version.
+	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
 	// ListShadowIntegrityMeta list Shadow IntegrityMeta records with default limit
 	ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error)
 

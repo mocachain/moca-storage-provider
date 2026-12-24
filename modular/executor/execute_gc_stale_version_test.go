@@ -66,8 +66,8 @@ func staleVersionGC(t *testing.T, redundancyIndex int32, version int64, object *
 		changes = append(changes, fmt.Sprintf("set integrity %d to %s", meta.RedundancyIndex, meta.IntegrityChecksum))
 		return nil
 	}).AnyTimes()
-	db.EXPECT().DeleteShadowObjectIntegrity(uint64(1), gomock.Any()).DoAndReturn(func(_ uint64, index int32) error {
-		changes = append(changes, fmt.Sprintf("delete shadow integrity %d", index))
+	db.EXPECT().DeleteShadowObjectIntegrity(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(func(_ uint64, index int32, version int64) error {
+		changes = append(changes, fmt.Sprintf("delete shadow integrity %d v%d", index, version))
 		return nil
 	}).AnyTimes()
 
@@ -84,7 +84,7 @@ func TestGCStaleVersionObject(t *testing.T) {
 	}
 	oldPrimary := &corespdb.IntegrityMeta{ObjectID: 1, RedundancyIndex: primary, PieceChecksumList: [][]byte{[]byte("o")}}
 	oldSecondary := &corespdb.IntegrityMeta{ObjectID: 1, RedundancyIndex: 2, PieceChecksumList: [][]byte{[]byte("o")}}
-	dropPrimary := []string{"delete segment 0 v2", "delete segment 1 v2", "delete shadow integrity -1"}
+	dropPrimary := []string{"delete segment 0 v2", "delete segment 1 v2", "delete shadow integrity -1 v2"}
 	cases := []struct {
 		name            string
 		redundancyIndex int32
@@ -99,15 +99,15 @@ func TestGCStaleVersionObject(t *testing.T) {
 		{"the version is sealed and the object is updated again", primary, object(2, true), []*corespdb.IntegrityMeta{oldPrimary}, dropPrimary},
 		{
 			"the version is sealed, primary", primary, object(2, false), []*corespdb.IntegrityMeta{oldPrimary, oldSecondary},
-			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1"},
+			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1 v2"},
 		},
 		{
 			"the version is sealed, secondary", 2, object(2, false), []*corespdb.IntegrityMeta{oldPrimary, oldSecondary},
-			[]string{"delete piece 0 of SP 2 v1", "delete integrity 2", "set integrity 2 to new", "delete shadow integrity 2"},
+			[]string{"delete piece 0 of SP 2 v1", "delete integrity 2", "set integrity 2 to new", "delete shadow integrity 2 v2"},
 		},
 		{
 			"the version is sealed, secondary without integrity meta", 2, object(2, false), []*corespdb.IntegrityMeta{oldPrimary},
-			[]string{"set integrity 2 to new", "delete shadow integrity 2"},
+			[]string{"set integrity 2 to new", "delete shadow integrity 2 v2"},
 		},
 	}
 	for _, tc := range cases {

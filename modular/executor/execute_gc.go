@@ -759,7 +759,7 @@ func (e *ExecuteModular) deleteVersionPieces(ctx context.Context, objectID uint6
 }
 
 func (e *ExecuteModular) deleteShadowIntegrityMeta(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
-	err := e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+	err := e.baseApp.GfSpDB().DeleteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex(), task.GetVersion())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to delete shadow object integrity meta", "object_id", task.GetObjectId(), "error", err)
 	}
