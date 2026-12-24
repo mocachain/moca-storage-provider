@@ -12,8 +12,10 @@ import (
 
 	"github.com/cosmos/gogoproto/proto"
 	commonhttp "github.com/mocachain/moca-common/go/http"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -194,13 +196,21 @@ func (s *GfSpClient) MigratePiece(ctx context.Context, gvgTask *gfsptask.GfSpMig
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to migrate pieces, status_code(%d), endpoint(%s)", resp.StatusCode, endpoint)
 	}
-	buf := &bytes.Buffer{}
-	_, err = io.Copy(buf, resp.Body)
+	data, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, migratePieceSize(pieceTask)))
 	if err != nil {
-		log.Errorw("failed to get resp body", "error", err)
+		log.CtxErrorw(ctx, "failed to get resp body", "endpoint", endpoint, "error", err)
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return data, nil
+}
+
+// migratePieceSize returns the size of the piece of the task: a segment for the primary SP, an EC piece for a secondary SP.
+func migratePieceSize(task *gfsptask.GfSpMigratePieceTask) int64 {
+	pieceOp, payloadSize, params := &gfsppieceop.GfSpPieceOp{}, task.GetObjectInfo().GetPayloadSize(), task.GetStorageParams()
+	if task.GetRedundancyIdx() == piecestore.PrimarySPRedundancyIndex {
+		return pieceOp.SegmentPieceSize(payloadSize, task.GetSegmentIdx(), params.GetMaxSegmentSize())
+	}
+	return pieceOp.ECPieceSize(payloadSize, task.GetSegmentIdx(), params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
 }
 
 // NotifyDestSPMigrateSwapOut is used to notify dest sp start migrate swap out task.

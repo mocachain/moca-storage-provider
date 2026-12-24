@@ -313,7 +313,9 @@ func TestGfSpClient_MigratePiece(t *testing.T) {
 			s := mockBufClient()
 			if tt.server != nil {
 				defer tt.server.Close()
-				result, err := s.MigratePiece(context.TODO(), &gfsptask.GfSpMigrateGVGTask{}, &gfsptask.GfSpMigratePieceTask{SrcSpEndpoint: tt.server.URL})
+				result, err := s.MigratePiece(context.TODO(), &gfsptask.GfSpMigrateGVGTask{}, &gfsptask.GfSpMigratePieceTask{
+					ObjectInfo: &storagetypes.ObjectInfo{PayloadSize: uint64(len(mockSignature))}, RedundancyIdx: -1, SrcSpEndpoint: tt.server.URL,
+				})
 				if tt.wantedIsErr {
 					assert.Contains(t, err.Error(), tt.wantedErrStr)
 					assert.Nil(t, result)
@@ -327,6 +329,41 @@ func TestGfSpClient_MigratePiece(t *testing.T) {
 				assert.Nil(t, result)
 			}
 		})
+	}
+}
+
+func TestGfSpClient_MigratePieceReadsOnePiece(t *testing.T) {
+	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16, RedundantDataChunkNum: 4}}
+	for _, tt := range []struct {
+		payloadSize   uint64
+		segmentIdx    uint32
+		redundancyIdx int32
+		pieceSize     int
+	}{
+		{payloadSize: 40, segmentIdx: 0, redundancyIdx: -1, pieceSize: 16},
+		{payloadSize: 40, segmentIdx: 2, redundancyIdx: -1, pieceSize: 8},
+		{payloadSize: 40, segmentIdx: 0, redundancyIdx: 0, pieceSize: 4},
+		{payloadSize: 40, segmentIdx: 2, redundancyIdx: 5, pieceSize: 2},
+		{payloadSize: 5, segmentIdx: 0, redundancyIdx: 1, pieceSize: 2},
+	} {
+		for _, extra := range []int{0, 1, 1 << 20} {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(make([]byte, tt.pieceSize+extra))
+			}))
+			data, err := setup(t, context.Background()).MigratePiece(context.Background(), &gfsptask.GfSpMigrateGVGTask{},
+				&gfsptask.GfSpMigratePieceTask{
+					ObjectInfo: &storagetypes.ObjectInfo{PayloadSize: tt.payloadSize}, StorageParams: params,
+					SegmentIdx: tt.segmentIdx, RedundancyIdx: tt.redundancyIdx, SrcSpEndpoint: server.URL,
+				})
+			server.Close()
+			if extra == 0 {
+				assert.NoError(t, err)
+				assert.Len(t, data, tt.pieceSize)
+				continue
+			}
+			var tooLarge *http.MaxBytesError
+			assert.ErrorAs(t, err, &tooLarge, "%+v, %d bytes more", tt, extra)
+		}
 	}
 }
 

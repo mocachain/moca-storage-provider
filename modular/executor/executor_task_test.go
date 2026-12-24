@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -1082,6 +1083,7 @@ func TestExecuteModular_recoverByPrimarySPSuccess(t *testing.T) {
 
 	m3 := piecestore.NewMockPieceOp(ctrl)
 	m3.EXPECT().ECPieceKey(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("test").Times(1)
+	m3.EXPECT().ECPieceSize(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(len("body"))).Times(1)
 	e.baseApp.SetPieceOp(m3)
 
 	m4 := piecestore.NewMockPieceStore(ctrl)
@@ -1119,6 +1121,7 @@ func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controll
 	pieceOp := piecestore.NewMockPieceOp(ctrl)
 	pieceOp.EXPECT().ECPieceKey(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("test").Times(1)
 	pieceOp.EXPECT().SegmentPieceCount(gomock.Any(), gomock.Any()).Return(segmentCount).Times(1)
+	pieceOp.EXPECT().ECPieceSize(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(len("body"))).Times(1)
 	e.baseApp.SetPieceOp(pieceOp)
 
 	pieceStore := piecestore.NewMockPieceStore(ctrl)
@@ -1196,6 +1199,9 @@ func TestExecuteModular_recoverByPrimarySPKeepsAVerifiedPiece(t *testing.T) {
 	client.EXPECT().SignRecoveryTask(gomock.Any(), gomock.Any()).Return([]byte("mockSig"), nil)
 	client.EXPECT().GetPieceFromECChunks(gomock.Any(), "endpoint", gomock.Any()).Return(io.NopCloser(strings.NewReader("other")), nil)
 	e.baseApp.SetGfSpClient(client)
+	pieceOp := piecestore.NewMockPieceOp(ctrl)
+	pieceOp.EXPECT().ECPieceSize(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(len("other")))
+	e.baseApp.SetPieceOp(pieceOp)
 	con := consensus.NewMockConsensus(ctrl)
 	con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroupFamily{PrimarySpId: 1}, nil)
 	con.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{{Id: 1, Endpoint: "endpoint"}}, nil)
@@ -1341,6 +1347,7 @@ func TestExecuteModular_recoverBySecondarySPCancelsAndJoinsWorkersBeforePersisti
 
 	pieceOp := piecestore.NewMockPieceOp(ctrl)
 	pieceOp.EXPECT().SegmentPieceSize(uint64(3), uint32(0), uint64(3)).Return(int64(3)).Times(1)
+	pieceOp.EXPECT().ECPieceSize(uint64(3), uint32(0), uint64(3), uint32(1)).Return(int64(3)).Times(1)
 	pieceOp.EXPECT().SegmentPieceKey(uint64(1), uint32(0), int64(1)).Return("recovered-piece").Times(1)
 	e.baseApp.SetPieceOp(pieceOp)
 
@@ -1633,15 +1640,34 @@ func TestExecuteModular_doRecoveryPiece(t *testing.T) {
 			},
 			wantedIsErr: false,
 		},
+		{
+			name: "the reply is longer than the piece",
+			fn: func() *ExecuteModular {
+				e := setup(t)
+				m := gfspclient.NewMockGfSpClientAPI(gomock.NewController(t))
+				e.baseApp.SetGfSpClient(m)
+				m.EXPECT().GetPieceFromECChunks(gomock.Any(), gomock.Any(), gomock.Any()).Return(io.NopCloser(
+					strings.NewReader("body+")), nil).Times(1)
+				return e
+			},
+			wantedIsErr: true,
+			wantedErr:   &http.MaxBytesError{Limit: 4},
+		},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := tt.fn().doRecoveryPiece(context.TODO(), &gfsptask.GfSpRecoverPieceTask{
+			e := tt.fn()
+			e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+			result, err := e.doRecoveryPiece(context.TODO(), &gfsptask.GfSpRecoverPieceTask{
 				Task: &gfsptask.GfSpTask{},
 				ObjectInfo: &storagetypes.ObjectInfo{
-					ObjectName: "mockObjectName",
-					Id:         sdkmath.NewUint(1),
+					ObjectName:  "mockObjectName",
+					Id:          sdkmath.NewUint(1),
+					PayloadSize: 40,
 				},
+				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{
+					MaxSegmentSize: 16, RedundantDataChunkNum: 4,
+				}},
 			}, "mockEndpoint")
 			if tt.wantedIsErr {
 				assert.Equal(t, tt.wantedErr, err)
