@@ -586,7 +586,15 @@ func (g *Gnfd) QueryBucketInfoById(ctx context.Context, bucketId uint64) (bucket
 }
 
 // QueryObjectInfo returns the object info by name.
-func (g *Gnfd) QueryObjectInfo(ctx context.Context, bucket, object string) (objectInfo *storagetypes.ObjectInfo, err error) {
+func (g *Gnfd) QueryObjectInfo(ctx context.Context, bucket, object string) (*storagetypes.ObjectInfo, error) {
+	objectInfo, _, err := g.QueryObjectInfoAndGVG(ctx, bucket, object)
+	return objectInfo, err
+}
+
+// QueryObjectInfoAndGVG returns the object info by name and, for a sealed object, its global virtual group.
+func (g *Gnfd) QueryObjectInfoAndGVG(ctx context.Context, bucket, object string) (objectInfo *storagetypes.ObjectInfo,
+	gvg *virtualgrouptypes.GlobalVirtualGroup, err error,
+) {
 	startTime := time.Now()
 	defer func() {
 		if err != nil {
@@ -613,9 +621,9 @@ func (g *Gnfd) QueryObjectInfo(ctx context.Context, bucket, object string) (obje
 	})
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to query object", "bucket_name", bucket, "object_name", object, "error", err)
-		return nil, err
+		return nil, nil, err
 	}
-	return resp.GetObjectInfo(), nil
+	return resp.GetObjectInfo(), resp.GetGlobalVirtualGroup(), nil
 }
 
 // QueryObjectInfoByID returns the object info by name.
