@@ -96,9 +96,12 @@ func TestGCStaleVersionObject(t *testing.T) {
 		{"a later version is sealed", primary, object(3, false), nil, dropPrimary},
 		{"the update is cancelled", primary, object(1, false), nil, dropPrimary},
 		{"the update is not sealed yet", primary, object(1, true), nil, nil},
-		{"the version is sealed and the object is updated again", primary, object(2, true), []*corespdb.IntegrityMeta{oldPrimary}, dropPrimary},
 		{
 			"the version is sealed, primary", primary, object(2, false), []*corespdb.IntegrityMeta{oldPrimary, oldSecondary},
+			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1 v2"},
+		},
+		{
+			"the version is sealed and the object is updated again", primary, object(2, true), []*corespdb.IntegrityMeta{oldPrimary},
 			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1 v2"},
 		},
 		{

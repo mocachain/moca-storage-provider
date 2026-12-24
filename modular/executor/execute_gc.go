@@ -668,9 +668,6 @@ func (e *ExecuteModular) gcStaleVersionObjectFromShadowIntegrityMeta(ctx context
 			return e.gcShadowVersion(ctx, task)
 		}
 		return nil
-	case objectInfo.IsUpdating:
-		// the shadowIntegrityMeta is stale, the object is experiencing another update
-		return e.gcShadowVersion(ctx, task)
 	default:
 		return e.promoteShadowVersion(ctx, task)
 	}
