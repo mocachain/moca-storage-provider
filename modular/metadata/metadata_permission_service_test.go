@@ -1800,6 +1800,40 @@ func TestMetadataModular_GfSpListObjectPolicies_Failed3(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Ended checks that
+// only the destination SP of the latest migration learns that it has ended.
+func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Ended(t *testing.T) {
+	const migrationDstSPID = uint32(3)
+	cases := []struct {
+		name    string
+		dstSpID uint32
+	}{
+		{name: "destination SP of the ended migration", dstSpID: migrationDstSPID},
+		{name: "another SP", dstSpID: migrationDstSPID + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := setup(t)
+			ctrl := gomock.NewController(t)
+			m := bsdb.NewMockBSDB(ctrl)
+			a.baseApp.SetGfBsDB(m)
+			m.EXPECT().GetEventMigrationBucketByBucketID(gomock.Any()).
+				Return(&bsdb.EventMigrationBucket{DstPrimarySpId: migrationDstSPID}, bsdb.ErrMigrationEnded).Times(1)
+			resp, err := a.GfSpVerifyMigrateGVGPermission(context.Background(), &types.GfSpVerifyMigrateGVGPermissionRequest{
+				BucketId: 1,
+				DstSpId:  tc.dstSpID,
+			})
+			if tc.dstSpID == migrationDstSPID {
+				assert.Nil(t, resp)
+				assert.Equal(t, ErrMigrationEnded, err)
+				return
+			}
+			assert.Nil(t, err)
+			assert.Equal(t, "EFFECT_DENY", resp.Effect.String())
+		})
+	}
+}
+
 func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Success(t *testing.T) {
 	a := setup(t)
 	ctrl := gomock.NewController(t)

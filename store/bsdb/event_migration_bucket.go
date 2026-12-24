@@ -123,15 +123,15 @@ func (b *BsDBImpl) GetMigrateBucketCancelEventByBucketID(bucketID common.Hash) (
 	return cancelEvents, err
 }
 
-// GetEventMigrationBucketByBucketID get migration bucket event by bucket id
-func (b *BsDBImpl) GetEventMigrationBucketByBucketID(bucketID common.Hash) (*EventMigrationBucket, error) {
-	var (
-		event       *EventMigrationBucket
-		cancelEvent *EventCancelMigrationBucket
-		err         error
-	)
+// ErrMigrationEnded is returned together with the latest migration event of a bucket when that
+// migration was cancelled, rejected or completed.
+var ErrMigrationEnded = errors.New("the bucket migration has ended")
 
-	err = b.db.Table((&EventMigrationBucket{}).TableName()).
+// GetEventMigrationBucketByBucketID returns the latest migration event of the bucket, and ErrMigrationEnded
+// next to it if the migration is over.
+func (b *BsDBImpl) GetEventMigrationBucketByBucketID(bucketID common.Hash) (*EventMigrationBucket, error) {
+	var event *EventMigrationBucket
+	err := b.db.Table((&EventMigrationBucket{}).TableName()).
 		Select("*").
 		Where("bucket_id = ?", bucketID).
 		Order("create_time desc").
@@ -140,23 +140,14 @@ func (b *BsDBImpl) GetEventMigrationBucketByBucketID(bucketID common.Hash) (*Eve
 		return nil, err
 	}
 
-	err = b.db.Table((&EventCancelMigrationBucket{}).TableName()).
-		Select("*").
-		Where("bucket_id = ?", bucketID).
-		Order("create_time desc").
-		Take(&cancelEvent).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return event, nil
+	for _, table := range []string{EventCancelMigrationTableName, EventRejectMigrateTableName, EventCompleteMigrationTableName} {
+		var ends int64
+		if err = b.db.Table(table).Where("bucket_id = ? and create_at >= ?", bucketID, event.CreateAt).Count(&ends).Error; err != nil {
+			return nil, err
 		}
-		return nil, err
+		if ends > 0 {
+			return event, ErrMigrationEnded
+		}
 	}
-
-	// check if the latest cancel event create at is larger than migration bucket
-	// it means the bucket is not in migration status
-	if cancelEvent.CreateAt > event.CreateAt {
-		return nil, errors.New("the bucket is not in migration status")
-	}
-
-	return event, err
+	return event, nil
 }

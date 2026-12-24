@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/require"
@@ -45,4 +46,35 @@ func TestDoObjectMigrationUsesSettingsOfLatestUpdate(t *testing.T) {
 	task.InitMigrateGVGTask(0, 0, gvg, -1, &sptypes.StorageProvider{Id: 2}, 0, 0)
 	err := e.doObjectMigration(context.Background(), task, 0, &metadatatypes.ObjectDetails{Object: &metadatatypes.Object{ObjectInfo: object}, Gvg: gvg})
 	require.ErrorContains(t, err, refused.Error())
+}
+
+// A gvg task is not finished while a piece of the source SP is still missing.
+func TestHandleMigrateGVGTaskUnfinishedWithoutAllPieces(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	e := setup(t)
+	e.maxObjectMigrationRetry = 1
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	chain := consensus.NewMockConsensus(ctrl)
+	e.baseApp.SetConsensus(chain)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	e.baseApp.SetGfSpClient(client)
+
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 1}
+	gvg := &virtualgrouptypes.GlobalVirtualGroup{Id: 18, PrimarySpId: 2}
+	params := storagetypes.DefaultParams()
+	client.EXPECT().ListObjectsInGVGAndBucket(gomock.Any(), gvg.Id, uint64(7), uint64(0), gomock.Any()).
+		Return([]*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: object}, Gvg: gvg}}, nil)
+	chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&params, nil)
+	chain.EXPECT().QueryObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(object, nil)
+	refused := errors.New("no permission")
+	client.EXPECT().MigratePiece(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, refused)
+
+	task := &gfsptask.GfSpMigrateGVGTask{}
+	task.InitMigrateGVGTask(0, 7, gvg, -1, &sptypes.StorageProvider{Id: 2}, 0, 0)
+	task.SetDestGvg(gvg)
+	task.ExpireTime = time.Now().Add(time.Hour).Unix()
+	e.HandleMigrateGVGTask(context.Background(), task)
+
+	require.False(t, task.GetFinished())
+	require.ErrorContains(t, task.Error(), refused.Error())
 }
