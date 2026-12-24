@@ -50,6 +50,8 @@ type BucketMigrateGVGExecuteUnit struct {
 	BasicGVGMigrateExecuteUnit
 	BucketID uint64
 	DestGVG  *virtualgrouptypes.GlobalVirtualGroup
+	// TaskCreateTime is the create time of the task that is pushed for the unit.
+	TaskCreateTime int64
 }
 
 func newBucketMigrateGVGExecuteUnit(bucketID uint64, gvg *virtualgrouptypes.GlobalVirtualGroup, srcSP, destSP *sptypes.StorageProvider,

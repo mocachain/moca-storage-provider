@@ -399,3 +399,63 @@ func TestEmptyBucketMigrationEnds(t *testing.T) {
 	require.Equal(t, 0, world.preDeducts)
 	require.Empty(t, world.posts)
 }
+
+// After a migration to this SP was cancelled or rejected, the bucket can migrate to it again. The new migration
+// starts when the pieces of the one before are cleaned up, from an empty record, and the job of the one before does
+// not count for it.
+func TestBucketMigratesAgainAfterStop(t *testing.T) {
+	bucketID := sdkmath.NewUint(migrateTestBucket)
+	stops := map[string]*metadatatypes.ListMigrateBucketEvents{
+		"cancelled": {CancelEvent: &storagetypes.EventCancelMigrationBucket{BucketId: bucketID}},
+		"rejected":  {RejectEvent: &storagetypes.EventRejectMigrateBucket{BucketId: bucketID}},
+	}
+	for name, stop := range stops {
+		t.Run(name, func(t *testing.T) {
+			store := newMigrateStore(t)
+			ctx := context.Background()
+			world := &migrateWorld{
+				bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+				gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+			}
+			process := world.start(t, store)
+			process.poll(world)
+			before := process.task(t, 18)
+			require.NoError(t, process.scheduler.processEvents(stop))
+			_, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+			require.Error(t, err)
+
+			// what a version that did not delete the units of an ended migration has left
+			require.NoError(t, store.InsertMigrateGVGUnit(&spdb.MigrateGVGUnitMeta{
+				MigrateGVGKey: MakeBucketMigrateKey(migrateTestBucket, 99), BucketID: migrateTestBucket, GlobalVirtualGroupID: 99,
+				DestGlobalVirtualGroupID: 70, SrcSPID: 5, DestSPID: migrateTestDestSP, MigrateStatus: int(Migrated),
+			}))
+
+			process.poll(world)
+			_, err = process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+			require.Error(t, err, "the bucket migrates again while the pieces of the migration before are cleaned up")
+			require.False(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
+
+			require.NoError(t, store.UpdateBucketMigrationProgress(migrateTestBucket, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)))
+			process.poll(world)
+			again := process.task(t, 18)
+			units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+			require.NoError(t, err)
+			require.Len(t, units, 1)
+			require.Equal(t, uint32(18), units[0].GlobalVirtualGroupID)
+			require.Equal(t, 2, world.preDeducts)
+
+			before.SetLastMigratedObjectID(500)
+			before.SetFinished(true)
+			require.ErrorIs(t, process.manager.HandleMigrateGVGTask(ctx, before), ErrCanceledTask)
+			require.True(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
+			require.Empty(t, world.completeMsgs())
+
+			again.SetLastMigratedObjectID(10)
+			require.NoError(t, process.manager.HandleMigrateGVGTask(ctx, again))
+			units, err = store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+			require.NoError(t, err)
+			require.Equal(t, uint64(10), units[0].LastMigratedObjectID)
+			require.Equal(t, int(Migrating), units[0].MigrateStatus)
+		})
+	}
+}

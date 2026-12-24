@@ -1064,6 +1064,19 @@ func (m *ManageModular) migrateGVGQueuePopByKey(key task.TKey) {
 	m.migrateGVGQueue.PopByKey(key)
 }
 
+// migrateGVGQueuePopReported takes the task of a report out of the queue. Another task for the same gvg stays.
+func (m *ManageModular) migrateGVGQueuePopReported(report task.MigrateGVGTask) {
+	m.migrateGVGQueueMux.Lock()
+	defer m.migrateGVGQueueMux.Unlock()
+	reported := false
+	m.migrateGVGQueue.ScanTask(func(queued task.Task) {
+		reported = reported || queued.Key() == report.Key() && queued.GetCreateTime() == report.GetCreateTime()
+	})
+	if reported {
+		m.migrateGVGQueue.PopByKey(report.Key())
+	}
+}
+
 func (m *ManageModular) migrateGVGQueuePopByLimitAndPushAgain(task task.MigrateGVGTask, push bool) error {
 	m.migrateGVGQueueMux.Lock()
 	defer m.migrateGVGQueueMux.Unlock()

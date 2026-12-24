@@ -1126,41 +1126,30 @@ func (m *ManageModular) HandleMigrateGVGTask(ctx context.Context, task task.Migr
 		return ErrDanglingTask
 	}
 	var (
-		err, pushErr      error
+		err               error
 		migratedBytesSize uint64
 	)
 
-	cancelTask := false
-	if task.GetBucketID() != 0 {
-		// if there is no execute plan, we should cancel this task
-		if _, err = m.bucketMigrateScheduler.getExecutePlanByBucketID(task.GetBucketID()); err != nil {
-			cancelTask = true
+	if task.GetBucketID() == 0 {
+		if err = m.migrateGVGQueuePopByLimitAndPushAgain(task, true); err != nil {
+			log.CtxErrorw(ctx, "failed to push task to migrate gvg queue", "task", task, "error", err)
+			return err
 		}
-	}
-
-	pushErr = m.migrateGVGQueuePopByLimitAndPushAgain(task, !cancelTask)
-	if pushErr != nil {
-		log.CtxErrorw(ctx, "failed to push task to migrate gvg queue", "task", task, "error", pushErr)
-		return pushErr
-	}
-
-	//  if cancel migrate bucket, migrated recoup quota
-	if cancelTask {
-		if migratedBytesSize, err = m.bucketMigrateScheduler.getMigratedBytesSize(task.GetBucketID()); err != nil {
-			log.CtxErrorw(ctx, "failed to get migrated bytes size", "task", task, "error", err)
-		}
-		postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: task.GetBucketID(), Finished: task.GetFinished(), MigratedBytesSize: migratedBytesSize}
-		log.CtxInfow(ctx, "start to cancel migrate task and send post migrate bucket to src sp", "post_msg", postMsg, "task", task)
-		if err = m.bucketMigrateScheduler.PostMigrateBucket(postMsg, nil); err != nil {
-			log.CtxErrorw(ctx, "failed to post migrate bucket", "msg", postMsg, "error", err)
-		}
-		return err
-	}
-
-	if task.GetBucketID() != 0 {
-		err = m.bucketMigrateScheduler.UpdateMigrateProgress(task)
-	} else {
 		err = m.spExitScheduler.UpdateMigrateProgress(task)
+	} else if err = m.bucketMigrateScheduler.UpdateMigrateProgress(task); errors.Is(err, ErrCanceledTask) {
+		log.CtxInfow(ctx, "the reported migrate gvg task is not the task of a running bucket migration", "task", task)
+		//  if cancel migrate bucket, migrated recoup quota
+		if _, planErr := m.bucketMigrateScheduler.getExecutePlanByBucketID(task.GetBucketID()); planErr != nil {
+			if migratedBytesSize, err = m.bucketMigrateScheduler.getMigratedBytesSize(task.GetBucketID()); err != nil {
+				log.CtxErrorw(ctx, "failed to get migrated bytes size", "task", task, "error", err)
+			}
+			postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: task.GetBucketID(), Finished: task.GetFinished(), MigratedBytesSize: migratedBytesSize}
+			log.CtxInfow(ctx, "start to cancel migrate task and send post migrate bucket to src sp", "post_msg", postMsg, "task", task)
+			if err = m.bucketMigrateScheduler.PostMigrateBucket(postMsg, nil); err != nil {
+				log.CtxErrorw(ctx, "failed to post migrate bucket", "msg", postMsg, "error", err)
+			}
+		}
+		return ErrCanceledTask
 	}
 
 	log.CtxInfow(ctx, "succeed to handle migrate gvg task", "task", task, "error", err)

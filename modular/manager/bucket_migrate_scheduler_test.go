@@ -14,6 +14,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
@@ -51,7 +52,7 @@ func TestBucketMigrateExecutePlanCompletesAfterLastGVG(t *testing.T) {
 }
 
 // Stopping a plan ends what the plan is doing, here its wait for the source SP, and waits for that. Afterwards the plan
-// saves nothing, pushes no task and takes no report.
+// saves nothing, pushes no task and takes no report: a task that it pushed before does not go back into the queue.
 func TestBucketMigrateExecutePlanStops(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	manager := setup(t)
@@ -63,11 +64,18 @@ func TestBucketMigrateExecutePlanStops(t *testing.T) {
 	manager.baseApp.SetGfSpClient(client)
 
 	s := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+	manager.bucketMigrateScheduler = s
 	srcSP := &sptypes.StorageProvider{Id: 2, Endpoint: "http://src", TotalDeposit: sdkmath.ZeroInt()}
 	gvg := &virtualgrouptypes.GlobalVirtualGroup{Id: 18, TotalDeposit: sdkmath.ZeroInt()}
 	plan := newBucketMigrateExecutePlan(manager, 7, s, srcSP)
-	plan.gvgUnitMap[18] = newBucketMigrateGVGExecuteUnit(7, gvg, srcSP, nil, Migrated, 0, gvg)
+	unit := newBucketMigrateGVGExecuteUnit(7, gvg, srcSP, nil, WaitForMigrate, 0, gvg)
+	plan.gvgUnitMap[18] = unit
 	s.executePlanIDMap[7] = plan
+	db.EXPECT().UpdateMigrateGVGUnitStatus(unit.Key(), int(Migrating)).Return(nil)
+	db.EXPECT().UpdateBucketMigrationProgress(uint64(7), int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING)).Return(nil)
+	plan.schedule()
+	pushed := manager.migrateGVGQueue.PopByKey(gfsptask.GfSpMigrateGVGTaskKey(18, 7, piecestore.PrimarySPRedundancyIndex)).(*gfsptask.GfSpMigrateGVGTask)
+	unit.MigrateStatus = Migrated
 
 	asked, released := make(chan struct{}), make(chan struct{})
 	defer close(released)
@@ -96,11 +104,13 @@ func TestBucketMigrateExecutePlanStops(t *testing.T) {
 		t.Fatal("the plan is not stopped")
 	}
 
-	plan.gvgUnitMap[18].MigrateStatus = WaitForMigrate
+	unit.MigrateStatus = WaitForMigrate
 	plan.schedule()
 	require.Equal(t, 0, manager.migrateGVGQueue.Len())
-	report := &gfsptask.GfSpMigrateGVGTask{BucketId: 7, SrcGvg: gvg}
-	require.Error(t, s.UpdateMigrateProgress(report))
+
+	unit.MigrateStatus = Migrating
+	require.ErrorIs(t, manager.HandleMigrateGVGTask(context.Background(), pushed), ErrCanceledTask)
+	require.Equal(t, 0, manager.migrateGVGQueue.Len())
 }
 
 // The transaction that completes a migration is sent again when it is saved as sent and the chain still has the bucket
@@ -312,4 +322,81 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A report on a migrate gvg task counts only for the task that the running plan of the bucket has pushed. The report
+// of another task with the same key, which is what the job of an earlier migration of the bucket sends, is refused
+// and leaves the plan and its task in the queue as they are.
+func TestHandleMigrateGVGTaskOfAnotherMigration(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	manager := setup(t)
+	manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
+	db := spdb.NewMockSPDB(ctrl)
+	manager.baseApp.SetGfSpDB(db)
+	s := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+	manager.bucketMigrateScheduler = s
+
+	srcSP := &sptypes.StorageProvider{Id: 2}
+	srcGVG := &virtualgrouptypes.GlobalVirtualGroup{Id: 18}
+	plan := newBucketMigrateExecutePlan(manager, 7, s, srcSP)
+	unit := newBucketMigrateGVGExecuteUnit(7, srcGVG, srcSP, nil, WaitForMigrate, 0, &virtualgrouptypes.GlobalVirtualGroup{Id: 77})
+	plan.gvgUnitMap[18] = unit
+	s.executePlanIDMap[7] = plan
+	db.EXPECT().UpdateMigrateGVGUnitStatus(unit.Key(), int(Migrating)).Return(nil)
+	db.EXPECT().UpdateBucketMigrationProgress(uint64(7), int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING)).Return(nil)
+	plan.schedule()
+	key := gfsptask.GfSpMigrateGVGTaskKey(18, 7, piecestore.PrimarySPRedundancyIndex)
+	require.True(t, manager.migrateGVGQueue.Has(key))
+
+	earlier := &gfsptask.GfSpMigrateGVGTask{}
+	earlier.InitMigrateGVGTask(0, 7, srcGVG, piecestore.PrimarySPRedundancyIndex, srcSP, 0, 0)
+	earlier.SetLastMigratedObjectID(500)
+	earlier.SetFinished(true)
+	require.ErrorIs(t, manager.HandleMigrateGVGTask(context.Background(), earlier), ErrCanceledTask)
+	require.True(t, manager.migrateGVGQueue.Has(key))
+	require.Equal(t, Migrating, unit.MigrateStatus)
+
+	pushed := manager.migrateGVGQueue.PopByKey(key).(*gfsptask.GfSpMigrateGVGTask)
+	require.NoError(t, manager.migrateGVGQueue.Push(pushed))
+	pushed.SetLastMigratedObjectID(10)
+	db.EXPECT().UpdateMigrateGVGMigratedBytesSize(unit.Key(), uint64(0)).Return(nil)
+	db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(unit.Key(), uint64(10)).Return(nil)
+	require.NoError(t, manager.HandleMigrateGVGTask(context.Background(), pushed))
+	require.Equal(t, uint64(10), unit.LastMigratedObjectID)
+}
+
+// The tasks of two plans of a bucket have different create times, also with a restart between them, and no create time is
+// ahead of the clock for longer than a restart takes.
+func TestBucketMigrateScheduler_NextTaskCreateTime(t *testing.T) {
+	now := time.Now().Unix()
+	s := &BucketMigrateScheduler{startTime: now}
+	first := s.nextTaskCreateTime(1)
+	require.Greater(t, first, now)
+	require.Greater(t, s.nextTaskCreateTime(1), first)
+	for bucketID := range uint64(100) {
+		require.LessOrEqual(t, s.nextTaskCreateTime(bucketID+2), time.Now().Unix()+1)
+	}
+
+	s = &BucketMigrateScheduler{startTime: now - 100}
+	require.GreaterOrEqual(t, s.nextTaskCreateTime(1), now)
+	require.LessOrEqual(t, s.nextTaskCreateTime(2), time.Now().Unix())
+}
+
+// A report for a bucket without a plan takes only its own task out of the queue, not the one that a new plan has pushed
+// for the same gvg.
+func TestUpdateMigrateProgressWithoutAPlanKeepsAnotherTask(t *testing.T) {
+	manager := setup(t)
+	manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
+	scheduler := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+	task := func(createTime int64) *gfsptask.GfSpMigrateGVGTask {
+		created := &gfsptask.GfSpMigrateGVGTask{}
+		created.InitMigrateGVGTask(1, 7, &virtualgrouptypes.GlobalVirtualGroup{Id: 18}, piecestore.PrimarySPRedundancyIndex, &sptypes.StorageProvider{Id: 2}, 1800, 3)
+		created.SetCreateTime(createTime)
+		return created
+	}
+	require.NoError(t, manager.migrateGVGQueuePush(task(20)))
+	require.ErrorIs(t, scheduler.UpdateMigrateProgress(task(10)), ErrCanceledTask)
+	require.True(t, manager.migrateGVGQueue.Has(task(20).Key()))
+	require.ErrorIs(t, scheduler.UpdateMigrateProgress(task(20)), ErrCanceledTask)
+	require.False(t, manager.migrateGVGQueue.Has(task(20).Key()))
 }
