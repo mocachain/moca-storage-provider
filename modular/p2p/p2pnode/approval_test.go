@@ -1,10 +1,17 @@
 package p2pnode
 
 import (
+	"bytes"
+	"math"
 	"testing"
 	"time"
 
 	sdkmath "cosmossdk.io/math"
+	ggio "github.com/cosmos/gogoproto/io"
+	"github.com/cosmos/gogoproto/proto"
+	"github.com/ethereum/go-ethereum/crypto/secp256k1"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,38 +43,43 @@ func newApprovalProtocol(knownSP, operatorAddress string) *ApprovalProtocol {
 	}
 }
 
-func TestValidateApprovalRequest_RejectsUnknownSPBeforeTouchingObjectInfo(t *testing.T) {
-	protocol := newApprovalProtocol("0x2000000000000000000000000000000000000002", "0x3000000000000000000000000000000000000003")
-
-	// No ObjectInfo at all: if the whitelist check didn't run first, dereferencing
-	// it (as the original code's log line did) would panic before we ever got
-	// the chance to reject this as an unknown sender.
-	req := &gfsptask.GfSpReplicatePieceApprovalTask{}
-	req.SetAskSpOperatorAddress(unknownSPAddress)
-
-	err := protocol.validateApprovalRequest(req)
-	assert.ErrorIs(t, err, ErrApprovalUnknownSP)
+// receivedStream is the stream of a message that another peer has sent.
+type receivedStream struct {
+	network.Stream
+	message bytes.Buffer
 }
 
-func TestValidateApprovalRequest_RejectsMissingObjectInfoFromKnownSP(t *testing.T) {
-	knownSP := "0x2000000000000000000000000000000000000002"
-	protocol := newApprovalProtocol(knownSP, "0x3000000000000000000000000000000000000003")
-
-	req := &gfsptask.GfSpReplicatePieceApprovalTask{}
-	req.SetAskSpOperatorAddress(knownSP)
-
-	err := protocol.validateApprovalRequest(req)
-	assert.ErrorIs(t, err, ErrApprovalMissingObjectInfo)
+func newReceivedStream(t *testing.T, message proto.Message) *receivedStream {
+	s := &receivedStream{}
+	require.NoError(t, ggio.NewFullWriter(&s.message).WriteMsg(message))
+	return s
 }
 
-func TestValidateApprovalRequest_AcceptsKnownSPWithObjectInfo(t *testing.T) {
-	knownSP := "0x2000000000000000000000000000000000000002"
-	protocol := newApprovalProtocol(knownSP, "0x3000000000000000000000000000000000000003")
+func (s *receivedStream) Read(p []byte) (int, error)      { return s.message.Read(p) }
+func (s *receivedStream) SetReadDeadline(time.Time) error { return nil }
+func (s *receivedStream) Close() error                    { return nil }
+func (s *receivedStream) Conn() network.Conn              { return receivedConn{} }
 
-	req := newApprovalTask()
-	req.SetAskSpOperatorAddress(knownSP)
+type receivedConn struct{ network.Conn }
 
-	assert.NoError(t, protocol.validateApprovalRequest(req))
+func (receivedConn) LocalPeer() peer.ID  { return "local" }
+func (receivedConn) RemotePeer() peer.ID { return "remote" }
+
+func TestApprovalHandlers_IgnoreInvalidObjectID(t *testing.T) {
+	km, err := setupKM()
+	require.NoError(t, err)
+	protocol := newApprovalProtocol(km.GetAddr().String(), "0x2000000000000000000000000000000000000002")
+	task := newApprovalTask()
+	task.ObjectInfo.Id = sdkmath.NewUint(math.MaxUint64).AddUint64(1)
+	task.SetAskSpOperatorAddress(km.GetAddr().String())
+	task.SetApprovedSpOperatorAddress(km.GetAddr().String())
+	signature, err := km.Sign(task.GetSignBytes())
+	require.NoError(t, err)
+	task.SetAskSignature(signature)
+	task.SetApprovedSignature(signature)
+
+	protocol.onGetApprovalRequest(newReceivedStream(t, task))
+	protocol.onGetApprovalResponse(newReceivedStream(t, task))
 }
 
 func TestNotifyApprovalResponse_DoesNotBlockWhenChannelFull(t *testing.T) {
@@ -104,60 +116,39 @@ func TestNotifyApprovalResponse_DeliversWhenChannelHasRoom(t *testing.T) {
 	assert.Same(t, resp, <-ch)
 }
 
-func TestCheckApprovalResponse_ChecksWhitelistBeforeSignature(t *testing.T) {
+func TestCheckApproval(t *testing.T) {
 	km, err := setupKM()
 	require.NoError(t, err)
-	protocol := newApprovalProtocol(km.GetAddr().String(), "0x2000000000000000000000000000000000000002")
+	knownSP := km.GetAddr().String()
+	noID := newApprovalTask()
+	noID.ObjectInfo.Id = sdkmath.Uint{}
+	largeID := newApprovalTask()
+	largeID.ObjectInfo.Id = sdkmath.NewUint(math.MaxUint64).AddUint64(1)
 
-	resp := newApprovalTask()
-	resp.SetApprovedSpOperatorAddress(unknownSPAddress)
-	// a 65-byte signature reaches the ecrecover path in VerifySignature, so an
-	// unknown sender must be rejected before the signature is looked at at all
-	resp.SetApprovedSignature(make([]byte, 65))
-
-	err = protocol.checkApprovalResponse(resp)
-	assert.ErrorIs(t, err, ErrApprovalUnknownSP)
-}
-
-func TestCheckApprovalResponse_RejectsSelf(t *testing.T) {
-	km, err := setupKM()
-	require.NoError(t, err)
-	self := km.GetAddr().String()
-	protocol := newApprovalProtocol(self, self)
-
-	resp := newApprovalTask()
-	resp.SetApprovedSpOperatorAddress(self)
-	resp.SetApprovedSignature(make([]byte, 65))
-
-	err = protocol.checkApprovalResponse(resp)
-	assert.ErrorIs(t, err, ErrApprovalSelfSP)
-}
-
-func TestCheckApprovalResponse_RejectsInvalidSignatureFromKnownSP(t *testing.T) {
-	km, err := setupKM()
-	require.NoError(t, err)
-	protocol := newApprovalProtocol(km.GetAddr().String(), "0x2000000000000000000000000000000000000002")
-
-	resp := newApprovalTask()
-	resp.SetApprovedSpOperatorAddress(km.GetAddr().String())
-	resp.SetApprovedSignature(make([]byte, 65))
-
-	err = protocol.checkApprovalResponse(resp)
-	assert.Error(t, err)
-	assert.NotErrorIs(t, err, ErrApprovalUnknownSP)
-	assert.NotErrorIs(t, err, ErrApprovalSelfSP)
-}
-
-func TestCheckApprovalResponse_AcceptsSignedResponseFromKnownSP(t *testing.T) {
-	km, err := setupKM()
-	require.NoError(t, err)
-	protocol := newApprovalProtocol(km.GetAddr().String(), "0x2000000000000000000000000000000000000002")
-
-	resp := newApprovalTask()
-	signature, err := km.Sign(resp.GetSignBytes())
-	require.NoError(t, err)
-	resp.SetApprovedSpOperatorAddress(km.GetAddr().String())
-	resp.SetApprovedSignature(signature)
-
-	assert.NoError(t, protocol.checkApprovalResponse(resp))
+	for _, tt := range []struct {
+		name     string
+		task     *gfsptask.GfSpReplicatePieceApprovalTask
+		sender   string
+		operator string
+		unsigned bool
+		wantErr  error
+	}{
+		{name: "signed by a known sp", task: newApprovalTask(), sender: knownSP},
+		{name: "unknown sp", task: &gfsptask.GfSpReplicatePieceApprovalTask{}, sender: unknownSPAddress, wantErr: ErrApprovalUnknownSP},
+		{name: "local sp", task: newApprovalTask(), sender: knownSP, operator: knownSP, wantErr: ErrApprovalSelfSP},
+		{name: "no object info", task: &gfsptask.GfSpReplicatePieceApprovalTask{}, sender: knownSP, wantErr: ErrApprovalInvalidObjectID},
+		{name: "no object id", task: noID, sender: knownSP, wantErr: ErrApprovalInvalidObjectID},
+		{name: "object id over uint64", task: largeID, sender: knownSP, wantErr: ErrApprovalInvalidObjectID},
+		{name: "no valid signature", task: newApprovalTask(), sender: knownSP, unsigned: true, wantErr: secp256k1.ErrRecoverFailed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			protocol := newApprovalProtocol(knownSP, tt.operator)
+			signature := make([]byte, 65)
+			if !tt.unsigned {
+				signature, err = km.Sign(tt.task.GetSignBytes())
+				require.NoError(t, err)
+			}
+			assert.ErrorIs(t, protocol.checkApproval(tt.task, tt.sender, signature), tt.wantErr)
+		})
+	}
 }
