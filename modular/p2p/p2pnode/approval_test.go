@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/secp256k1"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -69,6 +70,10 @@ type receivedConn struct{ network.Conn }
 
 func (receivedConn) LocalPeer() peer.ID  { return "local" }
 func (receivedConn) RemotePeer() peer.ID { return "remote" }
+
+func (receivedConn) RemoteMultiaddr() ma.Multiaddr {
+	return ma.StringCast("/ip4/127.0.0.1/tcp/9933")
+}
 
 func TestApprovalHandlers_IgnoreInvalidObjectID(t *testing.T) {
 	km, err := setupKM()
