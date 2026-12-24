@@ -348,5 +348,5 @@ func (g *GateModular) RegisterHandler(router *mux.Router) {
 	router.Path("/").Name(getUserBucketsRouterName).Methods(http.MethodGet).HandlerFunc(g.getUserBucketsHandler)
 
 	router.NotFoundHandler = http.HandlerFunc(g.notFoundHandler)
-	router.Use(mwhttp.Limit(g.domain))
+	router.Use(mwhttp.Limit())
 }
