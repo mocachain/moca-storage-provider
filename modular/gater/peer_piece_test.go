@@ -482,6 +482,71 @@ func TestPeerPiece_RecoveryHandler(t *testing.T) {
 	}
 }
 
+// TestPeerPiece_MigrationHandler sends migrate piece requests for bucket 5, which migrates from sp 1 to sp 8.
+func TestPeerPiece_MigrationHandler(t *testing.T) {
+	bucketTask := gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary}
+	cases := []struct {
+		name       string
+		chain      func(c *peerChain)
+		named      func(o *storagetypes.ObjectInfo)
+		gvgTask    gfsptask.GfSpMigrateGVGTask
+		signer     uint32
+		wantStatus int
+		wantBody   string
+		wantReads  []peerRead
+	}{
+		{name: "the destination gets the piece of the object on chain", gvgTask: bucketTask, signer: 8,
+			wantStatus: http.StatusOK, wantBody: string(peerSegment),
+			wantReads: []peerRead{{key: "s7_s0_v2", length: 16, version: 2, priority: migrationReadPriority}}},
+		{name: "a request that names another object id is refused", gvgTask: bucketTask, signer: 8,
+			named:      func(o *storagetypes.ObjectInfo) { o.Id = sdkmath.NewUint(99) },
+			wantStatus: http.StatusNotAcceptable, wantBody: ErrObjectChanged.GetDescription()},
+		{name: "a request that names another version is refused", gvgTask: bucketTask, signer: 8,
+			named:      func(o *storagetypes.ObjectInfo) { o.Version = 1 },
+			wantStatus: http.StatusNotAcceptable, wantBody: ErrObjectChanged.GetDescription()},
+		{name: "an object of another bucket than the one that migrates is refused", signer: 8,
+			chain:      func(c *peerChain) { c.moves = []peerMove{{bucketID: 6, toSP: 8}} },
+			gvgTask:    gfsptask.GfSpMigrateGVGTask{BucketId: 6, SrcGvg: peerGVGPrimary},
+			wantStatus: int(ErrNoPermission.GetHttpStatusCode()), wantBody: ErrNoPermission.GetDescription()},
+		{name: "an object of another gvg than the one that is swapped out is refused", signer: 8,
+			chain:      func(c *peerChain) { c.moves = []peerMove{{gvgID: 11, toSP: 8}} },
+			gvgTask:    gfsptask.GfSpMigrateGVGTask{SrcGvg: peerGVGSecondary},
+			wantStatus: int(ErrNoPermission.GetHttpStatusCode()), wantBody: ErrNoPermission.GetDescription()},
+		{name: "an sp that the bucket does not migrate to is refused", gvgTask: bucketTask, signer: 9,
+			wantStatus: int(ErrNoPermission.GetHttpStatusCode()), wantBody: ErrNoPermission.GetDescription()},
+		{name: "the answer of the index for a migration that ended is passed on", gvgTask: bucketTask, signer: 8,
+			chain:      func(c *peerChain) { c.indexErr = peerEndedError },
+			wantStatus: http.StatusNotAcceptable, wantBody: peerEndedError.GetDescription()},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := newPeerChain(peerGVGPrimary)
+			migratingToSP8(chain)
+			chain.signer = tt.signer
+			if tt.chain != nil {
+				tt.chain(chain)
+			}
+			g, reads := setupPeer(t, chain)
+			named := *chain.object
+			if tt.named != nil {
+				tt.named(&named)
+			}
+			pieceMsg, err := json.Marshal(&gfsptask.GfSpMigratePieceTask{ObjectInfo: &named, RedundancyIdx: -1})
+			require.NoError(t, err)
+			tt.gvgTask.ExpireTime = time.Now().Unix() + 60
+			req := httptest.NewRequest(http.MethodGet, scheme+testDomain+MigratePiecePath, nil)
+			req.Header.Set(GnfdMigratePieceMsgHeader, hex.EncodeToString(pieceMsg))
+			req.Header.Set(GnfdMigrateGVGMsgHeader, signPeerTask(t, &tt.gvgTask))
+			w := httptest.NewRecorder()
+			mockMigratePieceHandlerRoute(t, g).ServeHTTP(w, req)
+
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Contains(t, w.Body.String(), tt.wantBody)
+			assert.Equal(t, tt.wantReads, append([]peerRead(nil), *reads...))
+		})
+	}
+}
+
 func TestLoadPeerObject_ChainErrors(t *testing.T) {
 	named := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), BucketName: mockBucketName, ObjectName: mockObjectName}
 	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), BucketName: mockBucketName, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}
