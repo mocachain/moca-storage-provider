@@ -120,6 +120,8 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 
 	var res database.SQLStatements
 	res.Add(m.db.SavePermissionToSQL(ctx, p))
+	// the event has the whole new list
+	res.Add(m.db.DeleteStatementsToSQL(ctx, p.PolicyID))
 	if len(statements) != 0 {
 		res.Add(m.db.MultiSaveStatementToSQL(ctx, statements))
 	}

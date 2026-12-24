@@ -49,3 +49,8 @@ func (db *DB) RemoveStatementsToSQL(ctx context.Context, policyID common.Hash) (
 	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table((&models.Statements{}).TableName()).Where("policy_id = ?", policyID).Update("removed", true).Statement
 	return stat.SQL.String(), stat.Vars
 }
+
+func (db *DB) DeleteStatementsToSQL(ctx context.Context, policyID common.Hash) (string, []interface{}) {
+	stat := db.Db.Session(&gorm.Session{DryRun: true}).Where("policy_id = ?", policyID).Delete(&models.Statements{}).Statement
+	return stat.SQL.String(), stat.Vars
+}

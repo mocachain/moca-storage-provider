@@ -41,9 +41,10 @@ func TestPolicyExpirationAtEpochIsStoredAsPast(t *testing.T) {
 		Statements:     []*permissiontypes.Statement{{ExpirationTime: &epoch}},
 	})
 	require.NoError(t, err)
-	require.Len(t, statements, 2)
-	for _, statement := range statements {
-		require.Contains(t, statement.Vars, int64(1), statement.SQL)
+	require.Len(t, statements, 3)
+	require.Contains(t, statements[1].SQL, "DELETE FROM `statements`")
+	for _, insert := range []database.SQLStatement{statements[0], statements[2]} {
+		require.Contains(t, insert.Vars, int64(1), insert.SQL)
 	}
 }
 
