@@ -42,6 +42,7 @@ var (
 	ErrDelegateUpdateObjectContentOnChain = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120019, "send DelegateUpdateObjectContent failed")
 	ErrDelegateCreateObjectOnChain        = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120020, "send DelegateCreateObject failed")
 	ErrUnexpectedFundDeposit              = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120021, "gvg deposit outside the expected bounds")
+	ErrForeignGVGDeposit                  = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120022, "gvg deposit to a gvg of another storage provider")
 )
 
 var _ module.Signer = &SignModular{}
@@ -107,6 +108,24 @@ func (s *SignModular) validateGVGDeposit(ctx context.Context, deposit sdk.Coin) 
 		log.CtxErrorw(ctx, "gvg deposit exceeds the stake a full family needs",
 			"deposit", deposit.Amount.String(), "max", maxDeposit.String())
 		return ErrUnexpectedFundDeposit
+	}
+	return nil
+}
+
+// checkDepositTarget refuses a deposit to a gvg whose primary SP is not this storage provider.
+func (s *SignModular) checkDepositTarget(ctx context.Context, gvgID uint32) error {
+	gvg, err := s.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvgID)
+	if err != nil {
+		return err
+	}
+	sp, err := s.baseApp.Consensus().QuerySP(ctx, s.baseApp.OperatorAddress())
+	if err != nil {
+		return err
+	}
+	if sp.GetId() == 0 || gvg.GetPrimarySpId() != sp.GetId() {
+		log.CtxErrorw(ctx, "gvg deposit target is not a gvg of this storage provider",
+			"gvg_id", gvgID, "gvg_primary_sp_id", gvg.GetPrimarySpId(), "sp_id", sp.GetId())
+		return ErrForeignGVGDeposit
 	}
 	return nil
 }
@@ -358,6 +377,9 @@ func (s *SignModular) Deposit(ctx context.Context, deposit *virtualgrouptypes.Ms
 		if err := s.validateGVGDeposit(ctx, deposit.GetDeposit()); err != nil {
 			return "", err
 		}
+		if err := s.checkDepositTarget(ctx, deposit.GetGlobalVirtualGroupId()); err != nil {
+			return "", err
+		}
 	}
 	return s.client.Deposit(ctx, SignOperator, deposit)
 }
@@ -365,6 +387,9 @@ func (s *SignModular) Deposit(ctx context.Context, deposit *virtualgrouptypes.Ms
 func (s *SignModular) DepositEvm(ctx context.Context, deposit *virtualgrouptypes.MsgDeposit) (string, error) {
 	if deposit != nil {
 		if err := s.validateGVGDeposit(ctx, deposit.GetDeposit()); err != nil {
+			return "", err
+		}
+		if err := s.checkDepositTarget(ctx, deposit.GetGlobalVirtualGroupId()); err != nil {
 			return "", err
 		}
 	}

@@ -116,6 +116,10 @@ type GRPCTLSConfig struct {
 // SignerAuthConfig defines the mTLS client identities allowed to invoke the signer service.
 type SignerAuthConfig struct {
 	AllowedClientURIs []string `comment:"required for signer"`
+	// ClientModules limits a client in AllowedClientURIs to the sign requests of the modules it
+	// runs, such as 'manager' or 'gateway'; 'command' stands for the moca-sp operator commands.
+	// A client that is not listed may send every sign request.
+	ClientModules map[string][]string `toml:",omitempty" comment:"optional"`
 }
 
 // Apply sets the customized implement to the GfSp configuration, it will be called

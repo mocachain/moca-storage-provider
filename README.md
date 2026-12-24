@@ -661,6 +661,18 @@ Internal gRPC always uses mutual TLS 1.3. `GRPCTLS.CACertFile`, `GRPCTLS.CertFil
 
 `SignerAuth.AllowedClientURIs` is required on workloads that run the signer module. Each entry is an exact URI SAN from a client certificate authorized to invoke `GfSpSign`; Common Name and DNS SAN values are not accepted as signer identities. Signer requests without a verified client certificate are unauthenticated, and verified certificates without an allowlisted URI SAN are denied.
 
+`SignerAuth.ClientModules` is optional. It limits a client in `AllowedClientURIs` to the sign requests of the modules it runs: `approver`, `gateway`, `manager`, `p2p`, `receiver`, `taskexecutor`, `uploader`, or `command` for the `moca-sp` operator commands such as `sp.exit` and `update.quota`. A client that is not listed may send every sign request, which is what an SP running all modules in one process needs. Startup fails on a URI that is not in `AllowedClientURIs` or an unknown module name. [docs/modules/signer.md](docs/modules/signer.md#who-may-send-a-sign-request) lists the requests of each module. For example, with one certificate per workload:
+
+```toml
+[SignerAuth]
+AllowedClientURIs = ['spiffe://sp.example/sp1/manager', 'spiffe://sp.example/sp1/gateway', 'spiffe://sp.example/sp1/admin']
+
+[SignerAuth.ClientModules]
+'spiffe://sp.example/sp1/manager' = ['manager', 'approver', 'p2p']
+'spiffe://sp.example/sp1/gateway' = ['gateway']
+'spiffe://sp.example/sp1/admin' = ['command']
+```
+
 The TLS server name is derived from each endpoint's dial target. Every target hostname must therefore be present in the destination workload certificate's DNS SANs. `GRPCAddress` is a listen address and must not be used as an endpoint when it contains a wildcard address such as `0.0.0.0`; configure a resolvable DNS name or loopback name covered by the certificate instead.
 
 For single-machine host (not recommended):

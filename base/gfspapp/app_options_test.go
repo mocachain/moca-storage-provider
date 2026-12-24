@@ -64,6 +64,20 @@ func TestValidateSignerAuthConfig(t *testing.T) {
 		err := validateSignerAuthConfig([]string{module.ManageModularName}, gfspconfig.SignerAuthConfig{})
 		assert.NoError(t, err)
 	})
+
+	t.Run("client modules", func(t *testing.T) {
+		cfg := gfspconfig.SignerAuthConfig{
+			AllowedClientURIs: []string{"spiffe://sp/gateway"},
+			ClientModules:     map[string][]string{"spiffe://sp/gateway": {module.GateModularName, "command"}},
+		}
+		assert.NoError(t, validateSignerAuthConfig([]string{module.SignModularName}, cfg))
+
+		cfg.ClientModules = map[string][]string{"spiffe://sp/gatewy": {module.GateModularName}}
+		assert.ErrorContains(t, validateSignerAuthConfig([]string{module.SignModularName}, cfg), "not in SignerAuth.AllowedClientURIs")
+
+		cfg.ClientModules = map[string][]string{"spiffe://sp/gateway": {"gatewy"}}
+		assert.ErrorContains(t, validateSignerAuthConfig([]string{module.SignModularName}, cfg), `lists "gatewy"`)
+	})
 }
 
 func TestDefaultGfSpClientOption(t *testing.T) {

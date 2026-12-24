@@ -27,6 +27,29 @@ func TestGfSpConfig_ParsesLegacyFundingPrivateKey(t *testing.T) {
 	assert.Equal(t, "legacy-key", cfg.SpAccount.FundingPrivateKey)
 }
 
+func TestGfSpConfig_ParsesSignerAuthClientModules(t *testing.T) {
+	var cfg GfSpConfig
+	err := toml.Unmarshal([]byte(`[SignerAuth]
+AllowedClientURIs = ['spiffe://sp.example/sp1/gateway']
+
+[SignerAuth.ClientModules]
+'spiffe://sp.example/sp1/gateway' = ['gateway']
+`), &cfg)
+
+	assert.NoError(t, err)
+	assert.Equal(t, map[string][]string{"spiffe://sp.example/sp1/gateway": {"gateway"}}, cfg.SignerAuth.ClientModules)
+
+	bz, err := toml.Marshal(&cfg)
+	assert.NoError(t, err)
+	var reparsed GfSpConfig
+	assert.NoError(t, toml.Unmarshal(bz, &reparsed))
+	assert.Equal(t, cfg.SignerAuth, reparsed.SignerAuth)
+
+	bz, err = toml.Marshal(&GfSpConfig{})
+	assert.NoError(t, err)
+	assert.NotContains(t, string(bz), "ClientModules")
+}
+
 func TestGfSpConfig_ValidatePeerApprovalAuthMode(t *testing.T) {
 	for _, mode := range []string{"", "disabled", "permissive", "required"} {
 		t.Run(mode, func(t *testing.T) {

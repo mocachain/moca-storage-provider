@@ -12,6 +12,7 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
@@ -87,4 +88,30 @@ func TestSignModular_ValidateGVGDepositSkipsCapOnDegenerateParams(t *testing.T) 
 	s := setupFundValidationSigner(t, &virtualgrouptypes.Params{DepositDenom: "amoca"}, nil)
 	err := s.validateGVGDeposit(context.TODO(), sdk.Coin{Denom: "amoca", Amount: sdkmath.NewInt(1)})
 	assert.Nil(t, err)
+}
+
+func setupDepositTargetSigner(t *testing.T, gvgPrimarySPID uint32) *SignModular {
+	s := setupFundValidationSigner(t, boundedParams(), nil)
+	con := s.baseApp.Consensus().(*consensus.MockConsensus)
+	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(7)).
+		Return(&virtualgrouptypes.GlobalVirtualGroup{Id: 7, PrimarySpId: gvgPrimarySPID}, nil).AnyTimes()
+	con.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).AnyTimes()
+	return s
+}
+
+func TestSignModular_DepositRejectsGVGOfAnotherSP(t *testing.T) {
+	s := setupDepositTargetSigner(t, 2)
+	deposit := &virtualgrouptypes.MsgDeposit{
+		GlobalVirtualGroupId: 7,
+		Deposit:              sdk.Coin{Denom: "amoca", Amount: sdkmath.NewInt(1)},
+	}
+	_, err := s.Deposit(context.TODO(), deposit)
+	assert.ErrorIs(t, err, ErrForeignGVGDeposit)
+	_, err = s.DepositEvm(context.TODO(), deposit)
+	assert.ErrorIs(t, err, ErrForeignGVGDeposit)
+}
+
+func TestSignModular_CheckDepositTargetAcceptsOwnGVG(t *testing.T) {
+	s := setupDepositTargetSigner(t, 1)
+	assert.Nil(t, s.checkDepositTarget(context.TODO(), 7))
 }
