@@ -141,52 +141,30 @@ func (s *s3Store) DeleteObject(ctx context.Context, key string) error {
 }
 
 func (s *s3Store) DeleteObjectsByPrefix(ctx context.Context, key string) (uint64, error) {
-	var (
-		objectIdentifiers    []*s3.ObjectIdentifier
-		objectKeySizeMap     = make(map[string]uint64)
-		continueDeleteObject = true
-		batchSize            = int64(1000)
-		size                 uint64
-	)
+	return deleteByPrefix(ctx, key, s.ListObjects, s.deleteKeys)
+}
 
-	for continueDeleteObject {
-		objs, err := s.ListObjects(ctx, key, "", "", batchSize)
-		if err != nil {
-			log.Errorw("DeleteObjectsByPrefix list objects error", "error", err)
-			return size, err
-		}
-
-		if len(objs) == 0 {
-			log.CtxDebugw(ctx, "No object is listed in s3 by prefix", "prefix", key)
-			return 0, nil
-		}
-
-		if int64(len(objs)) < batchSize {
-			continueDeleteObject = false
-		}
-
-		for _, obj := range objs {
-			objKey := obj.Key()
-			objectIdentifiers = append(objectIdentifiers, &s3.ObjectIdentifier{Key: aws.String(objKey)})
-			objectKeySizeMap[obj.Key()] = uint64(obj.Size())
-		}
-
-		deleteParams := s3.Delete{Objects: objectIdentifiers}
-		param := &s3.DeleteObjectsInput{
-			Bucket: aws.String(s.bucketName),
-			Delete: &deleteParams,
-		}
-		deleteObjectsOutput, err := s.api.DeleteObjectsWithContext(ctx, param)
-		if err != nil {
-			log.Errorw("DeleteObjectsByPrefix delete objects with context error", "error", err)
-		}
-		if deleteObjectsOutput != nil {
-			for _, deletedObj := range deleteObjectsOutput.Deleted {
-				size += objectKeySizeMap[aws.StringValue(deletedObj.Key)]
-			}
-		}
+func (s *s3Store) deleteKeys(ctx context.Context, keys []string) ([]string, error) {
+	objects := make([]*s3.ObjectIdentifier, 0, len(keys))
+	for _, key := range keys {
+		objects = append(objects, &s3.ObjectIdentifier{Key: aws.String(key)})
 	}
-	return size, nil
+	output, err := s.api.DeleteObjectsWithContext(ctx, &s3.DeleteObjectsInput{
+		Bucket: aws.String(s.bucketName),
+		Delete: &s3.Delete{Objects: objects},
+	})
+	if err != nil {
+		return nil, err
+	}
+	deleted := make([]string, 0, len(output.Deleted))
+	for _, object := range output.Deleted {
+		deleted = append(deleted, aws.StringValue(object.Key))
+	}
+	if failed := output.Errors; len(failed) != 0 {
+		return deleted, fmt.Errorf("%d of %d objects not deleted, the first is %s: %s", len(failed), len(keys),
+			aws.StringValue(failed[0].Key), aws.StringValue(failed[0].Message))
+	}
+	return deleted, nil
 }
 
 func (s *s3Store) HeadBucket(ctx context.Context) error {
