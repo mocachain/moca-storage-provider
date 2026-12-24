@@ -10,102 +10,43 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
-	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 )
 
-// TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_PropagatesRecoupError
-// covers a RecoupQuota failure: the function must return that error, not the
-// stale (nil) err left over from the earlier getBucketTotalSize call.
-func TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_PropagatesRecoupError(t *testing.T) {
-	m := setup(t)
-	ctrl := gomock.NewController(t)
-
-	db := spdb.NewMockSPDB(ctrl)
-	m.baseApp.SetGfSpDB(db)
-	db.EXPECT().QueryMigrateBucketState(gomock.Any()).Return(
-		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE), nil).Times(1)
-	db.EXPECT().ListMigrateGVGUnitsByBucketID(gomock.Any()).Return(nil, nil).Times(1)
-
-	client := gfspclient.NewMockGfSpClientAPI(ctrl)
-	m.baseApp.SetGfSpClient(client)
-	client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), gomock.Any()).Return(
-		&gfsptask.GfSpBucketQuotaInfo{Month: "2024-01"}, nil).Times(1)
-	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).Times(1)
-	client.EXPECT().RecoupQuota(gomock.Any(), gomock.Any(), uint64(50), "2024-01").Return(mockErr).Times(1)
-
-	bmInfo := &gfsptask.GfSpBucketMigrationInfo{
-		BucketId:          1,
-		Finished:          false,
-		MigratedBytesSize: 50,
+// TestManageModular_NotifyPostMigrateBucketAndRecoupQuota holds what the source sp does when it is told that a
+// migration has ended: unless the migration is finished, it has the sp db give the quota back and close the
+// pre-deduction in one step, whatever the dest sp reports as migrated.
+func TestManageModular_NotifyPostMigrateBucketAndRecoupQuota(t *testing.T) {
+	cases := []struct {
+		name      string
+		notice    gfsptask.GfSpBucketMigrationInfo
+		recoupErr error
+		// the sp db is asked to give the quota back
+		wantRecoup bool
+	}{
+		{name: "the dest sp reports nothing as migrated", wantRecoup: true},
+		{name: "the dest sp reports all as migrated", notice: gfsptask.GfSpBucketMigrationInfo{MigratedBytesSize: 1 << 40},
+			wantRecoup: true},
+		{name: "the quota cannot be given back", recoupErr: mockErr, wantRecoup: true},
+		{name: "the migration is finished", notice: gfsptask.GfSpBucketMigrationInfo{Finished: true}},
 	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			m := setup(t)
+			ctrl := gomock.NewController(t)
+			db := spdb.NewMockSPDB(ctrl)
+			m.baseApp.SetGfSpDB(db)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			m.baseApp.SetGfSpClient(client)
+			client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), uint64(1)).Return(
+				&gfsptask.GfSpBucketQuotaInfo{Month: "2024-01"}, nil).Times(1)
+			if tt.wantRecoup {
+				db.EXPECT().RecoupBucketMigrationQuota(uint64(1), "2024-01").Return(uint64(40), tt.recoupErr).Times(1)
+			}
 
-	_, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), bmInfo)
-	assert.ErrorIs(t, err, mockErr)
-}
-
-// TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_PropagatesStateWriteError
-// covers a failure to persist BUCKET_MIGRATION_STATE_MIGRATION_FINISHED after a
-// successful RecoupQuota. The function must return that error rather than
-// falling through to (latestQuota, nil): the migration-state guard at the top
-// of this function never advanced, so a caller that treats this as success
-// (and doesn't retry) leaves the bucket able to be recouped a second time on
-// any later re-invocation.
-func TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_PropagatesStateWriteError(t *testing.T) {
-	m := setup(t)
-	ctrl := gomock.NewController(t)
-
-	db := spdb.NewMockSPDB(ctrl)
-	m.baseApp.SetGfSpDB(db)
-	db.EXPECT().QueryMigrateBucketState(gomock.Any()).Return(
-		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE), nil).Times(1)
-	db.EXPECT().ListMigrateGVGUnitsByBucketID(gomock.Any()).Return(nil, nil).Times(1)
-	db.EXPECT().UpdateBucketMigrationRecoupQuota(gomock.Any(), uint64(50),
-		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)).Return(mockErr).Times(1)
-
-	client := gfspclient.NewMockGfSpClientAPI(ctrl)
-	m.baseApp.SetGfSpClient(client)
-	client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), gomock.Any()).Return(
-		&gfsptask.GfSpBucketQuotaInfo{Month: "2024-01"}, nil).Times(1)
-	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).Times(1)
-	client.EXPECT().RecoupQuota(gomock.Any(), gomock.Any(), uint64(50), "2024-01").Return(nil).Times(1)
-
-	bmInfo := &gfsptask.GfSpBucketMigrationInfo{
-		BucketId:          1,
-		Finished:          false,
-		MigratedBytesSize: 50,
+			tt.notice.BucketId = 1
+			quota, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), &tt.notice)
+			assert.ErrorIs(t, err, tt.recoupErr)
+			assert.Equal(t, "2024-01", quota.GetMonth())
+		})
 	}
-
-	_, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), bmInfo)
-	assert.ErrorIs(t, err, mockErr)
-}
-
-// TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_Success covers the
-// happy path: extraQuota is recouped and the migration progress is recorded.
-func TestManageModular_NotifyPostMigrateBucketAndRecoupQuota_Success(t *testing.T) {
-	m := setup(t)
-	ctrl := gomock.NewController(t)
-
-	db := spdb.NewMockSPDB(ctrl)
-	m.baseApp.SetGfSpDB(db)
-	db.EXPECT().QueryMigrateBucketState(gomock.Any()).Return(
-		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE), nil).Times(1)
-	db.EXPECT().ListMigrateGVGUnitsByBucketID(gomock.Any()).Return(nil, nil).Times(1)
-	db.EXPECT().UpdateBucketMigrationRecoupQuota(gomock.Any(), uint64(50),
-		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)).Return(nil).Times(1)
-
-	client := gfspclient.NewMockGfSpClientAPI(ctrl)
-	m.baseApp.SetGfSpClient(client)
-	client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), gomock.Any()).Return(
-		&gfsptask.GfSpBucketQuotaInfo{Month: "2024-01"}, nil).Times(1)
-	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).Times(1)
-	client.EXPECT().RecoupQuota(gomock.Any(), gomock.Any(), uint64(50), "2024-01").Return(nil).Times(1)
-
-	bmInfo := &gfsptask.GfSpBucketMigrationInfo{
-		BucketId:          1,
-		Finished:          false,
-		MigratedBytesSize: 50,
-	}
-
-	_, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), bmInfo)
-	assert.NoError(t, err)
 }

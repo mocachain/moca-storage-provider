@@ -362,7 +362,17 @@ func (s *SpDBImpl) GetBucketTrafficCount(yearMonth string) (count int64, err err
 // UpdateExtraQuota update the read consumed quota and free consumed quota in traffic db with the extra quota
 func (s *SpDBImpl) UpdateExtraQuota(bucketID, extraQuota uint64, yearMonth string) error {
 	log.CtxErrorw(context.Background(), "begin to update extra quota for traffic db", "extra quota", extraQuota)
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(extraQuotaUpdate(bucketID, extraQuota, yearMonth))
+	if err != nil {
+		log.CtxErrorw(context.Background(), "failed to update the table by extra quota ", "bucket id", bucketID, "error", err)
+	}
+
+	return err
+}
+
+// extraQuotaUpdate returns what UpdateExtraQuota does to the traffic db, to run in a transaction.
+func extraQuotaUpdate(bucketID, extraQuota uint64, yearMonth string) func(tx *gorm.DB) error {
+	return func(tx *gorm.DB) error {
 		var bucketTraffic BucketTrafficTable
 		var err error
 		yearMonthOfNow := TimestampYearMonth(GetCurrentTimestampUs())
@@ -463,12 +473,7 @@ func (s *SpDBImpl) UpdateExtraQuota(bucketID, extraQuota uint64, yearMonth strin
 		}
 
 		return nil
-	})
-	if err != nil {
-		log.CtxErrorw(context.Background(), "failed to update the table by extra quota ", "bucket id", bucketID, "error", err)
 	}
-
-	return err
 }
 
 // GetLatestBucketTraffic return the latest bucket traffic info of the bucket

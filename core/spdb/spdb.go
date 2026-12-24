@@ -295,9 +295,15 @@ type MigrateDB interface {
 	// UpdateBucketMigrationProgress update MigrateBucketProgress migrate state.
 	UpdateBucketMigrationProgress(bucketID uint64, migrateState int) error
 	// UpdateBucketMigrationPreDeductedQuota update pre-deducted quota and migration state when src sp receives a preMigrateBucket request.
+	// The served bytes start from zero.
 	UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deductedQuota uint64, state int) error
-	// UpdateBucketMigrationRecoupQuota update RecoupQuota and the corresponding state in MigrateBucketProgress.
-	UpdateBucketMigrationRecoupQuota(bucketID uint64, recoupQuota uint64, state int) error
+	// AddBucketMigrationServedBytes adds to the served bytes of a bucket whose MigrateBucketProgress is in the state.
+	AddBucketMigrationServedBytes(bucketID uint64, servedBytes uint64, state int) error
+	// RecoupBucketMigrationQuota gives the pre-deducted quota of a bucket migration that was not served back to the
+	// traffic of yearMonth and saves it as RecoupQuota with the finished state in MigrateBucketProgress, in one
+	// transaction. It returns the quota that went back, and changes nothing unless the migration is in the state that
+	// follows the pre-deduction.
+	RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error)
 	// UpdateBucketMigrationGCProgress update bucket migration gc progress
 	UpdateBucketMigrationGCProgress(progressMeta MigrateBucketProgressMeta) error
 	// UpdateBucketMigrationMigratingProgress update bucket migration migrating progress

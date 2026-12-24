@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/store/types"
@@ -603,7 +604,7 @@ func (s *SpDBImpl) UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deduct
 		}
 	} else { // update
 		result = s.db.Model(&MigrateBucketProgressTable{}).
-			Where("bucket_id = ?", bucketID).Updates(insertMigrateBucket)
+			Where("bucket_id = ?", bucketID).Select("migration_state", "pre_deducted_quota", "served_bytes").Updates(insertMigrateBucket)
 		if result.Error != nil {
 			return fmt.Errorf("failed to update record in migrate bucket table: %s", result.Error)
 		}
@@ -612,41 +613,54 @@ func (s *SpDBImpl) UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deduct
 	return nil
 }
 
-func (s *SpDBImpl) UpdateBucketMigrationRecoupQuota(bucketID uint64, recoupQuota uint64, state int) error {
-	var (
-		result              *gorm.DB
-		insertMigrateBucket *MigrateBucketProgressTable
-		queryReturn         *MigrateBucketProgressTable
-		needInsert          bool
-	)
-	queryReturn = &MigrateBucketProgressTable{}
-	insertMigrateBucket = &MigrateBucketProgressTable{
-		BucketID:       bucketID,
-		RecoupQuota:    recoupQuota,
-		MigrationState: state,
-	}
-	result = s.db.First(queryReturn, "bucket_id = ?", bucketID)
-	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		return result.Error
-	}
+func (s *SpDBImpl) AddBucketMigrationServedBytes(bucketID uint64, servedBytes uint64, state int) error {
+	result := s.db.Model(&MigrateBucketProgressTable{}).
+		Where("bucket_id = ? AND migration_state = ?", bucketID, state).
+		UpdateColumn("served_bytes", gorm.Expr("served_bytes + ?", servedBytes))
 	if result.Error != nil {
-		needInsert = errors.Is(result.Error, gorm.ErrRecordNotFound)
+		return fmt.Errorf("failed to add served bytes in migrate bucket table: %s", result.Error)
 	}
-
-	if needInsert {
-		result = s.db.Create(insertMigrateBucket)
-		if result.Error != nil || result.RowsAffected != 1 {
-			return fmt.Errorf("failed to insert record in migrate bucket table: %s", result.Error)
-		}
-	} else { // update
-		result = s.db.Model(&MigrateBucketProgressTable{}).
-			Where("bucket_id = ?", bucketID).Updates(insertMigrateBucket)
-		if result.Error != nil {
-			return fmt.Errorf("failed to update record in migrate bucket table: %s", result.Error)
-		}
-	}
-
 	return nil
+}
+
+// RecoupBucketMigrationQuota closes the pre-deduction of a bucket migration, in one transaction: the pre-deducted quota
+// that was not served goes back to the traffic of yearMonth, as UpdateExtraQuota gives quota back, and is saved as the
+// recouped quota with the finished state. It returns the quota that went back. It changes nothing unless the migration
+// is in the state that follows the pre-deduction.
+func (s *SpDBImpl) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error) {
+	var recouped uint64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var progress MigrateBucketProgressTable
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ?", bucketID).First(&progress).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to query migrate bucket table: %v", err)
+		}
+		if progress.MigrationState != int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE) {
+			return nil
+		}
+		if progress.PreDeductedQuota > progress.ServedBytes {
+			recouped = progress.PreDeductedQuota - progress.ServedBytes
+			if err = extraQuotaUpdate(bucketID, recouped, yearMonth)(tx); err != nil {
+				return err
+			}
+		}
+		err = tx.Model(&MigrateBucketProgressTable{}).Where("bucket_id = ?", bucketID).
+			Select("recoup_quota", "migration_state").Updates(MigrateBucketProgressTable{
+			RecoupQuota:    recouped,
+			MigrationState: int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED),
+		}).Error
+		if err != nil {
+			return fmt.Errorf("failed to update record in migrate bucket table: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return recouped, nil
 }
 
 func (s *SpDBImpl) UpdateBucketMigrationGCProgress(progressMeta spdb.MigrateBucketProgressMeta) error {

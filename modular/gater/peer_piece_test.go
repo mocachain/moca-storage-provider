@@ -23,8 +23,10 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/modular/executor"
+	servicetypes "github.com/mocachain/moca-storage-provider/store/types"
 	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/sdk/keys"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
@@ -66,6 +68,9 @@ type peerChain struct {
 	indexErr error
 	// signer is the sp whose operator signs the requests that a handler gets
 	signer uint32
+	// served holds the bytes that are counted as served per bucket, countErr is the answer of the count if it is set
+	served   map[uint64]uint64
+	countErr error
 }
 
 // peerMove is a bucket that migrates to an sp or, with bucket id 0, a gvg that sp 1 swaps out to an sp, alone or with
@@ -86,6 +91,7 @@ func newPeerChain(gvg *virtualgrouptypes.GlobalVirtualGroup) *peerChain {
 		bucket:  &storagetypes.BucketInfo{Id: sdkmath.NewUint(peerBucketID), BucketName: mockBucketName},
 		gvg:     gvg,
 		swapIns: map[[2]uint32]*virtualgrouptypes.SwapInInfo{},
+		served:  map[uint64]uint64{},
 	}
 }
 
@@ -158,6 +164,18 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 			return peerSegment, nil
 		}).AnyTimes()
 	g.baseApp.SetGfSpClient(clientMock)
+
+	dbMock := spdb.NewMockSPDB(ctrl)
+	dbMock.EXPECT().AddBucketMigrationServedBytes(gomock.Any(), gomock.Any(),
+		int(servicetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)).DoAndReturn(
+		func(bucketID, servedBytes uint64, _ int) error {
+			if chain.countErr != nil {
+				return chain.countErr
+			}
+			chain.served[bucketID] += servedBytes
+			return nil
+		}).AnyTimes()
+	g.baseApp.SetGfSpDB(dbMock)
 	return g, reads
 }
 
@@ -412,9 +430,15 @@ func TestPeerPiece(t *testing.T) {
 				require.Error(t, err)
 				assert.Equal(t, tt.wantCode, gfsperrors.MakeGfSpError(err).GetInnerCode(), err.Error())
 				assert.Empty(t, *reads, "a refused request reads no piece")
+				assert.Empty(t, chain.served)
 				return
 			}
 			require.NoError(t, err)
+			wantServed := map[uint64]uint64{}
+			if tt.migrate && tt.bucketID != 0 {
+				wantServed[tt.bucketID] = uint64(len(data))
+			}
+			assert.Equal(t, wantServed, chain.served, "only the piece of a migrating bucket is counted, for its bucket")
 			tt.want.version, tt.want.priority = 2, recoveryReadPriority
 			if tt.migrate {
 				tt.want.priority = migrationReadPriority
@@ -429,6 +453,20 @@ func TestPeerPiece(t *testing.T) {
 			assert.Equal(t, want, data)
 		})
 	}
+}
+
+// A piece of a migrating bucket that cannot be counted as served is not given out.
+func TestPeerPiece_ServedBytesNotCounted(t *testing.T) {
+	chain := newPeerChain(peerGVGPrimary)
+	migratingToSP8(chain)
+	chain.countErr = errors.New("the database does not answer")
+	g, _ := setupPeer(t, chain)
+
+	data, err := g.peerMigrationPiece(context.Background(), 8,
+		&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},
+		&gfsptask.GfSpMigratePieceTask{ObjectInfo: chain.object, RedundancyIdx: -1})
+	require.ErrorIs(t, err, chain.countErr)
+	assert.Nil(t, data)
 }
 
 // signPeerTask signs the task of a request with the operator key of an sp and returns the header value for it.
@@ -614,7 +652,7 @@ func TestLoadPeerObject_ChainErrors(t *testing.T) {
 }
 
 // TestPeerPiece_Queries holds what a peer piece costs: three chain queries and, for a migration, one index query;
-// one more chain query for a swap in successor.
+// one more chain query for a swap in successor, and one write of the served bytes for a migrating bucket.
 func TestPeerPiece_Queries(t *testing.T) {
 	onChain := newPeerChain(peerGVGPrimary)
 	migratingToSP8(onChain)
@@ -634,6 +672,9 @@ func TestPeerPiece_Queries(t *testing.T) {
 		{name: "migration", fn: func(g *GateModular, chain *consensus.MockConsensus, client *gfspclient.MockGfSpClientAPI) ([]byte, error) {
 			load(chain)
 			client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), peerBucketID, uint32(10), uint32(8), true).Return(&effect, nil).Times(1)
+			db := spdb.NewMockSPDB(gomock.NewController(t))
+			db.EXPECT().AddBucketMigrationServedBytes(peerBucketID, uint64(len(peerSegment)), gomock.Any()).Return(nil).Times(1)
+			g.baseApp.SetGfSpDB(db)
 			return g.peerMigrationPiece(context.Background(), 8,
 				&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},
 				&gfsptask.GfSpMigratePieceTask{ObjectInfo: object, RedundancyIdx: -1})

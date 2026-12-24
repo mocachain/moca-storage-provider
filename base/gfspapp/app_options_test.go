@@ -3,6 +3,7 @@ package gfspapp
 import (
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,6 +120,21 @@ func TestDefaultGfSpDBOptionFailure1(t *testing.T) {
 	defer os.Unsetenv(sqldb.SpDBPasswd)
 	defer os.Unsetenv(sqldb.SpDBAddress)
 	defer os.Unsetenv(sqldb.SpDBDatabase)
+	assert.Panics(t, func() {
+		_ = DefaultGfSpDBOption(g, cfg)
+	})
+}
+
+func TestDefaultGfSpDBOptionGateway(t *testing.T) {
+	t.Log("Case description: a gateway that runs without other modules opens the sp db")
+	g := setup(t)
+	cfg := &gfspconfig.GfSpConfig{
+		Server:    []string{module.GateModularName},
+		Customize: &gfspconfig.Customize{GfSpDB: nil},
+	}
+	cfg.SpDB.Address = "mockAddress"
+	spdbOnce = sync.Once{}
+	defer func() { spdbOnce = sync.Once{} }()
 	assert.Panics(t, func() {
 		_ = DefaultGfSpDBOption(g, cfg)
 	})
