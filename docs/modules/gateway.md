@@ -67,6 +67,8 @@ For instance, when users access a testnet endpoint `devnet-sp1.mocachain.org` of
 
 <div style={{textAlign:'center'}}><i>Universal Endpoint Logic Flow</i></div>
 
+Universal Endpoint works on the SP's own host name. On the host name of a bucket, such as `https://mybucket.devnet-sp1.mocachain.org`, every path is the name of an object in that bucket.
+
 #### Download File
 
 If you want to download a file using Universal Endpoint, downloading URL is like: `https://devnet-sp1.mocachain.org/download/mybucket/myobject.jpg`. This is enforced by adding this Content-Type to HTTP headers:
