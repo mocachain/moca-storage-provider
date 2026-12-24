@@ -150,11 +150,8 @@ func (s *SpDBImpl) SetObjectIntegrity(meta *corespdb.IntegrityMeta) (err error) 
 		ObjectSize:        meta.ObjectSize,
 	}
 	shardTableName := GetIntegrityMetasTableName(meta.ObjectID)
-	result := s.db.Table(shardTableName).Create(insertIntegrityMetaRecord)
-	if result.Error != nil && MysqlErrCode(result.Error) == ErrDuplicateEntryCode {
-		return nil
-	}
-	if result.Error != nil || result.RowsAffected != 1 {
+	result := s.db.Table(shardTableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(insertIntegrityMetaRecord)
+	if result.Error != nil {
 		err = fmt.Errorf("failed to insert integrity meta record: %s", result.Error)
 		return err
 	}

@@ -14,7 +14,8 @@ import (
 const (
 	mockSelectIntegrity       = "SELECT * FROM `integrity_meta_00` WHERE object_id = ? and redundancy_index = ? ORDER BY `integrity_meta_00`.`object_id` LIMIT 1"
 	mockSelectShadowIntegrity = "SELECT * FROM `shadow_integrity_meta` WHERE object_id = ? and redundancy_index = ? ORDER BY `shadow_integrity_meta`.`object_id` LIMIT 1"
-	mockInsertIntegrity       = "INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)"
+	mockInsertIntegrity       = "INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?) " +
+		"ON DUPLICATE KEY UPDATE `integrity_checksum`=VALUES(`integrity_checksum`),`piece_checksum_list`=VALUES(`piece_checksum_list`),`object_size`=VALUES(`object_size`)"
 	mockInsertShadowIntegrity = "INSERT INTO `shadow_integrity_meta` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`version`,`object_size`) VALUES (?,?,?,?,?,?)"
 )
 
