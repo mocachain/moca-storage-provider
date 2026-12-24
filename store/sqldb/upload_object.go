@@ -20,7 +20,7 @@ func (s *SpDBImpl) InsertUploadProgress(object *storagetypes.ObjectInfo, isAgent
 	err := s.db.Model(&UploadObjectProgressTable{}).
 		Where("object_id = ? and object_updated_at = ?", objectID, object.GetUpdatedAt()).Count(&sameUpdate).Error
 	if err == nil && sameUpdate == 0 {
-		if err = s.DeleteUploadProgress(objectID); err == nil {
+		if err = s.DeleteUploadProgress(objectID); err == nil && object.GetIsUpdating() {
 			err = s.DropPendingIntegrity(object, piecestore.PrimarySPRedundancyIndex)
 		}
 	}

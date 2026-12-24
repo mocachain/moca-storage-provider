@@ -114,10 +114,10 @@ func (s *SpDBImpl) AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, r
 	return s.SetPendingIntegrity(object, meta)
 }
 
-// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
+// DropPendingIntegrity deletes the integrity meta info of the upload of the object.
 func (s *SpDBImpl) DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error {
 	if !object.GetIsUpdating() {
-		return nil
+		return s.DeleteObjectIntegrity(object.Id.Uint64(), redundancyIndex)
 	}
 	return s.DeleteShadowObjectIntegrity(object.Id.Uint64(), redundancyIndex, object.GetVersion())
 }

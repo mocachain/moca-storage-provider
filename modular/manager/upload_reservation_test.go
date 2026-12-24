@@ -1,0 +1,549 @@
+package manager
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	sdkmath "cosmossdk.io/math"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"gorm.io/gorm"
+
+	"github.com/mocachain/moca-common/go/hash"
+	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/consensus"
+	coremodule "github.com/mocachain/moca-storage-provider/core/module"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/core/vgmgr"
+	"github.com/mocachain/moca-storage-provider/modular/uploader"
+	"github.com/mocachain/moca-storage-provider/store/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+)
+
+const uploadPayload = "aaaaaaaabbbbbbbbcccccccc" // three segments
+
+// uploadBench is one object that two uploaders behind one manager store, with the records and the pieces in memory.
+type uploadBench struct {
+	manager   *ManageModular
+	uploaders [2]coremodule.Uploader
+	object    *storagetypes.ObjectInfo // as the requests have it
+	onChain   *storagetypes.ObjectInfo
+
+	mux       sync.Mutex
+	recorded  bool
+	state     types.TaskState
+	integrity spdb.IntegrityMeta
+	pieces    map[string]string
+
+	onPut    func(piece string)    // runs before a piece is stored
+	onBegin  func() error          // runs before a first request or a renewal reaches the manager
+	onRecord func(types.TaskState) // runs before a state is recorded
+}
+
+type (
+	benchClient struct {
+		gfspclient.GfSpClientAPI
+		*uploadBench
+	}
+	benchDB struct {
+		spdb.SPDB
+		*uploadBench
+	}
+	benchStore struct {
+		piecestore.PieceStore
+		*uploadBench
+	}
+)
+
+func newUploadBench(t *testing.T) *uploadBench {
+	var checksums [][]byte
+	for i := 0; i < len(uploadPayload); i += 8 {
+		checksums = append(checksums, hash.GenerateChecksum([]byte(uploadPayload[i:i+8])))
+	}
+	b := &uploadBench{
+		manager: setup(t),
+		object: &storagetypes.ObjectInfo{
+			Id: sdkmath.NewUint(1), BucketName: "bucket", ObjectName: "object", PayloadSize: uint64(len(uploadPayload)),
+			ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, Checksums: [][]byte{hash.GenerateIntegrityHash(checksums)},
+		},
+		pieces: map[string]string{},
+	}
+	b.onChain = b.object
+	ctrl := gomock.NewController(t)
+	con := consensus.NewMockConsensus(ctrl)
+	con.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").DoAndReturn(
+		func(context.Context, string) (*storagetypes.ObjectInfo, error) { return b.onChain, nil }).AnyTimes()
+	vgm := vgmgr.NewMockVirtualGroupManager(ctrl)
+	vgm.EXPECT().PickGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&vgmgr.GlobalVirtualGroupMeta{}, nil).AnyTimes()
+
+	b.manager.baseApp.SetConsensus(con)
+	b.manager.baseApp.SetGfSpDB(benchDB{uploadBench: b})
+	b.manager.virtualGroupManager = vgm
+	b.manager.taskCh = make(chan coretask.Task, 8)
+	b.manager.maxUploadObjectNumber = 8
+	b.manager.uploadQueue = gfsptqueue.NewGfSpTQueue("upload", 8)
+	b.manager.resumableUploadQueue = gfsptqueue.NewGfSpTQueue("resumable", 8)
+	b.manager.uploadQueue.SetRetireTaskStrategy(b.manager.GCUploadObjectQueue)
+	b.manager.resumableUploadQueue.SetRetireTaskStrategy(b.manager.GCResumableUploadObjectQueue)
+	b.manager.replicateQueue = gfsptqueue.NewGfSpTQueueWithLimit("replicate", 8)
+
+	for i := range b.uploaders {
+		app := &gfspapp.GfSpBaseApp{}
+		app.SetGfSpClient(benchClient{uploadBench: b})
+		app.SetGfSpDB(benchDB{uploadBench: b})
+		app.SetPieceStore(benchStore{uploadBench: b})
+		app.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+		cfg := &gfspconfig.GfSpConfig{Customize: &gfspconfig.Customize{NewStrategyTQueueFunc: gfsptqueue.NewGfSpTQueue}}
+		module, err := uploader.NewUploadModular(app, cfg)
+		require.NoError(t, err)
+		b.uploaders[i] = module.(coremodule.Uploader)
+	}
+	return b
+}
+
+// uploadKind is one way to send the bytes of the object from an offset on.
+type uploadKind struct {
+	resumable, completed bool
+	offset               uint64
+}
+
+var (
+	atOnce      = uploadKind{}
+	inOnePart   = uploadKind{resumable: true, completed: true}
+	uploadKinds = map[string]uploadKind{"at once": atOnce, "in parts": inOnePart}
+)
+
+func (b *uploadBench) upload(ctx context.Context, uploader coremodule.Uploader, kind uploadKind, body io.Reader) error {
+	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
+	if !kind.resumable {
+		task := &gfsptask.GfSpUploadObjectTask{}
+		task.InitUploadObjectTask(1, b.object, params, 2, false)
+		if err := uploader.PreUploadObject(ctx, task); err != nil {
+			return err
+		}
+		return uploader.HandleUploadObjectTask(ctx, task, body)
+	}
+	task := &gfsptask.GfSpResumableUploadObjectTask{}
+	task.InitResumableUploadObjectTask(1, b.object, params, 2, kind.completed, kind.offset, false)
+	if err := uploader.PreResumableUploadObject(ctx, task); err != nil {
+		return err
+	}
+	return uploader.HandleResumableUploadObjectTask(ctx, task, body)
+}
+
+// open starts an upload and sends its first segment.
+func (b *uploadBench) open(t *testing.T, uploader coremodule.Uploader, kind uploadKind, segment string) (*io.PipeWriter, <-chan error) {
+	body, client := io.Pipe()
+	result := make(chan error, 1)
+	go func() { result <- b.upload(t.Context(), uploader, kind, body) }()
+	_, err := io.WriteString(client, segment)
+	require.NoError(t, err)
+	synctest.Wait()
+	return client, result
+}
+
+func (b *uploadBench) assertStored(t *testing.T) {
+	synctest.Wait()
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	assert.Equal(t, map[string]string{"s1_s0": uploadPayload[:8], "s1_s1": uploadPayload[8:16], "s1_s2": uploadPayload[16:]}, b.pieces)
+	assert.False(t, types.CheckAllowUploadStatus(b.state), "state %s", b.state)
+}
+
+func (b benchClient) CreateUploadObject(ctx context.Context, task coretask.UploadObjectTask) error {
+	if b.onBegin != nil {
+		if err := b.onBegin(); err != nil {
+			return err
+		}
+	}
+	return b.manager.HandleCreateUploadObjectTask(ctx, sentTask(task).(coretask.UploadObjectTask))
+}
+
+func (b benchClient) CreateResumableUploadObject(ctx context.Context, task coretask.ResumableUploadObjectTask) error {
+	if b.onBegin != nil {
+		if err := b.onBegin(); err != nil {
+			return err
+		}
+	}
+	return b.manager.HandleCreateResumableUploadObjectTask(ctx, sentTask(task).(coretask.ResumableUploadObjectTask))
+}
+
+func (b benchClient) ReportTask(ctx context.Context, task coretask.Task) error {
+	switch t := sentTask(task).(type) {
+	case *gfsptask.GfSpUploadObjectTask:
+		return b.manager.HandleDoneUploadObjectTask(ctx, t)
+	case *gfsptask.GfSpResumableUploadObjectTask:
+		return b.manager.HandleDoneResumableUploadObjectTask(ctx, t)
+	}
+	return errors.New("unexpected task")
+}
+
+// sentTask returns the copy of the task that the manager gets.
+func sentTask(task coretask.Task) coretask.Task {
+	switch t := task.(type) {
+	case *gfsptask.GfSpUploadObjectTask:
+		sent, inner := *t, *t.Task
+		sent.Task = &inner
+		return &sent
+	case *gfsptask.GfSpResumableUploadObjectTask:
+		sent, inner := *t, *t.Task
+		sent.Task = &inner
+		return &sent
+	}
+	return task
+}
+
+func (b benchClient) GetUploadObjectState(context.Context, uint64, ...grpc.DialOption) (int32, string, error) {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	return int32(b.state), "", nil
+}
+
+func (b benchDB) InsertUploadProgress(*storagetypes.ObjectInfo, bool) error {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	if b.recorded {
+		return errors.New("Duplicate entry '1' for key 'PRIMARY'")
+	}
+	b.recorded = true
+	return nil
+}
+
+func (b benchDB) GetUploadState(uint64) (types.TaskState, string, error) {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	return b.state, "", nil
+}
+
+func (b benchDB) UpdateUploadProgress(meta *spdb.UploadObjectMeta) error {
+	if b.onRecord != nil {
+		b.onRecord(meta.TaskState)
+	}
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	b.state = meta.TaskState
+	return nil
+}
+
+func (b benchDB) GetPendingIntegrity(*storagetypes.ObjectInfo, int32) (*spdb.IntegrityMeta, error) {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	if b.integrity.ObjectSize == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	meta := b.integrity
+	return &meta, nil
+}
+
+func (b benchDB) SetPendingIntegrity(_ *storagetypes.ObjectInfo, meta *spdb.IntegrityMeta) error {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	b.integrity = *meta
+	return nil
+}
+
+func (b benchDB) AppendPendingPieceChecksum(_ *storagetypes.ObjectInfo, _ int32, checksum []byte, size uint64) error {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	b.integrity.PieceChecksumList = append(b.integrity.PieceChecksumList, checksum)
+	b.integrity.ObjectSize += size
+	return nil
+}
+
+func (b benchDB) SetPendingIntegrityChecksum(_ *storagetypes.ObjectInfo, _ int32, checksum []byte) error {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	b.integrity.IntegrityChecksum = checksum
+	return nil
+}
+
+func (b benchDB) DropPendingIntegrity(*storagetypes.ObjectInfo, int32) error {
+	return b.SetPendingIntegrity(nil, &spdb.IntegrityMeta{})
+}
+
+func (b benchStore) PutPiece(_ context.Context, key string, value []byte) error {
+	if b.onPut != nil {
+		b.onPut(string(value))
+	}
+	b.mux.Lock()
+	defer b.mux.Unlock()
+	b.pieces[key] = string(value)
+	return nil
+}
+
+func TestUploadRefusesAnotherUploadOfTheObject(t *testing.T) {
+	for firstName, first := range uploadKinds {
+		for secondName, second := range uploadKinds {
+			for i, where := range []string{"the same uploader", "another uploader"} {
+				t.Run(secondName+" during one "+firstName+", "+where, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						b := newUploadBench(t)
+						client, result := b.open(t, b.uploaders[0], first, uploadPayload[:8])
+
+						err := b.upload(t.Context(), b.uploaders[i], second, strings.NewReader(strings.Repeat("x", 24)))
+						assert.EqualValues(t, http.StatusNotAcceptable, gfsperrors.MakeGfSpError(err).GetHttpStatusCode(), "%v", err)
+
+						_, _ = io.WriteString(client, uploadPayload[8:])
+						client.Close()
+						require.NoError(t, <-result)
+						b.assertStored(t)
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestUploadAfterTheClientOfAnotherOneLeft(t *testing.T) {
+	for firstName, first := range uploadKinds {
+		for secondName, second := range uploadKinds {
+			t.Run(secondName+" after one "+firstName, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					client, result := b.open(t, b.uploaders[0], first, uploadPayload[:8])
+					time.AfterFunc(100*time.Millisecond, func() { client.CloseWithError(errors.New("connection reset")) })
+
+					require.NoError(t, b.upload(t.Context(), b.uploaders[1], second, strings.NewReader(uploadPayload)))
+					require.Error(t, <-result)
+					b.assertStored(t)
+				})
+			})
+		}
+	}
+}
+
+// TestUploadLosesTheObjectWhenItStops: an upload that brings no piece for a minute does not block the next one, and
+// writes nothing when it goes on.
+func TestUploadLosesTheObjectWhenItStops(t *testing.T) {
+	for firstName, first := range uploadKinds {
+		for secondName, second := range uploadKinds {
+			t.Run(secondName+" after one "+firstName, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					client, result := b.open(t, b.uploaders[0], first, uploadPayload[:8])
+					time.Sleep(62 * time.Second)
+
+					require.NoError(t, b.upload(t.Context(), b.uploaders[0], second, strings.NewReader(uploadPayload)))
+					synctest.Wait()
+					b.manager.replicateQueue.PopByKey(gfsptask.GfSpReplicatePieceTaskKey("bucket", "object", "1"))
+					_, _ = io.WriteString(client, "xxxxxxxx")
+					client.Close()
+					require.Error(t, <-result)
+					b.assertStored(t)
+				})
+			})
+		}
+	}
+}
+
+// TestFailedUploadKeepsTheObjectUntilItIsRecorded: the error of an upload that fails at the end of its reservation takes a
+// while to be recorded. The next upload gets the object after that, and its state stays.
+func TestFailedUploadKeepsTheObjectUntilItIsRecorded(t *testing.T) {
+	for firstName, first := range uploadKinds {
+		for secondName, second := range uploadKinds {
+			t.Run(secondName+" after one "+firstName, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					b.onRecord = func(state types.TaskState) {
+						if state == types.TaskState_TASK_STATE_UPLOAD_OBJECT_ERROR {
+							time.Sleep(30 * time.Second)
+						}
+					}
+					client, result := b.open(t, b.uploaders[0], first, uploadPayload[:8])
+					time.Sleep(59 * time.Second)
+					client.CloseWithError(errors.New("connection reset"))
+					time.Sleep(5 * time.Second)
+
+					err := b.upload(t.Context(), b.uploaders[1], second, strings.NewReader(uploadPayload))
+					assert.EqualValues(t, http.StatusNotAcceptable, gfsperrors.MakeGfSpError(err).GetHttpStatusCode(), "%v", err)
+					require.Error(t, <-result)
+					synctest.Wait()
+
+					require.NoError(t, b.upload(t.Context(), b.uploaders[1], second, strings.NewReader(uploadPayload)))
+					b.assertStored(t)
+				})
+			})
+		}
+	}
+}
+
+func TestUploadWhoseUploaderGaveUp(t *testing.T) {
+	b := newUploadBench(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	task := &gfsptask.GfSpUploadObjectTask{Task: &gfsptask.GfSpTask{Address: "a"}, ObjectInfo: b.object}
+	assert.ErrorIs(t, b.manager.HandleCreateUploadObjectTask(ctx, task), context.Canceled)
+	assert.Zero(t, b.manager.uploadQueue.Len())
+}
+
+func TestSlowUploadKeepsTheObject(t *testing.T) {
+	for name, kind := range uploadKinds {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				client, result := b.open(t, b.uploaders[0], kind, uploadPayload[:8])
+				for i := 8; i < len(uploadPayload); i += 8 {
+					time.Sleep(5 * time.Minute)
+					_, _ = io.WriteString(client, uploadPayload[i:i+8])
+				}
+				client.Close()
+				require.NoError(t, <-result)
+				b.assertStored(t)
+			})
+		})
+	}
+}
+
+func TestUploadInPartsOneAfterTheOther(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBench(t)
+		start := time.Now()
+		for i, part := range []string{uploadPayload[:8], uploadPayload[8:16], uploadPayload[16:]} {
+			kind := uploadKind{resumable: true, completed: i == 2, offset: uint64(i) * 8}
+			require.NoError(t, b.upload(t.Context(), b.uploaders[i%2], kind, strings.NewReader(part)))
+		}
+		assert.Zero(t, time.Since(start))
+		b.assertStored(t)
+	})
+}
+
+// TestUploadOfASealedObject: a request that read the object info before the object was sealed stores nothing.
+func TestUploadOfASealedObject(t *testing.T) {
+	for name, kind := range uploadKinds {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				sealed := *b.object
+				sealed.ObjectStatus = storagetypes.OBJECT_STATUS_SEALED
+				b.onChain = &sealed
+				err := b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload))
+				assert.ErrorIs(t, err, uploader.ErrInvalidUploadRequest)
+				assert.Empty(t, b.pieces)
+
+				update := *b.object
+				update.ObjectStatus, update.IsUpdating, update.Version = storagetypes.OBJECT_STATUS_SEALED, true, 1
+				b.object = &update
+				assert.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+			})
+		})
+	}
+}
+
+// TestUploadWhoseWriteOutlivesTheReservation: the store returns after another upload has got the object and stored it.
+func TestUploadWhoseWriteOutlivesTheReservation(t *testing.T) {
+	for name, kind := range uploadKinds {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				stored := make(chan struct{})
+				var hangs atomic.Bool
+				b.onPut = func(string) {
+					if hangs.CompareAndSwap(false, true) {
+						<-stored
+					}
+				}
+				client, result := b.open(t, b.uploaders[0], kind, uploadPayload[:8])
+				time.Sleep(62 * time.Second)
+
+				require.NoError(t, b.upload(t.Context(), b.uploaders[1], uploadKind{resumable: true}, strings.NewReader(uploadPayload[:8])))
+				close(stored)
+				synctest.Wait()
+				client.CloseWithError(errors.New("connection reset"))
+				require.Error(t, <-result)
+
+				rest := uploadKind{resumable: true, completed: true, offset: 8}
+				require.NoError(t, b.upload(t.Context(), b.uploaders[1], rest, strings.NewReader(uploadPayload[8:])))
+				assert.Len(t, b.integrity.PieceChecksumList, 3)
+				b.assertStored(t)
+			})
+		})
+	}
+}
+
+// TestUploadRenewsAgainAfterAnError: one call to the manager fails while the upload runs.
+func TestUploadRenewsAgainAfterAnError(t *testing.T) {
+	for name, kind := range uploadKinds {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				calls := 0
+				b.onBegin = func() error {
+					if calls++; calls == 3 {
+						return errors.New("rpc error: code = Unavailable desc = connection refused")
+					}
+					return nil
+				}
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+				assert.Greater(t, calls, 3)
+				b.assertStored(t)
+			})
+		})
+	}
+}
+
+// TestRepeatedUploadKeepsTheChecksumsOfTheFirst: the object is stored and waits for its seal. A second upload of it
+// stops after its first piece.
+func TestRepeatedUploadKeepsTheChecksumsOfTheFirst(t *testing.T) {
+	for name, tc := range map[string]struct {
+		piece string
+		keeps bool
+	}{
+		"the same piece": {uploadPayload[:8], true},
+		"another piece":  {"xxxxxxxx", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], atOnce, strings.NewReader(uploadPayload)))
+				synctest.Wait()
+				b.manager.replicateQueue.PopByKey(gfsptask.GfSpReplicatePieceTaskKey("bucket", "object", "1"))
+				b.state = types.TaskState_TASK_STATE_SEAL_OBJECT_ERROR
+				first := b.integrity
+
+				client, result := b.open(t, b.uploaders[0], atOnce, tc.piece)
+				client.CloseWithError(errors.New("connection reset"))
+				require.Error(t, <-result)
+
+				if tc.keeps {
+					assert.Equal(t, first, b.integrity)
+				} else {
+					assert.Empty(t, b.integrity)
+				}
+			})
+		})
+	}
+}
+
+// TestUploadAtOnceEndsTheOneInParts: an upload at once writes all pieces, so it ends the progress of an upload in parts.
+func TestUploadAtOnceEndsTheOneInParts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBench(t)
+		require.NoError(t, b.upload(t.Context(), b.uploaders[0], uploadKind{resumable: true}, strings.NewReader(uploadPayload[:8])))
+		client, result := b.open(t, b.uploaders[0], atOnce, "xxxxxxxx")
+		client.CloseWithError(errors.New("connection reset"))
+		require.Error(t, <-result)
+
+		err := b.upload(t.Context(), b.uploaders[0], uploadKind{resumable: true, completed: true, offset: 8}, strings.NewReader(uploadPayload[8:]))
+		assert.ErrorIs(t, err, uploader.ErrInvalidResumeOffset)
+		require.NoError(t, b.upload(t.Context(), b.uploaders[0], inOnePart, strings.NewReader(uploadPayload)))
+		b.assertStored(t)
+	})
+}

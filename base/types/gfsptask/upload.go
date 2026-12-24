@@ -195,10 +195,10 @@ func (m *GfSpResumableUploadObjectTask) SetCompleted(completed bool) {
 }
 
 func (m *GfSpResumableUploadObjectTask) Key() coretask.TKey {
-	return GfSpResumableUploadObjectTaskKey(
+	return GfSpUploadObjectTaskKey(
 		m.GetObjectInfo().GetBucketName(),
 		m.GetObjectInfo().GetObjectName(),
-		m.GetObjectInfo().Id.String(), m.GetResumeOffset())
+		m.GetObjectInfo().Id.String())
 }
 
 func (m *GfSpResumableUploadObjectTask) Type() coretask.TType {

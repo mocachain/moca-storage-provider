@@ -23,6 +23,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
+	"github.com/mocachain/moca-storage-provider/modular/uploader"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/store/types"
@@ -48,6 +49,10 @@ const (
 
 func ErrGfSpDBWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.ManageModularName, http.StatusInternalServerError, 65201, detail)
+}
+
+func ErrConsensusWithDetail(detail string) *gfsperrors.GfSpError {
+	return gfsperrors.Register(module.ManageModularName, http.StatusInternalServerError, 65202, detail)
 }
 
 func (m *ManageModular) DispatchTask(ctx context.Context, limit rcmgr.Limit) (task.Task, error) {
@@ -85,27 +90,135 @@ func (m *ManageModular) HandleCreateUploadObjectTask(ctx context.Context, task t
 		log.CtxErrorw(ctx, "failed to handle begin upload object due to task pointer dangling")
 		return ErrDanglingTask
 	}
-	if m.UploadingObjectNumber() >= m.maxUploadObjectNumber {
-		log.CtxErrorw(ctx, "uploading object exceed", "uploading", m.uploadQueue.Len(),
-			"replicating", m.replicateQueue.Len(), "sealing", m.sealQueue.Len())
-		return ErrExceedTask
-	}
-	if m.TaskUploading(ctx, task) {
-		log.CtxErrorw(ctx, "uploading object repeated", "task_info", task.Info())
-		return ErrRepeatedTask
-	}
-	if err := m.uploadQueue.Push(task); err != nil {
-		log.CtxErrorw(ctx, "failed to push upload object task to queue", "task_info", task.Info(), "error", err)
+	return m.beginUpload(ctx, m.uploadQueue, task, task.GetIsAgentUpload())
+}
+
+// beginUpload makes the task the only upload of its object until it is reported as done, or until another upload asks for
+// the object after the timeout of the task. An upload has an address of its own. It sends its task again to start the
+// timeout again, now with an update time.
+func (m *ManageModular) beginUpload(ctx context.Context, queue taskqueue.TQueueOnStrategy, task task.ObjectTask, isAgentUpload bool) error {
+	begun := task.GetAddress() != "" && task.GetUpdateTime() != 0
+	task.SetUpdateTime(time.Now().Unix())
+	if err := m.reserveObject(ctx, queue, task, begun); err != nil {
+		log.CtxErrorw(ctx, "failed to reserve the object of an upload", "begun", begun, "task_info", task.Info(), "error", err)
 		return err
 	}
-	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo(), task.GetIsAgentUpload()); err != nil {
-		if strings.Contains(err.Error(), "Duplicate entry") {
-			log.Infow("insert upload progress with duplicate entry", "task_info", task.Info())
-			return nil
-		} else {
-			log.CtxErrorw(ctx, "failed to create upload object progress", "task_info", task.Info(), "error", err)
-			return ErrGfSpDBWithDetail("failed to create upload object progress, task_info: " + task.Info() + ", error: " + err.Error())
+	if begun {
+		return nil
+	}
+	err := m.recordUpload(ctx, task.GetObjectInfo(), isAgentUpload)
+	if err == nil {
+		err = ctx.Err() // nobody ends an upload whose uploader has given up on this call
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to record upload", "task_info", task.Info(), "error", err)
+		queue.PopTask(task)
+		return err
+	}
+	return nil
+}
+
+// reserveObject puts the task in the queue, unless another task has the object. A task that has begun replaces itself.
+func (m *ManageModular) reserveObject(ctx context.Context, queue taskqueue.TQueueOnStrategy, task task.ObjectTask, begun bool) error {
+	m.uploadMux.Lock()
+	defer m.uploadMux.Unlock()
+	if begun {
+		if !queue.PopTask(ownTask(queue, task)) {
+			return ErrRepeatedTask
 		}
+		return queue.Push(task)
+	}
+	if m.UploadingObjectNumber() >= m.maxUploadObjectNumber {
+		return ErrExceedTask
+	}
+	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
+		if earlier := queuedTask(uploads, task.Key()); earlier != nil && earlier.Expired() {
+			uploads.PopTask(earlier)
+		}
+	}
+	if m.TaskUploading(ctx, task) {
+		return ErrRepeatedTask
+	}
+	return queue.Push(task)
+}
+
+// endUpload takes the task out of the queue. A failed task gets its error recorded, unless it has lost its object: it keeps
+// the object until its error is recorded.
+func (m *ManageModular) endUpload(ctx context.Context, queue taskqueue.TQueueOnStrategy, task task.ObjectTask) error {
+	if task.Error() != nil {
+		log.CtxErrorw(ctx, "reports failed upload object task", "task_info", task.Info(), "error", task.Error())
+		metrics.ManagerCounter.WithLabelValues(ManagerFailureUpload).Inc()
+		metrics.ManagerTime.WithLabelValues(ManagerFailureUpload).Observe(
+			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+		task.SetUpdateTime(time.Now().Unix())
+		if err := m.reserveObject(ctx, queue, task, true); err != nil {
+			log.CtxErrorw(ctx, "failed to keep the object of a failed upload", "task_info", task.Info(), "error", err)
+			return nil
+		}
+		if err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
+			ObjectID:         task.GetObjectInfo().Id.Uint64(),
+			TaskState:        types.TaskState_TASK_STATE_UPLOAD_OBJECT_ERROR,
+			ErrorDescription: task.Error().Error(),
+		}); err != nil {
+			log.CtxErrorw(ctx, "failed to update object task state", "task_info", task.Info(), "error", err)
+		}
+		queue.PopTask(task)
+		return nil
+	}
+
+	m.uploadMux.Lock()
+	defer m.uploadMux.Unlock()
+	queue.PopTask(ownTask(queue, task))
+	if m.TaskUploading(ctx, task) {
+		log.CtxErrorw(ctx, "uploading object repeated")
+		return ErrRepeatedTask
+	}
+	metrics.ManagerCounter.WithLabelValues(ManagerSuccessUpload).Inc()
+	metrics.ManagerTime.WithLabelValues(ManagerSuccessUpload).Observe(
+		time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+	return nil
+}
+
+// queuedTask returns the task that the queue has under the key, or nil.
+func queuedTask(queue taskqueue.TQueueOnStrategy, key task.TKey) (queued task.Task) {
+	queue.ScanTask(func(t task.Task) {
+		if t.Key() == key {
+			queued = t
+		}
+	})
+	return queued
+}
+
+// ownTask returns the task that the queue has from the same upload as the given one, or nil.
+func ownTask(queue taskqueue.TQueueOnStrategy, sent task.Task) task.Task {
+	if queued := queuedTask(queue, sent.Key()); queued != nil && queued.GetAddress() == sent.GetAddress() {
+		return queued
+	}
+	return nil
+}
+
+// recordUpload creates the upload record of the object. An object that has one keeps it, if its upload is not complete.
+func (m *ManageModular) recordUpload(ctx context.Context, object *storagetypes.ObjectInfo, isAgentUpload bool) error {
+	onChain, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, object.Id.String())
+	if err != nil {
+		return ErrConsensusWithDetail("failed to query object info, error: " + err.Error())
+	}
+	if onChain.GetObjectStatus() == storagetypes.OBJECT_STATUS_SEALED && onChain.GetVersion() >= object.GetVersion() {
+		return uploader.ErrInvalidUploadRequest
+	}
+	err = m.baseApp.GfSpDB().InsertUploadProgress(object, isAgentUpload)
+	if err == nil {
+		return nil
+	}
+	if !strings.Contains(err.Error(), "Duplicate entry") {
+		return ErrGfSpDBWithDetail("failed to create upload object progress, error: " + err.Error())
+	}
+	state, _, err := m.baseApp.GfSpDB().GetUploadState(object.Id.Uint64())
+	if err != nil {
+		return ErrGfSpDBWithDetail("failed to get upload object state, error: " + err.Error())
+	}
+	if !types.CheckAllowUploadStatus(state) {
+		return uploader.ErrInvalidUploadRequest
 	}
 	return nil
 }
@@ -115,32 +228,8 @@ func (m *ManageModular) HandleDoneUploadObjectTask(ctx context.Context, task tas
 		log.CtxErrorw(ctx, "failed to handle done upload object due to pointer dangling")
 		return ErrDanglingTask
 	}
-	m.uploadQueue.PopByKey(task.Key())
-	uploading := m.TaskUploading(ctx, task)
-	if uploading {
-		log.CtxErrorw(ctx, "uploading object repeated")
-		return ErrRepeatedTask
-	}
-	if task.Error() != nil {
-		go func() {
-			err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
-				ObjectID:         task.GetObjectInfo().Id.Uint64(),
-				TaskState:        types.TaskState_TASK_STATE_UPLOAD_OBJECT_ERROR,
-				ErrorDescription: task.Error().Error(),
-			})
-			if err != nil {
-				log.Errorw("failed to update object task state", "task_info", task.Info(), "error", err)
-			}
-			log.Errorw("reports failed update object task", "task_info", task.Info(), "error", task.Error())
-		}()
-		metrics.ManagerCounter.WithLabelValues(ManagerFailureUpload).Inc()
-		metrics.ManagerTime.WithLabelValues(ManagerFailureUpload).Observe(
-			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
-		return nil
-	} else {
-		metrics.ManagerCounter.WithLabelValues(ManagerSuccessUpload).Inc()
-		metrics.ManagerTime.WithLabelValues(ManagerSuccessUpload).Observe(
-			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+	if err := m.endUpload(ctx, m.uploadQueue, task); err != nil || task.Error() != nil {
+		return err
 	}
 	log.Debugw("UploadObjectTask info", "task", task)
 	return m.pickGVGAndReplicate(ctx, task.GetVirtualGroupFamilyId(), task, task.GetIsAgentUpload())
@@ -194,36 +283,7 @@ func (m *ManageModular) HandleCreateResumableUploadObjectTask(ctx context.Contex
 		log.CtxErrorw(ctx, "failed to handle begin upload object due to task pointer dangling")
 		return ErrDanglingTask
 	}
-	if m.UploadingObjectNumber() >= m.maxUploadObjectNumber {
-		log.CtxErrorw(ctx, "uploading object exceed", "uploading", m.uploadQueue.Len(),
-			"replicating", m.replicateQueue.Len(), "sealing", m.sealQueue.Len(), "resumable uploading", m.resumableUploadQueue.Len())
-		return ErrExceedTask
-	}
-	if m.TaskUploading(ctx, task) {
-		log.CtxErrorw(ctx, "uploading object repeated", "task_info", task.Info())
-		return ErrRepeatedTask
-	}
-	if err := m.resumableUploadQueue.Push(task); err != nil {
-		log.CtxErrorw(ctx, "failed to push resumable upload object task to queue", "task_info", task.Info(), "error", err)
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		// The uploader gave up on this call and drops the task, possibly before it was pushed;
-		// do not keep a registration nobody will retire. Pop only this task: by now the drop may
-		// have run and a retry may have registered another task under the same key.
-		m.resumableUploadQueue.PopTask(task)
-		log.CtxErrorw(ctx, "resumable upload object task registered after the caller gave up", "task_info", task.Info(), "error", err)
-		return err
-	}
-	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo(), task.GetIsAgentUpload()); err != nil {
-		if strings.Contains(err.Error(), "Duplicate entry") {
-			return nil
-		} else {
-			log.CtxErrorw(ctx, "failed to create resumable upload object progress", "task_info", task.Info(), "error", err)
-			return ErrGfSpDBWithDetail("failed to create resumable upload object progress, task_info: " + task.Info() + ", error: " + err.Error())
-		}
-	}
-	return nil
+	return m.beginUpload(ctx, m.resumableUploadQueue, task, task.GetIsAgentUpload())
 }
 
 func (m *ManageModular) HandleDoneResumableUploadObjectTask(ctx context.Context, task task.ResumableUploadObjectTask) error {
@@ -231,34 +291,8 @@ func (m *ManageModular) HandleDoneResumableUploadObjectTask(ctx context.Context,
 		log.CtxErrorw(ctx, "failed to handle done upload object, pointer dangling")
 		return ErrDanglingTask
 	}
-	m.resumableUploadQueue.PopByKey(task.Key())
-
-	uploading := m.TaskUploading(ctx, task)
-	if uploading {
-		log.CtxErrorw(ctx, "uploading object repeated")
-		return ErrRepeatedTask
-	}
-	if task.Error() != nil {
-		go func() error {
-			err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
-				ObjectID:         task.GetObjectInfo().Id.Uint64(),
-				TaskState:        types.TaskState_TASK_STATE_UPLOAD_OBJECT_ERROR,
-				ErrorDescription: task.Error().Error(),
-			})
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to resumable update object task state", "error", err)
-			}
-			log.CtxErrorw(ctx, "reports failed resumable update object task", "task_info", task.Info(), "error", task.Error())
-			return nil
-		}()
-		metrics.ManagerCounter.WithLabelValues(ManagerFailureUpload).Inc()
-		metrics.ManagerTime.WithLabelValues(ManagerFailureUpload).Observe(
-			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
-		return nil
-	} else {
-		metrics.ManagerCounter.WithLabelValues(ManagerSuccessUpload).Inc()
-		metrics.ManagerTime.WithLabelValues(ManagerSuccessUpload).Observe(
-			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+	if err := m.endUpload(ctx, m.resumableUploadQueue, task); err != nil || task.Error() != nil {
+		return err
 	}
 
 	// During a resumable upload, the uploader reports each uploaded segment to the manager.
