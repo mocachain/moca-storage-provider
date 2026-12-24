@@ -235,7 +235,11 @@ func (m *Module) handleCancelCreateObject(ctx context.Context, cancelCreateObjec
 
 // handleRejectSealObject handles EventRejectSealObject.
 // It removes the directory tree structure associated with the object.
+// An object stays when only an update of its content is rejected.
 func (m *Module) handleRejectSealObject(ctx context.Context, rejectSealObject *storagetypes.EventRejectSealObject) (database.SQLStatements, error) {
+	if rejectSealObject.ForUpdate {
+		return nil, nil
+	}
 	return m.deleteObject(ctx, rejectSealObject.ObjectName, rejectSealObject.BucketName, common.BigToHash(rejectSealObject.ObjectId.BigInt()))
 }
 
