@@ -60,10 +60,35 @@ func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _
 	return nil
 }
 
+// principalText returns the text that the index has for a principal: an account as a 0x address with checksum, a group
+// id as a decimal number.
+func principalText(principal *permissiontypes.Principal) (string, error) {
+	switch principal.Type {
+	case permissiontypes.PRINCIPAL_TYPE_GNFD_ACCOUNT:
+		address, err := principal.GetAccountAddress()
+		if err != nil {
+			return "", err
+		}
+		return address.String(), nil
+	case permissiontypes.PRINCIPAL_TYPE_GNFD_GROUP:
+		groupID, err := principal.GetGroupID()
+		if err != nil {
+			return "", err
+		}
+		return groupID.String(), nil
+	default:
+		return principal.Value, nil
+	}
+}
+
 func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBlock, policy *permissiontypes.EventPutPolicy) (map[string][]interface{}, error) {
+	principalValue, err := principalText(policy.Principal)
+	if err != nil {
+		return nil, err
+	}
 	p := &models.Permission{
 		PrincipalType:   int32(policy.Principal.Type),
-		PrincipalValue:  policy.Principal.Value,
+		PrincipalValue:  principalValue,
 		ResourceType:    policy.ResourceType.String(),
 		ResourceID:      common.BigToHash(policy.ResourceId.BigInt()),
 		PolicyID:        common.BigToHash(policy.PolicyId.BigInt()),

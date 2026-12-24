@@ -58,10 +58,10 @@ func (m *Module) Name() string {
 
 // PrepareTables implements
 func (m *Module) PrepareTables() error {
-	return m.db.PrepareTables(context.TODO(), []schema.Tabler{&models.Permission{}, &models.Statements{}})
+	return m.db.PrepareTables(context.TODO(), []schema.Tabler{&models.Permission{}, &database.Statements{}})
 }
 
 // AutoMigrate implements
 func (m *Module) AutoMigrate() error {
-	return m.db.AutoMigrate(context.TODO(), []schema.Tabler{&models.Permission{}, &models.Statements{}})
+	return m.db.AutoMigrate(context.TODO(), []schema.Tabler{&models.Permission{}, &database.Statements{}})
 }

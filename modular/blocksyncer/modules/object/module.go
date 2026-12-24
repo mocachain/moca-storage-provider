@@ -3,7 +3,6 @@ package object
 import (
 	"context"
 
-	"github.com/forbole/juno/v4/models"
 	"github.com/forbole/juno/v4/modules"
 	"gorm.io/gorm/schema"
 
@@ -58,10 +57,13 @@ func (m *Module) Name() string {
 
 // PrepareTables implements
 func (m *Module) PrepareTables() error {
-	return m.db.PrepareTables(context.TODO(), []schema.Tabler{&models.Object{}})
+	return m.db.PrepareTables(context.TODO(), []schema.Tabler{&database.Object{}})
 }
 
 // AutoMigrate implements
 func (m *Module) AutoMigrate() error {
-	return m.db.AutoMigrate(context.TODO(), []schema.Tabler{&models.Object{}, &models.Object{}})
+	if err := m.db.AutoMigrate(context.TODO(), []schema.Tabler{&database.Object{}}); err != nil {
+		return err
+	}
+	return m.db.WidenObjectChecksums(context.TODO())
 }
