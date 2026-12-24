@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/forbole/juno/v4/common"
 	permtypes "github.com/mocachain/moca/v2/x/permission/types"
 	"github.com/stretchr/testify/assert"
 )
@@ -45,6 +46,30 @@ func TestPermission_Eval(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := Permission{ExpirationTime: tt.expiration}.Eval(permtypes.ACTION_LIST_OBJECT, now, nil, tt.statements)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestPermission_Eval_StatementsOfAnotherPolicy(t *testing.T) {
+	policyID, otherID := common.HexToHash("0xa"), common.HexToHash("0xb")
+	statement := func(id common.Hash, effect permtypes.Effect, action permtypes.ActionType) *Statement {
+		return &Statement{PolicyID: id, Effect: effect.String(), ActionValue: 1 << ActionTypeMap[action]}
+	}
+	get, list := permtypes.ACTION_GET_OBJECT, permtypes.ACTION_LIST_OBJECT
+	allow, deny := permtypes.EFFECT_ALLOW, permtypes.EFFECT_DENY
+
+	tests := []struct {
+		name       string
+		statements []*Statement
+		want       permtypes.Effect
+	}{
+		{"allow of the policy", []*Statement{statement(policyID, allow, get), statement(otherID, allow, list)}, allow},
+		{"allow of another policy", []*Statement{statement(policyID, allow, list), statement(otherID, allow, get)}, permtypes.EFFECT_UNSPECIFIED},
+		{"deny of another policy", []*Statement{statement(policyID, allow, get), statement(otherID, deny, get)}, allow},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, Permission{PolicyID: policyID}.Eval(get, time.Now(), nil, tt.statements))
 		})
 	}
 }
