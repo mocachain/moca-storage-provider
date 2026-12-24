@@ -94,6 +94,27 @@ func (s *SpDBImpl) DeleteRecoverGVGStats(gvgID uint32) (err error) {
 	return err
 }
 
+func (s *SpDBImpl) ListRecoverGVGStats() ([]*spdb.RecoverGVGStats, error) {
+	var queryReturn []*RecoverGVGStatsTable
+	if err := s.db.Model(&RecoverGVGStatsTable{}).Order("virtual_group_id asc").Find(&queryReturn).Error; err != nil {
+		return nil, err
+	}
+	res := make([]*spdb.RecoverGVGStats, 0, len(queryReturn))
+	for _, ret := range queryReturn {
+		res = append(res, &spdb.RecoverGVGStats{
+			VirtualGroupFamilyID: ret.VirtualGroupFamilyID,
+			VirtualGroupID:       ret.VirtualGroupID,
+			RedundancyIndex:      ret.RedundancyIndex,
+			StartAfter:           ret.StartAfter,
+			NextStartAfter:       ret.NextStartAfter,
+			Status:               spdb.RecoverStatus(ret.Status),
+			Limit:                uint64(ret.Limit),
+			ObjectCount:          ret.ObjectCount,
+		})
+	}
+	return res, nil
+}
+
 func (s *SpDBImpl) InsertRecoverFailedObject(object *spdb.RecoverFailedObject) error {
 	result := s.db.Create(&RecoverFailedObjectTable{
 		ObjectID:        object.ObjectID,
@@ -114,6 +135,12 @@ func (s *SpDBImpl) DeleteRecoverFailedObject(objectID uint64) (err error) {
 		ObjectID: objectID,
 	}).Error
 	return err
+}
+
+func (s *SpDBImpl) DeleteRecoverFailedObjectsByGVG(gvgID uint32) (err error) {
+	return s.db.Table(RecoverFailedObjectTableName).
+		Where("virtual_group_id = ?", gvgID).
+		Delete(&RecoverFailedObjectTable{}).Error
 }
 
 func (s *SpDBImpl) GetRecoverFailedObject(objectID uint64) (*spdb.RecoverFailedObject, error) {

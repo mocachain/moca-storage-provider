@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/mocachain/moca-storage-provider/cmd/utils"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -261,16 +262,15 @@ func RecoverGVGAction(ctx *cli.Context) error {
 	}
 
 	// get replicateIndex
-	gvgInfo, err := spClient.GetGlobalVirtualGroupByGvgID(ctx.Context, uint32(gvgID))
+	gvgInfo, err := chainClient.QueryGlobalVirtualGroup(ctx.Context, uint32(gvgID))
 	if err != nil {
 		println(err.Error())
 		return err
 	}
-	var replicateIndex int32
-	for idx, sspID := range gvgInfo.SecondarySpIds {
-		if sspID == swapInInfo.TargetSpId {
-			replicateIndex = int32(idx)
-		}
+	replicateIndex := int32(slices.Index(gvgInfo.GetSecondarySpIds(), swapInInfo.GetTargetSpId()))
+	if replicateIndex < 0 {
+		println("target sp is not a secondary sp of the gvg")
+		return errors.New("target sp is not a secondary sp of the gvg")
 	}
 
 	_, executing, err := spClient.QueryRecoverProcess(ctx.Context, uint32(0), uint32(gvgID))

@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"sync/atomic"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
@@ -29,8 +30,9 @@ func TestVerifyObjectRejectsMatchingRowWhenChainDiffers(t *testing.T) {
 	m.baseApp.SetConsensus(chain)
 
 	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 701, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
-	scheduler := NewVerifyGVGScheduler(m, 7, -1)
+	scheduler := NewVerifyGVGScheduler(m, 7, -1, new(atomic.Uint64))
 
 	require.NoError(t, scheduler.verifyObject(701))
 	require.NotContains(t, scheduler.verifySuccessObjects, uint64(701), "matching SPDB rows must not override the chain checksum")
+	require.Zero(t, scheduler.verified.Load(), "a failed object counts as verified")
 }

@@ -3,7 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,6 +14,8 @@ import (
 	types1 "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
@@ -290,60 +292,6 @@ func TestVerifyIntegrityRejectsInvalidChecksumIndex(t *testing.T) {
 	}
 }
 
-func TestTriggerRecoverForSuccessorSP_StoresProgressRecordsAndStartsSchedulers(t *testing.T) {
-	for name, tc := range map[string]struct {
-		vgfID, gvgID    uint32
-		redundancyIndex int32
-		want            []*spdb.RecoverGVGStats
-	}{
-		"family": {vgfID: 1, redundancyIndex: -1, want: []*spdb.RecoverGVGStats{
-			{VirtualGroupFamilyID: 1, VirtualGroupID: 2, RedundancyIndex: -1, Limit: recoverBatchSize},
-			{VirtualGroupFamilyID: 1, VirtualGroupID: 3, RedundancyIndex: -1, Limit: recoverBatchSize},
-		}},
-		"gvg": {gvgID: 9, redundancyIndex: 3, want: []*spdb.RecoverGVGStats{
-			{VirtualGroupID: 9, RedundancyIndex: 3, Limit: recoverBatchSize},
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				m := setup(t)
-				ctrl := gomock.NewController(t)
-				con := consensus.NewMockConsensus(ctrl)
-				db := spdb.NewMockSPDB(ctrl)
-				m.baseApp.SetConsensus(con)
-				m.baseApp.SetGfSpDB(db)
-				con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(1)).Return(&types1.GlobalVirtualGroupFamily{
-					Id: 1, PrimarySpId: 1, GlobalVirtualGroupIds: []uint32{2, 3},
-				}, nil).AnyTimes()
-				db.EXPECT().SetRecoverGVGStats(tc.want).Return(nil)
-				// every GVG is already recovered and the swap-in is done, so each scheduler stops at its first check
-				con.EXPECT().QueryStorageParams(gomock.Any()).Return(&types0.Params{}, nil).AnyTimes()
-				var mu sync.Mutex
-				reads := make(map[uint32]int)
-				db.EXPECT().GetRecoverGVGStats(gomock.Any()).DoAndReturn(func(gvgID uint32) (*spdb.RecoverGVGStats, error) {
-					mu.Lock()
-					defer mu.Unlock()
-					reads[gvgID]++
-					return &spdb.RecoverGVGStats{VirtualGroupID: gvgID, Status: spdb.Completed}, nil
-				}).AnyTimes()
-				con.EXPECT().QuerySwapInInfo(gomock.Any(), tc.vgfID, tc.gvgID).Return(nil, errors.New("swap in info not exist"))
-
-				assert.NoError(t, m.TriggerRecoverForSuccessorSP(context.Background(), tc.vgfID, tc.gvgID, tc.redundancyIndex))
-				time.Sleep(time.Minute)
-				synctest.Wait()
-
-				mu.Lock()
-				defer mu.Unlock()
-				for _, g := range tc.want {
-					assert.Equal(t, 2, reads[g.VirtualGroupID], "one recover and one verify scheduler for gvg %d", g.VirtualGroupID)
-				}
-				assert.Zero(t, m.recoverProcessCount.Load())
-				assert.Zero(t, m.verifyTerminationSignal.Load())
-			})
-		})
-	}
-}
-
 func TestTriggerRecoverForSuccessorSP_CompletesFamilyWithoutGVGs(t *testing.T) {
 	m := setup(t)
 	ctrl := gomock.NewController(t)
@@ -387,38 +335,44 @@ func TestObjectsSegmentsStats_IgnoresLateReportFromEarlierVersion(t *testing.T) 
 	assert.False(t, stats.isObjectProcessed(1, 2))
 }
 
-func TestVerifyGVGScheduler_Start(t *testing.T) {
-	m := setup(t)
-	ctrl := gomock.NewController(t)
-	db := spdb.NewMockSPDB(ctrl)
-	m.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(&spdb.RecoverGVGStats{
-		Status: spdb.Processed,
-	}, nil).AnyTimes()
-	spClient := gfspclient.NewMockGfSpClientAPI(ctrl)
-	m.baseApp.SetGfSpClient(spClient)
-	spClient.EXPECT().ListObjectsInGVG(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := setup(t)
+		ctrl := gomock.NewController(t)
+		db := spdb.NewMockSPDB(ctrl)
+		m.baseApp.SetGfSpDB(db)
+		db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(&spdb.RecoverGVGStats{
+			Status: spdb.Processed,
+		}, nil).AnyTimes()
+		spClient := gfspclient.NewMockGfSpClientAPI(ctrl)
+		m.baseApp.SetGfSpClient(spClient)
+		spClient.EXPECT().ListObjectsInGVG(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 
-	v := &VerifyGVGScheduler{
-		manager:              m,
-		gvgID:                1,
-		redundancyIndex:      1,
-		curStartAfter:        0,
-		verifyFailedObjects:  make(map[uint64]struct{}, 0),
-		verifySuccessObjects: make(map[uint64]struct{}, 0),
-	}
-	v.verifyFailedObjects[1] = struct{}{}
-	db.EXPECT().GetRecoverFailedObject(gomock.Any()).Return(&spdb.RecoverFailedObject{
-		ObjectID:  1,
-		RetryTime: maxRecoveryRetry,
-	}, nil).AnyTimes()
-	con := consensus.NewMockConsensus(ctrl)
-	m.baseApp.SetConsensus(con)
-	con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).Return(&types0.ObjectInfo{
-		Id: sdkmath.NewUint(1),
-	}, nil).AnyTimes()
-	db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{}, nil).AnyTimes()
-	db.EXPECT().DeleteRecoverFailedObject(gomock.Any()).Return(nil).AnyTimes()
-	db.EXPECT().UpdateRecoverGVGStats(gomock.Any()).Return(nil).AnyTimes()
-	v.Start()
+		v := NewVerifyGVGScheduler(m, 1, 1, new(atomic.Uint64))
+		v.verifyFailedObjects[1] = struct{}{}
+		db.EXPECT().GetRecoverFailedObject(gomock.Any()).Return(&spdb.RecoverFailedObject{
+			ObjectID:  1,
+			RetryTime: maxRecoveryRetry,
+		}, nil).AnyTimes()
+		con := consensus.NewMockConsensus(ctrl)
+		m.baseApp.SetConsensus(con)
+		started := time.Now()
+		con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string) (*types0.ObjectInfo, error) {
+			if time.Since(started) > time.Hour {
+				return nil, status.Error(codes.Unknown, "No such object")
+			}
+			return &types0.ObjectInfo{Id: sdkmath.NewUint(1)}, nil
+		}).AnyTimes()
+		db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{}, nil).AnyTimes()
+		db.EXPECT().DeleteRecoverFailedObject(gomock.Any()).Return(nil)
+		completed := false
+		db.EXPECT().UpdateRecoverGVGStats(gomock.Any()).DoAndReturn(func(g *spdb.RecoverGVGStats) error {
+			completed = g.Status == spdb.Completed
+			return nil
+		})
+
+		v.Start()
+
+		assert.True(t, completed, "the GVG was not completed after its unrecovered object was discontinued")
+	})
 }

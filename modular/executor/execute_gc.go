@@ -185,6 +185,9 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 	if err == nil && swapInInfo.SuccessorSpId == spID && swapInInfo.TargetSpId == holder {
 		return nil
 	}
+	if err != nil && gc.isRecovering(chainGVG.GetId(), redundancyIndex) {
+		return nil
+	}
 	log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
 		"object_info", objectInfo, "redundancy_index", redundancyIndex, "gvg", chainGVG, "sp_id", spID)
 	return ErrInvalidRedundancyIndex
@@ -199,6 +202,16 @@ func slotHolder(gvg *virtualgrouptypes.GlobalVirtualGroup, redundancyIndex int32
 		return 0
 	}
 	return gvg.GetSecondarySpIds()[redundancyIndex]
+}
+
+// isRecovering reports whether this SP has a swap-in recovery of the GVG at the redundancy index. It also
+// reports true when the recovery progress cannot be read.
+func (gc *GCWorker) isRecovering(gvgID uint32, redundancyIndex int32) bool {
+	gvgStats, err := gc.e.baseApp.GfSpDB().GetRecoverGVGStats(gvgID)
+	if err != nil {
+		return !errors.Is(err, gorm.ErrRecordNotFound)
+	}
+	return gvgStats.RedundancyIndex == redundancyIndex
 }
 
 func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {

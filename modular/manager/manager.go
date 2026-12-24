@@ -199,6 +199,9 @@ func (m *ManageModular) Start(ctx context.Context) error {
 	if err = m.LoadTaskFromDB(); err != nil {
 		return err
 	}
+	if err = m.resumeRecoveries(); err != nil {
+		return err
+	}
 	m.gvgBlackList = make(map[uint32]struct{}, 0)
 
 	if len(m.spBlackList) > 0 {
@@ -1176,7 +1179,6 @@ func (m *ManageModular) ResetRecoveryFailedList(_ context.Context) []string {
 }
 
 func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID, gvgID uint32, redundancyIndex int32) error {
-	m.verifyTerminationSignal.Store(0)
 	gvgStats, err := m.newRecoverGVGStats(vgfID, gvgID, redundancyIndex)
 	if err != nil {
 		return err
@@ -1188,6 +1190,12 @@ func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID,
 		})
 		return err
 	}
+	for _, g := range gvgStats {
+		if err = m.releaseGVGRecovery(g.VirtualGroupID); err != nil {
+			log.Errorw("failed to delete the previous recover gvg stats", "gvg_id", g.VirtualGroupID, "error", err)
+			return err
+		}
+	}
 	if err = m.baseApp.GfSpDB().SetRecoverGVGStats(gvgStats); err != nil {
 		log.Errorw("failed to set recover gvg stats", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
 		return err
@@ -1196,17 +1204,35 @@ func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID,
 	return nil
 }
 
+// resumeRecoveries starts the schedulers of every slot that has recovery progress records in the DB.
+func (m *ManageModular) resumeRecoveries() error {
+	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
+	if err != nil {
+		return err
+	}
+	slots := make(map[recoverySlot][]*spdb.RecoverGVGStats)
+	for _, g := range all {
+		slots[slotOf(g)] = append(slots[slotOf(g)], g)
+	}
+	for slot, gvgStats := range slots {
+		log.Infow("resume the swap in recovery", "vgf_id", slot.vgfID, "gvg_id", slot.gvgID)
+		m.startRecoverSchedulers(slot.vgfID, slot.gvgID, gvgStats)
+	}
+	return nil
+}
+
 // startRecoverSchedulers starts the recovery of a family or a GVG from its progress records: a recover and
 // a verify scheduler for each GVG, and one failed object scheduler.
 func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, gvgStats []*spdb.RecoverGVGStats) {
-	m.recoverProcessCount.Store(int64(len(gvgStats)))
+	m.recoverProcessCount.Add(int64(len(gvgStats)) + 1)
 	m.verifyTerminationSignal.Add(int64(len(gvgStats)))
+	verified := new(atomic.Uint64)
 	for _, g := range gvgStats {
 		log.Infow("started recover and verify gvg schedulers", "gvg_id", g.VirtualGroupID)
 		go NewRecoverGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
-		go NewVerifyGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
+		go NewVerifyGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex, verified).Start()
 	}
-	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID).Start()
+	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID, verified).Start()
 }
 
 func (m *ManageModular) QueryRecoverProcess(ctx context.Context, vgfID, gvgID uint32) ([]*gfspserver.RecoverProcess, bool, error) {

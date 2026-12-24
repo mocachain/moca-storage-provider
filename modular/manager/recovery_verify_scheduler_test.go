@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,6 +35,7 @@ type verifyRun struct {
 	completed          bool
 	failedAtCompletion int
 	failed             map[uint64]bool
+	verified           atomic.Uint64
 }
 
 const verifyRunDeadline = 30 * time.Minute
@@ -84,7 +86,7 @@ func newVerifyRun(t *testing.T, m *ManageModular, db *spdb.MockSPDB, object *st.
 
 func (run *verifyRun) start(t *testing.T, m *ManageModular) {
 	t.Helper()
-	scheduler := NewVerifyGVGScheduler(m, 7, -1)
+	scheduler := NewVerifyGVGScheduler(m, 7, -1, &run.verified)
 	m.verifyTerminationSignal.Store(1)
 	scheduler.Start()
 }
@@ -135,6 +137,7 @@ func TestVerifyGVGSchedulerStart_RetriesObjectAfterVerifyError(t *testing.T) {
 
 		require.True(t, run.completed, "the GVG was not completed")
 		require.True(t, verifiedBeforeCompletion, "the GVG was completed without verifying the object")
+		require.Equal(t, uint64(1), run.verified.Load(), "verified objects")
 	})
 }
 
@@ -145,16 +148,15 @@ func TestRecoverFailedObjectSchedulerStart_RemovesDeletedObjectRecord(t *testing
 		m.baseApp.SetConsensus(chain)
 		chain.EXPECT().QueryStorageParams(gomock.Any()).Return(params, nil)
 		chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "91").Return(nil, status.Error(codes.Unknown, "No such object"))
-		chain.EXPECT().QuerySwapInInfo(gomock.Any(), uint32(0), uint32(7)).Return(nil, errors.New("swap in info not exist"))
-		m.verifyTerminationSignal.Store(1)
+		completeSwapIn := reservedSwapIn(chain, db, 7)
 		db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).
 			Return([]*spdb.RecoverFailedObject{{ObjectID: 91, VirtualGroupID: 7, RedundancyIndex: -1}}, nil)
 		db.EXPECT().DeleteRecoverFailedObject(uint64(91)).DoAndReturn(func(uint64) error {
-			m.verifyTerminationSignal.Store(0)
+			completeSwapIn()
 			return nil
 		})
 
-		NewRecoverFailedObjectScheduler(m, 0, 7).Start()
+		NewRecoverFailedObjectScheduler(m, 0, 7, new(atomic.Uint64)).Start()
 	})
 }
 

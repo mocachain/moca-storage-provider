@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -199,9 +200,8 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 				m.baseApp.SetGfSpClient(client)
 				m.recoveryQueue = queue
 				m.recoverObjectStats = NewObjectsSegmentsStats()
-				m.verifyTerminationSignal.Store(1)
 				con.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil)
-				con.EXPECT().QuerySwapInInfo(gomock.Any(), uint32(0), uint32(1)).Return(nil, errors.New("swap in info not exist"))
+				completeSwapIn := reservedSwapIn(con, db, 1)
 				persisted := spdb.RecoverFailedObject{ObjectID: 100, VirtualGroupID: 1, RetryTime: 2}
 				db.EXPECT().GetRecoverFailedObjects(uint32(maxRecoveryRetry), uint32(recoverBatchSize)).DoAndReturn(func(uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
 					copy := persisted
@@ -257,11 +257,27 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 					assert.Equal(t, 3, persisted.RetryTime)
 					assert.Equal(t, 1, updates)
 				}
-				m.verifyTerminationSignal.Store(0)
+				completeSwapIn()
 				time.Sleep(20 * time.Second)
 				synctest.Wait()
 				<-done
 			})
 		})
 	}
+}
+
+// reservedSwapIn makes the secondary slot of the GVG read as reserved by this SP and not yet recovered.
+// After the returned function is called it reads as swapped in.
+func reservedSwapIn(con *consensus.MockConsensus, db *spdb.MockSPDB, gvgID uint32) (complete func()) {
+	var completed atomic.Bool
+	con.EXPECT().QuerySwapInInfo(gomock.Any(), uint32(0), gvgID).DoAndReturn(func(context.Context, uint32, uint32) (*virtualgrouptypes.SwapInInfo, error) {
+		if completed.Load() {
+			return nil, errors.New("swap in info not exist")
+		}
+		return &virtualgrouptypes.SwapInInfo{SuccessorSpId: 1}, nil
+	}).AnyTimes()
+	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gvgID).Return(&virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, SecondarySpIds: []uint32{1}}, nil).AnyTimes()
+	db.EXPECT().GetRecoverGVGStats(gvgID).Return(&spdb.RecoverGVGStats{VirtualGroupID: gvgID}, nil).AnyTimes()
+	db.EXPECT().ListRecoverGVGStats().Return(nil, nil).AnyTimes()
+	return func() { completed.Store(true) }
 }

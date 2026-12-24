@@ -318,6 +318,8 @@ type ExitRecoverDB interface {
 	UpdateRecoverGVGStats(stats *RecoverGVGStats) (err error)
 	// DeleteRecoverGVGStats delete recover gvg stats
 	DeleteRecoverGVGStats(gvgID uint32) (err error)
+	// ListRecoverGVGStats return all recover gvg stats
+	ListRecoverGVGStats() ([]*RecoverGVGStats, error)
 
 	// InsertRecoverFailedObject inserts a new failed object unit.
 	InsertRecoverFailedObject(object *RecoverFailedObject) error
@@ -325,6 +327,8 @@ type ExitRecoverDB interface {
 	UpdateRecoverFailedObject(object *RecoverFailedObject) (err error)
 	// DeleteRecoverFailedObject delete failed object unit
 	DeleteRecoverFailedObject(objectID uint64) (err error)
+	// DeleteRecoverFailedObjectsByGVG delete the failed object units of the gvg
+	DeleteRecoverFailedObjectsByGVG(gvgID uint32) (err error)
 	// GetRecoverFailedObject return the failed object.
 	GetRecoverFailedObject(objectID uint64) (*RecoverFailedObject, error)
 	// GetRecoverFailedObjects return the failed object by retry time
