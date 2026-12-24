@@ -24,6 +24,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/store/types"
+	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
@@ -276,7 +277,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			}
 			integrity = hash.GenerateIntegrityHash(checksums)
 			if !uploadObjectTask.GetIsAgentUpload() {
-				expectedChecksum := uploadObjectTask.GetObjectInfo().GetChecksums()[0]
+				expectedChecksum := util.GetExpectedChecksum(uploadObjectTask.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex)
 				if !bytes.Equal(integrity, expectedChecksum) {
 					log.CtxErrorw(ctx, "failed to put object due to check integrity hash not consistent",
 						"object_info", uploadObjectTask.GetObjectInfo(), "actual_integrity", hex.EncodeToString(integrity),
@@ -544,9 +545,10 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 					return ErrPayloadSize
 				}
 				integrityHash := hash.GenerateIntegrityHash(pieceChecksumList)
-				if !task.GetIsAgentUpload() && !bytes.Equal(integrityHash, task.GetObjectInfo().GetChecksums()[0]) {
+				expectedChecksum := util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex)
+				if !task.GetIsAgentUpload() && !bytes.Equal(integrityHash, expectedChecksum) {
 					log.CtxErrorw(ctx, "invalid integrity hash", "object_info", task.GetObjectInfo(),
-						"actual", hex.EncodeToString(integrityHash), "expected", hex.EncodeToString(task.GetObjectInfo().GetChecksums()[0]))
+						"actual", hex.EncodeToString(integrityHash), "expected", hex.EncodeToString(expectedChecksum))
 					err = ErrInvalidIntegrity
 					return ErrInvalidIntegrity
 				}

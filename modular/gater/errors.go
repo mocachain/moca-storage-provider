@@ -67,6 +67,9 @@ var (
 	ErrMissingAuthNonce    = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50047, "The "+commonhttp.HTTPHeaderNonce+" header is required by this gateway")
 	ErrInvalidAuthNonce    = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50048, "The "+commonhttp.HTTPHeaderNonce+" header must be exactly 16 random bytes encoded as hexadecimal")
 	ErrAuthNonceStore      = gfsperrors.Register(module.GateModularName, http.StatusInternalServerError, 50049, "unable to claim the signed request nonce")
+	// ErrNoObjectChecksums is returned for a normal upload to an object that was created or updated for a delegated upload.
+	ErrNoObjectChecksums = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50050, "the object has no checksums on chain because it was created or updated for a delegated upload: "+
+		"repeat the delegated upload (the resumable one for an update), or cancel the creation or update and start it again with checksums")
 )
 
 func ErrEncodeResponseWithDetail(detail string) *gfsperrors.GfSpError {
