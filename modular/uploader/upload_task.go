@@ -46,6 +46,7 @@ var (
 	ErrPayloadSize          = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110008, "The file payload size is inconsistent with the parameter payload size")
 	ErrInvalidResumeOffset  = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110009, "invalid resumable upload offset")
 	ErrResumableInFlight    = gfsperrors.Register(module.UploadModularName, http.StatusConflict, 110010, "another resumable upload request for this object is in flight")
+	ErrUploadInterrupted    = gfsperrors.Register(module.UploadModularName, http.StatusInternalServerError, 110011, "the upload was interrupted by an internal error, try again later")
 )
 
 var (
@@ -248,6 +249,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_after_report_manager_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		}()
 	}()
+	defer failOnPanic(&err)
 	startTime := time.Now()
 	for {
 		if err != nil {
@@ -344,6 +346,14 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			return ErrPieceStoreWithDetail("failed to put segment piece to piece store, error: " + err.Error())
 		}
 		segIdx++
+	}
+}
+
+// failOnPanic sets err when the upload panics, so that the task is reported as failed, and passes the panic on.
+func failOnPanic(err *error) {
+	if p := recover(); p != nil {
+		*err = ErrUploadInterrupted
+		panic(p)
 	}
 }
 
@@ -469,6 +479,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			"read_size", readSize, "error", err)
 		go u.reportResumableTask(ctx, task, 0)
 	}()
+	defer failOnPanic(&err)
 
 	// Snapshot the committed pieces so a retry can verify and skip them.
 	var persistedChecksums [][]byte

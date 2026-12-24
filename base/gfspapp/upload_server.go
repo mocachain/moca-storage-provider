@@ -36,6 +36,7 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 		err           error
 		receiveSize   int
 	)
+	defer pRead.Close() // ends a write that nobody reads any more
 	startTime := time.Now()
 	defer func() {
 		defer cancel()
@@ -156,6 +157,7 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 		err           error
 		receiveSize   int
 	)
+	defer pRead.Close() // ends a write that nobody reads any more
 	defer func() {
 		defer cancel()
 		if span != nil {
