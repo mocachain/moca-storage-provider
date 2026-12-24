@@ -84,8 +84,7 @@ func newVerifyRun(t *testing.T, m *ManageModular, db *spdb.MockSPDB, object *st.
 
 func (run *verifyRun) start(t *testing.T, m *ManageModular) {
 	t.Helper()
-	scheduler, err := NewVerifyGVGScheduler(m, 7, -1)
-	require.NoError(t, err)
+	scheduler := NewVerifyGVGScheduler(m, 7, -1)
 	m.verifyTerminationSignal.Store(1)
 	scheduler.Start()
 }

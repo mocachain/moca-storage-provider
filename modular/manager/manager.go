@@ -13,6 +13,7 @@ import (
 
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
@@ -1175,45 +1176,37 @@ func (m *ManageModular) ResetRecoveryFailedList(_ context.Context) []string {
 }
 
 func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID, gvgID uint32, redundancyIndex int32) error {
-	return m.startRecoverSchedulers(vgfID, gvgID, redundancyIndex)
+	m.verifyTerminationSignal.Store(0)
+	gvgStats, err := m.newRecoverGVGStats(vgfID, gvgID, redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if len(gvgStats) == 0 {
+		_, err = m.baseApp.GfSpClient().CompleteSwapIn(context.Background(), &virtualgrouptypes.MsgCompleteSwapIn{
+			GlobalVirtualGroupFamilyId: vgfID,
+			StorageProvider:            m.baseApp.OperatorAddress(),
+		})
+		return err
+	}
+	if err = m.baseApp.GfSpDB().SetRecoverGVGStats(gvgStats); err != nil {
+		log.Errorw("failed to set recover gvg stats", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
+		return err
+	}
+	m.startRecoverSchedulers(vgfID, gvgID, gvgStats)
+	return nil
 }
 
-// start the loop, failed object will be
-func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, redundancyIndex int32) (err error) {
-	m.verifyTerminationSignal.Store(0)
-	if vgfID != 0 {
-		recoverVGFScheduler, err := NewRecoverVGFScheduler(m, vgfID)
-		if err != nil {
-			log.Errorw("failed to NewRecoverVGFScheduler", "error", err)
-			return err
-		}
-		if recoverVGFScheduler == nil {
-			return nil
-		}
-		recoverFailedObjectScheduler := NewRecoverFailedObjectScheduler(m, vgfID, gvgID)
-		m.recoverProcessCount.Store(int64(len(recoverVGFScheduler.RecoverSchedulers)))
-		m.verifyTerminationSignal.Add(int64(len(recoverVGFScheduler.VerifySchedulers)))
-		go recoverVGFScheduler.Start()
-		go recoverFailedObjectScheduler.Start()
-	} else {
-		recoverGVGScheduler, err := NewRecoverGVGScheduler(m, vgfID, gvgID, redundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create RecoverGVGScheduler", "error", err)
-			return err
-		}
-		recoverFailedObjectScheduler := NewRecoverFailedObjectScheduler(m, vgfID, gvgID)
-		verifyScheduler, err := NewVerifyGVGScheduler(m, gvgID, redundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create VerifyGVGScheduler", "error", err)
-			return err
-		}
-		m.recoverProcessCount.Store(1)
-		m.verifyTerminationSignal.Add(1)
-		go recoverGVGScheduler.Start()
-		go recoverFailedObjectScheduler.Start()
-		go verifyScheduler.Start()
+// startRecoverSchedulers starts the recovery of a family or a GVG from its progress records: a recover and
+// a verify scheduler for each GVG, and one failed object scheduler.
+func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, gvgStats []*spdb.RecoverGVGStats) {
+	m.recoverProcessCount.Store(int64(len(gvgStats)))
+	m.verifyTerminationSignal.Add(int64(len(gvgStats)))
+	for _, g := range gvgStats {
+		log.Infow("started recover and verify gvg schedulers", "gvg_id", g.VirtualGroupID)
+		go NewRecoverGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
+		go NewVerifyGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
 	}
-	return nil
+	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID).Start()
 }
 
 func (m *ManageModular) QueryRecoverProcess(ctx context.Context, vgfID, gvgID uint32) ([]*gfspserver.RecoverProcess, bool, error) {

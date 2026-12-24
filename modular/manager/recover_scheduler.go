@@ -36,79 +36,32 @@ const (
 	monitorRecoverTimeOut = float64(2) // 2 minute
 )
 
-type RecoverVGFScheduler struct {
-	manager           *ManageModular
-	RecoverSchedulers []*RecoverGVGScheduler
-	VerifySchedulers  []*VerifyGVGScheduler
-}
-
-func NewRecoverVGFScheduler(m *ManageModular, vgfID uint32) (*RecoverVGFScheduler, error) {
-	vgf, err := m.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), vgfID)
-	if err != nil {
-		log.Errorw("failed to query virtual group family", "vgf_id", vgfID, "error", err)
-		return nil, err
+// newRecoverGVGStats returns the recovery progress records a swap-in starts with: one for each GVG of
+// the family, or one for the GVG.
+func (m *ManageModular) newRecoverGVGStats(vgfID, gvgID uint32, redundancyIndex int32) ([]*spdb.RecoverGVGStats, error) {
+	gvgIDs := []uint32{gvgID}
+	if vgfID != 0 {
+		vgf, err := m.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), vgfID)
+		if err != nil {
+			log.Errorw("failed to query virtual group family", "vgf_id", vgfID, "error", err)
+			return nil, err
+		}
+		if vgf == nil {
+			log.Errorw("vgf not exist")
+			return nil, fmt.Errorf("vgf not exist")
+		}
+		gvgIDs, redundancyIndex = vgf.GetGlobalVirtualGroupIds(), piecestore.PrimarySPRedundancyIndex
 	}
-	if vgf == nil {
-		log.Errorw("vgf not exist")
-		return nil, fmt.Errorf("vgf not exist")
-	}
-	if len(vgf.GetGlobalVirtualGroupIds()) == 0 {
-		_, err = m.baseApp.GfSpClient().CompleteSwapIn(context.Background(), &types2.MsgCompleteSwapIn{
-			GlobalVirtualGroupFamilyId: vgfID,
-			GlobalVirtualGroupId:       0,
-			StorageProvider:            m.baseApp.OperatorAddress(),
-		})
-		return nil, err
-	}
-	recoveryGVG := make([]*spdb.RecoverGVGStats, 0, len(vgf.GetGlobalVirtualGroupIds()))
-	gvgSchedulers := make([]*RecoverGVGScheduler, 0, len(vgf.GetGlobalVirtualGroupIds()))
-	verifySchedulers := make([]*VerifyGVGScheduler, 0, len(vgf.GetGlobalVirtualGroupIds()))
-
-	for _, gvgID := range vgf.GetGlobalVirtualGroupIds() {
-		recoveryGVG = append(recoveryGVG, &spdb.RecoverGVGStats{
+	gvgStats := make([]*spdb.RecoverGVGStats, 0, len(gvgIDs))
+	for _, id := range gvgIDs {
+		gvgStats = append(gvgStats, &spdb.RecoverGVGStats{
 			VirtualGroupFamilyID: vgfID,
-			VirtualGroupID:       gvgID,
-			RedundancyIndex:      piecestore.PrimarySPRedundancyIndex,
-			StartAfter:           0,
-			NextStartAfter:       0,
+			VirtualGroupID:       id,
+			RedundancyIndex:      redundancyIndex,
 			Limit:                recoverBatchSize,
-			ObjectCount:          0,
 		})
-		gvgScheduler, err := NewRecoverGVGScheduler(m, vgfID, gvgID, piecestore.PrimarySPRedundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create RecoverGVGScheduler", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
-			return nil, err
-		}
-		gvgSchedulers = append(gvgSchedulers, gvgScheduler)
-
-		verifyScheduler, err := NewVerifyGVGScheduler(m, gvgID, piecestore.PrimarySPRedundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create VerifyGVGScheduler", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
-			return nil, err
-		}
-		verifySchedulers = append(verifySchedulers, verifyScheduler)
 	}
-	err = m.baseApp.GfSpDB().SetRecoverGVGStats(recoveryGVG)
-	if err != nil {
-		log.Errorw("failed to set recover gvg stats", "vgf_id", vgfID, "error", err)
-		return nil, err
-	}
-	return &RecoverVGFScheduler{
-		manager:           m,
-		RecoverSchedulers: gvgSchedulers,
-		VerifySchedulers:  verifySchedulers,
-	}, nil
-}
-
-func (s *RecoverVGFScheduler) Start() {
-	for _, g := range s.RecoverSchedulers {
-		log.Infow("started recover scheduler for %d", "gvg_id", g.gvgID)
-		go g.Start()
-	}
-	for _, v := range s.VerifySchedulers {
-		log.Infow("started verify gvg scheduler for %d", "gvg_id", v.gvgID)
-		go v.Start()
-	}
+	return gvgStats, nil
 }
 
 // ObjectSegmentsStats is used to record the object's segments piece recovery progress. used by the
@@ -216,26 +169,13 @@ type RecoverGVGScheduler struct {
 	redundancyIndex       int32
 }
 
-func NewRecoverGVGScheduler(m *ManageModular, vgfID, gvgID uint32, redundancyIndex int32) (*RecoverGVGScheduler, error) {
-	if vgfID == 0 {
-		err := m.baseApp.GfSpDB().SetRecoverGVGStats([]*spdb.RecoverGVGStats{{
-			VirtualGroupFamilyID: vgfID,
-			VirtualGroupID:       gvgID,
-			RedundancyIndex:      redundancyIndex,
-			StartAfter:           0,
-			NextStartAfter:       0,
-			Limit:                recoverBatchSize,
-		}})
-		if err != nil {
-			return nil, err
-		}
-	}
+func NewRecoverGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32) *RecoverGVGScheduler {
 	return &RecoverGVGScheduler{
 		manager:               m,
 		currentBatchObjectIDs: make(map[objectVersion]struct{}),
 		gvgID:                 gvgID,
 		redundancyIndex:       redundancyIndex,
-	}, nil
+	}
 }
 
 func (s *RecoverGVGScheduler) Start() {
@@ -666,14 +606,14 @@ type VerifyGVGScheduler struct {
 	verifySuccessObjects map[uint64]struct{} // cache
 }
 
-func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32) (*VerifyGVGScheduler, error) {
+func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32) *VerifyGVGScheduler {
 	return &VerifyGVGScheduler{
 		manager:              m,
 		gvgID:                gvgID,
 		redundancyIndex:      redundancyIndex,
 		verifyFailedObjects:  make(map[uint64]struct{}),
 		verifySuccessObjects: make(map[uint64]struct{}),
-	}, nil
+	}
 }
 
 func (s *VerifyGVGScheduler) Start() {

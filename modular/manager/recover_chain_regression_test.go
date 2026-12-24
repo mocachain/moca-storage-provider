@@ -29,8 +29,7 @@ func TestVerifyObjectRejectsMatchingRowWhenChainDiffers(t *testing.T) {
 	m.baseApp.SetConsensus(chain)
 
 	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 701, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
-	scheduler, err := NewVerifyGVGScheduler(m, 7, -1)
-	require.NoError(t, err)
+	scheduler := NewVerifyGVGScheduler(m, 7, -1)
 
 	require.NoError(t, scheduler.verifyObject(701))
 	require.NotContains(t, scheduler.verifySuccessObjects, uint64(701), "matching SPDB rows must not override the chain checksum")
