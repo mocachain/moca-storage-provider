@@ -21,7 +21,7 @@ import (
 //	to it now.
 //
 // The other sp is entitled
-//   - to the slots of an object in a bucket that migrates to it,
+//   - to the slots of an object in a bucket that migrates to it, while the chain has the bucket as migrating,
 //   - to the slots of a gvg that this sp swaps out to it,
 //   - to what it needs to recover the slot that it holds in the gvg, or that it is the swap in successor of.
 //
@@ -104,8 +104,9 @@ func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, g
 
 	bucketID, gvgID := gvgTask.GetBucketID(), gvgTask.GetSrcGvg().GetId()
 	if bucketID != 0 {
-		if o.bucket.Id.Uint64() != bucketID {
-			log.CtxErrorw(ctx, "the object is in another bucket", "bucket_id", o.bucket.Id, "task_bucket_id", bucketID)
+		if o.bucket.Id.Uint64() != bucketID || o.bucket.GetBucketStatus() != storagetypes.BUCKET_STATUS_MIGRATING {
+			log.CtxErrorw(ctx, "the object is not in the bucket of the task, or the bucket does not migrate", "bucket_id",
+				o.bucket.Id, "bucket_status", o.bucket.GetBucketStatus(), "task_bucket_id", bucketID)
 			return nil, ErrNoPermission
 		}
 	} else if o.gvg.GetId() != gvgID {
