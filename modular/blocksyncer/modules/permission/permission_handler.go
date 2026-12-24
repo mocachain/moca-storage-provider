@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 
@@ -27,7 +28,7 @@ var PolicyEvents = map[string]bool{
 	EventDeletePolicy: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !PolicyEvents[event.Type] {
 		return nil, nil
 	}
@@ -56,10 +57,6 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _ common.Hash, event sdk.Event) error {
-	return nil
-}
-
 // principalText returns the text that the index has for a principal: an account as a 0x address with checksum, a group
 // id as a decimal number.
 func principalText(principal *permissiontypes.Principal) (string, error) {
@@ -81,7 +78,7 @@ func principalText(principal *permissiontypes.Principal) (string, error) {
 	}
 }
 
-func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBlock, policy *permissiontypes.EventPutPolicy) (map[string][]interface{}, error) {
+func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBlock, policy *permissiontypes.EventPutPolicy) (database.SQLStatements, error) {
 	principalValue, err := principalText(policy.Principal)
 	if err != nil {
 		return nil, err
@@ -121,27 +118,23 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 		statements = append(statements, s)
 	}
 
-	res := make(map[string][]interface{})
-	k, v := m.db.SavePermissionToSQL(ctx, p)
-	res[k] = v
+	var res database.SQLStatements
+	res.Add(m.db.SavePermissionToSQL(ctx, p))
 	if len(statements) != 0 {
-		k, v = m.db.MultiSaveStatementToSQL(ctx, statements)
-		res[k] = v
+		res.Add(m.db.MultiSaveStatementToSQL(ctx, statements))
 	}
 
 	return res, nil
 }
 
-func (m *Module) handleDeletePolicy(ctx context.Context, block *tmctypes.ResultBlock, event *permissiontypes.EventDeletePolicy) map[string][]interface{} {
+func (m *Module) handleDeletePolicy(ctx context.Context, block *tmctypes.ResultBlock, event *permissiontypes.EventDeletePolicy) database.SQLStatements {
 	policyIDHash := common.BigToHash(event.PolicyId.BigInt())
-	res := make(map[string][]interface{})
-	k, v := m.db.UpdatePermissionToSQL(ctx, &models.Permission{
+	var res database.SQLStatements
+	res.Add(m.db.UpdatePermissionToSQL(ctx, &models.Permission{
 		PolicyID:        policyIDHash,
 		Removed:         true,
 		UpdateTimestamp: block.Block.Time.Unix(),
-	})
-	res[k] = v
-	k, v = m.db.RemoveStatementsToSQL(ctx, policyIDHash)
-	res[k] = v
+	}))
+	res.Add(m.db.RemoveStatementsToSQL(ctx, policyIDHash))
 	return res
 }

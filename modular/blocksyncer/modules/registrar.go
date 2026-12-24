@@ -1,6 +1,11 @@
 package registrar
 
 import (
+	"context"
+
+	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/modules"
 	"github.com/forbole/juno/v4/modules/epoch"
 	"github.com/forbole/juno/v4/modules/messages"
@@ -20,7 +25,26 @@ import (
 	virtualgroup "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/virtual_group"
 )
 
-var _ registrar.Registrar = &BlockSyncerRegistrar{}
+// EventModule turns an event into the statements that index it.
+type EventModule interface {
+	ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error)
+}
+
+var (
+	_ registrar.Registrar = &BlockSyncerRegistrar{}
+
+	_ EventModule = &bucket.Module{}
+	_ EventModule = &object.Module{}
+	_ EventModule = &payment.Module{}
+	_ EventModule = &permission.Module{}
+	_ EventModule = &group.Module{}
+	_ EventModule = &sp.Module{}
+	_ EventModule = &prefixtree.Module{}
+	_ EventModule = &virtualgroup.Module{}
+	_ EventModule = &events.Module{}
+	_ EventModule = &objectidmap.Module{}
+	_ EventModule = &general.Module{}
+)
 
 // BlockSyncerRegistrar represents the modules.Registrar that allows to register all modules that are supported by blocksyncer
 type BlockSyncerRegistrar struct {

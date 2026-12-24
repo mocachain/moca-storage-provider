@@ -8,6 +8,7 @@ import (
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/gogoproto/proto"
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	bucketmodule "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/bucket"
 	paymenttypes "github.com/mocachain/moca/v2/x/payment/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -30,7 +31,7 @@ var PaymentEvents = map[string]bool{
 	EventBucketFlowRateLimitStatus: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !PaymentEvents[event.Type] {
 		return nil, nil
 	}
@@ -67,11 +68,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _ common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handlePaymentAccountUpdate(ctx context.Context, block *tmctypes.ResultBlock, paymentAccountUpdate *paymenttypes.EventPaymentAccountUpdate) map[string][]interface{} {
+func (m *Module) handlePaymentAccountUpdate(ctx context.Context, block *tmctypes.ResultBlock, paymentAccountUpdate *paymenttypes.EventPaymentAccountUpdate) database.SQLStatements {
 	paymentAccount := &models.PaymentAccount{
 		Addr:       common.HexToAddress(paymentAccountUpdate.Addr),
 		Owner:      common.HexToAddress(paymentAccountUpdate.Owner),
@@ -80,13 +77,10 @@ func (m *Module) handlePaymentAccountUpdate(ctx context.Context, block *tmctypes
 		UpdateTime: block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SavePaymentAccountToSQL(ctx, paymentAccount)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SavePaymentAccountToSQL(ctx, paymentAccount))
 }
 
-func (m *Module) handleEventStreamRecordUpdate(ctx context.Context, streamRecordUpdate *paymenttypes.EventStreamRecordUpdate) map[string][]interface{} {
+func (m *Module) handleEventStreamRecordUpdate(ctx context.Context, streamRecordUpdate *paymenttypes.EventStreamRecordUpdate) database.SQLStatements {
 	streamRecord := &models.StreamRecord{
 		Account:           common.HexToAddress(streamRecordUpdate.Account),
 		CrudTimestamp:     streamRecordUpdate.CrudTimestamp,
@@ -99,13 +93,10 @@ func (m *Module) handleEventStreamRecordUpdate(ctx context.Context, streamRecord
 		SettleTimestamp:   streamRecordUpdate.SettleTimestamp,
 	}
 
-	k, v := m.db.SaveStreamRecordToSQL(ctx, streamRecord)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveStreamRecordToSQL(ctx, streamRecord))
 }
 
-func (m *Module) handleEventBucketFlowRateLimitStatus(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, bucketFlowRateLimitStatus *storagetypes.EventBucketFlowRateLimitStatus) map[string][]interface{} {
+func (m *Module) handleEventBucketFlowRateLimitStatus(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, bucketFlowRateLimitStatus *storagetypes.EventBucketFlowRateLimitStatus) database.SQLStatements {
 	bucket, err := m.db.GetBucketByBucketName(ctx, bucketFlowRateLimitStatus.BucketName)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -129,8 +120,5 @@ func (m *Module) handleEventBucketFlowRateLimitStatus(ctx context.Context, block
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketOffChainStatus(ctx, bucketStatus)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketOffChainStatus(ctx, bucketStatus))
 }

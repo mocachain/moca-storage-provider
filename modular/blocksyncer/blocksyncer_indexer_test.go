@@ -10,7 +10,6 @@ import (
 	junodatabase "github.com/forbole/juno/v4/database"
 	junomysql "github.com/forbole/juno/v4/database/mysql"
 	"github.com/forbole/juno/v4/models"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -80,27 +79,12 @@ func TestLastBlockRecordHeight(t *testing.T) {
 	})
 }
 
-func TestFlattenSQLIncludesEveryStatementInOneBatch(t *testing.T) {
-	sql, values := flattenSQL([]map[string][]interface{}{
-		{"UPDATE buckets SET storage_size = storage_size + ?": {uint64(1)}},
-		{"UPDATE objects SET sealed = ?": {true}},
+func TestFlattenSQLKeepsTheOrderOfTheStatements(t *testing.T) {
+	sql, values := flattenSQL(blocksyncerdb.SQLStatements{
+		{SQL: "UPDATE buckets SET storage_size = storage_size + ?", Vars: []interface{}{uint64(1)}},
+		{SQL: "UPDATE objects SET sealed = ?", Vars: []interface{}{true}},
 	})
 
-	assert.Contains(t, sql, "UPDATE buckets")
-	assert.Contains(t, sql, "UPDATE objects")
-	assert.Len(t, values, 2)
-}
-
-func TestChunkSQLUsesCommitNumber(t *testing.T) {
-	statements := []map[string][]interface{}{
-		{"UPDATE buckets SET storage_size = storage_size + ?": {uint64(1)}},
-		{"UPDATE objects SET sealed = ?": {true}},
-		{"UPDATE epochs SET block_height = ?": {uint64(2)}},
-	}
-
-	batches := chunkSQL(statements, 2)
-
-	assert.Len(t, batches, 2)
-	assert.Len(t, batches[0], 2)
-	assert.Len(t, batches[1], 1)
+	require.Equal(t, "UPDATE buckets SET storage_size = storage_size + ?;   UPDATE objects SET sealed = ?;   ", sql)
+	require.Equal(t, []interface{}{uint64(1), true}, values)
 }

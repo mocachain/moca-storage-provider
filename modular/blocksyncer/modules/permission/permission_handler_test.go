@@ -42,8 +42,8 @@ func TestPolicyExpirationAtEpochIsStoredAsPast(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, statements, 2)
-	for sql, values := range statements {
-		require.Contains(t, values, int64(1), sql)
+	for _, statement := range statements {
+		require.Contains(t, statement.Vars, int64(1), statement.SQL)
 	}
 }
 

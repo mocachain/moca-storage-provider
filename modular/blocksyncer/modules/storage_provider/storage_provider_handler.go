@@ -16,6 +16,8 @@ import (
 
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/models"
+
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 )
 
 var (
@@ -36,7 +38,7 @@ var StorageProviderEvents = map[string]bool{
 	EventUpdateStorageProviderStatus: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !StorageProviderEvents[event.Type] {
 		return nil, nil
 	}
@@ -95,11 +97,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleCreateStorageProvider(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createStorageProvider *sptypes.EventCreateStorageProvider) map[string][]interface{} {
+func (m *Module) handleCreateStorageProvider(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createStorageProvider *sptypes.EventCreateStorageProvider) database.SQLStatements {
 	storageProvider := &models.StorageProvider{
 		SpId:            createStorageProvider.SpId,
 		OperatorAddress: common.HexToAddress(createStorageProvider.SpAddress),
@@ -124,13 +122,10 @@ func (m *Module) handleCreateStorageProvider(ctx context.Context, block *tmctype
 		Removed:      false,
 	}
 
-	k, v := m.db.CreateStorageProviderToSQL(ctx, storageProvider)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.CreateStorageProviderToSQL(ctx, storageProvider))
 }
 
-func (m *Module) handleEditStorageProvider(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, editStorageProvider *sptypes.EventEditStorageProvider) map[string][]interface{} {
+func (m *Module) handleEditStorageProvider(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, editStorageProvider *sptypes.EventEditStorageProvider) database.SQLStatements {
 	storageProvider := &models.StorageProvider{
 		SpId:            editStorageProvider.SpId,
 		OperatorAddress: common.HexToAddress(editStorageProvider.SpAddress),
@@ -150,13 +145,10 @@ func (m *Module) handleEditStorageProvider(ctx context.Context, block *tmctypes.
 		Removed:      false,
 	}
 
-	k, v := m.db.UpdateStorageProviderToSQL(ctx, storageProvider)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateStorageProviderToSQL(ctx, storageProvider))
 }
 
-func (m *Module) handleSpStoragePriceUpdate(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, spStoragePriceUpdate *sptypes.EventSpStoragePriceUpdate) map[string][]interface{} {
+func (m *Module) handleSpStoragePriceUpdate(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, spStoragePriceUpdate *sptypes.EventSpStoragePriceUpdate) database.SQLStatements {
 	storageProvider := &models.StorageProvider{
 		SpId:          spStoragePriceUpdate.SpId,
 		UpdateTimeSec: spStoragePriceUpdate.UpdateTimeSec,
@@ -169,13 +161,10 @@ func (m *Module) handleSpStoragePriceUpdate(ctx context.Context, block *tmctypes
 		Removed:      false,
 	}
 
-	k, v := m.db.UpdateStorageProviderToSQL(ctx, storageProvider)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateStorageProviderToSQL(ctx, storageProvider))
 }
 
-func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeStorageProviderExit *vgtypes.EventCompleteStorageProviderExit) map[string][]interface{} {
+func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeStorageProviderExit *vgtypes.EventCompleteStorageProviderExit) database.SQLStatements {
 	data := &models.StorageProvider{
 		SpId: completeStorageProviderExit.StorageProviderId,
 
@@ -183,13 +172,10 @@ func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *t
 		UpdateTxHash: txHash,
 		Removed:      true,
 	}
-	k, v := m.db.UpdateStorageProviderToSQL(ctx, data)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateStorageProviderToSQL(ctx, data))
 }
 
-func (m *Module) handleUpdateStorageProviderStatus(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateStorageProviderStatus *sptypes.EventUpdateStorageProviderStatus) map[string][]interface{} {
+func (m *Module) handleUpdateStorageProviderStatus(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateStorageProviderStatus *sptypes.EventUpdateStorageProviderStatus) database.SQLStatements {
 	storageProvider := &models.StorageProvider{
 		SpId:         updateStorageProviderStatus.SpId,
 		Status:       updateStorageProviderStatus.NewStatus,
@@ -197,13 +183,10 @@ func (m *Module) handleUpdateStorageProviderStatus(ctx context.Context, block *t
 		UpdateTxHash: txHash,
 		Removed:      false,
 	}
-	k, v := m.db.UpdateStorageProviderToSQL(ctx, storageProvider)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateStorageProviderToSQL(ctx, storageProvider))
 }
 
-func (m *Module) handleDeposit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deposit *sptypes.EventDeposit) (map[string][]interface{}, error) {
+func (m *Module) handleDeposit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deposit *sptypes.EventDeposit) (database.SQLStatements, error) {
 	totalDeposit := new(big.Int)
 	if _, ok := totalDeposit.SetString(deposit.TotalDeposit, 10); !ok {
 		return nil, fmt.Errorf("invalid total_deposit %q", deposit.TotalDeposit)
@@ -217,8 +200,5 @@ func (m *Module) handleDeposit(ctx context.Context, block *tmctypes.ResultBlock,
 		Removed:        false,
 	}
 
-	k, v := m.db.UpdateStorageProviderByFundingAddressToSQL(ctx, storageProvider)
-	return map[string][]interface{}{
-		k: v,
-	}, nil
+	return database.OneStatement(m.db.UpdateStorageProviderByFundingAddressToSQL(ctx, storageProvider)), nil
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/forbole/juno/v4/log"
 	"github.com/forbole/juno/v4/models"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	blockcommon "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/common"
 	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -41,7 +42,7 @@ var GroupEvents = map[string]bool{
 	EventMirrorGroupResult: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !GroupEvents[event.Type] {
 		return nil, nil
 	}
@@ -114,11 +115,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _ common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleCreateGroup(ctx context.Context, block *tmctypes.ResultBlock, createGroup *storagetypes.EventCreateGroup) map[string][]interface{} {
+func (m *Module) handleCreateGroup(ctx context.Context, block *tmctypes.ResultBlock, createGroup *storagetypes.EventCreateGroup) database.SQLStatements {
 
 	var membersToAddList []*models.Group
 
@@ -139,13 +136,10 @@ func (m *Module) handleCreateGroup(ctx context.Context, block *tmctypes.ResultBl
 	}
 	membersToAddList = append(membersToAddList, groupItem)
 
-	k, v := m.db.CreateGroupToSQL(ctx, membersToAddList)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.CreateGroupToSQL(ctx, membersToAddList))
 }
 
-func (m *Module) handleDeleteGroup(ctx context.Context, block *tmctypes.ResultBlock, deleteGroup *storagetypes.EventDeleteGroup) map[string][]interface{} {
+func (m *Module) handleDeleteGroup(ctx context.Context, block *tmctypes.ResultBlock, deleteGroup *storagetypes.EventDeleteGroup) database.SQLStatements {
 	group := &models.Group{
 		Owner:     common.HexToAddress(deleteGroup.Owner),
 		GroupID:   common.BigToHash(deleteGroup.GroupId.BigInt()),
@@ -156,14 +150,10 @@ func (m *Module) handleDeleteGroup(ctx context.Context, block *tmctypes.ResultBl
 		Removed:    true,
 	}
 
-	res := make(map[string][]interface{})
-
-	k, v := m.db.DeleteGroupToSQL(ctx, group)
-	res[k] = v
-	return res
+	return database.OneStatement(m.db.DeleteGroupToSQL(ctx, group))
 }
 
-func (m *Module) handleLeaveGroup(ctx context.Context, block *tmctypes.ResultBlock, leaveGroup *storagetypes.EventLeaveGroup) map[string][]interface{} {
+func (m *Module) handleLeaveGroup(ctx context.Context, block *tmctypes.ResultBlock, leaveGroup *storagetypes.EventLeaveGroup) database.SQLStatements {
 	group := &models.Group{
 		Owner:     common.HexToAddress(leaveGroup.Owner),
 		GroupID:   common.BigToHash(leaveGroup.GroupId.BigInt()),
@@ -184,20 +174,17 @@ func (m *Module) handleLeaveGroup(ctx context.Context, block *tmctypes.ResultBlo
 		UpdateTime: block.Block.Time.UTC().Unix(),
 		Removed:    false,
 	}
-	res := make(map[string][]interface{})
-	k, v := m.db.UpdateGroupToSQL(ctx, groupItem)
-	res[k] = v
-
-	k, v = m.db.UpdateGroupToSQL(ctx, group)
-	res[k] = v
+	var res database.SQLStatements
+	res.Add(m.db.UpdateGroupToSQL(ctx, groupItem))
+	res.Add(m.db.UpdateGroupToSQL(ctx, group))
 	return res
 }
 
-func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.ResultBlock, updateGroupMember *storagetypes.EventUpdateGroupMember) map[string][]interface{} {
+func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.ResultBlock, updateGroupMember *storagetypes.EventUpdateGroupMember) database.SQLStatements {
 
 	membersToDelete := updateGroupMember.MembersToDelete
 
-	res := make(map[string][]interface{})
+	var res database.SQLStatements
 
 	members := memberRows(block, models.Group{
 		Owner:     common.HexToAddress(updateGroupMember.Owner),
@@ -206,8 +193,7 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 		Operator:  common.HexToAddress(updateGroupMember.Operator),
 	}, updateGroupMember.MembersToAdd)
 	if len(members) > 0 {
-		k, v := m.db.CreateGroupToSQL(ctx, members)
-		res[k] = v
+		res.Add(m.db.CreateGroupToSQL(ctx, members))
 	}
 
 	if len(membersToDelete) > 0 {
@@ -224,8 +210,7 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 				accountIDs = append(accountIDs, accountID)
 			}
 		}
-		k, v := m.db.BatchDeleteGroupMemberToSQL(ctx, groupItem, common.BigToHash(updateGroupMember.GroupId.BigInt()), accountIDs)
-		res[k] = v
+		res.Add(m.db.BatchDeleteGroupMemberToSQL(ctx, groupItem, common.BigToHash(updateGroupMember.GroupId.BigInt()), accountIDs))
 	}
 
 	//update group item
@@ -237,14 +222,13 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 		UpdateTime: block.Block.Time.UTC().Unix(),
 		Removed:    false,
 	}
-	k, v := m.db.UpdateGroupToSQL(ctx, groupItem)
-	res[k] = v
+	res.Add(m.db.UpdateGroupToSQL(ctx, groupItem))
 
 	return res
 }
 
 // handleRenewGroupMember sets the expiration time of members. The chain adds those that are not in the group.
-func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.ResultBlock, renewGroupMember *storagetypes.EventRenewGroupMember) map[string][]interface{} {
+func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.ResultBlock, renewGroupMember *storagetypes.EventRenewGroupMember) database.SQLStatements {
 	members := memberRows(block, models.Group{
 		Owner:     common.HexToAddress(renewGroupMember.Owner),
 		GroupID:   common.BigToHash(renewGroupMember.GroupId.BigInt()),
@@ -254,8 +238,9 @@ func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.Res
 	if len(members) == 0 {
 		return nil
 	}
-	k, v := m.db.RenewGroupMembersToSQL(ctx, members)
-	return map[string][]interface{}{k: v}
+	var res database.SQLStatements
+	res.Add(m.db.RenewGroupMembersToSQL(ctx, members))
+	return res
 }
 
 // memberRows returns a copy of the group for each member. The row of the zero address is the group itself.
@@ -285,7 +270,7 @@ func memberAddress(member string) common.Address {
 	return common.HexToAddress(member)
 }
 
-func (m *Module) handleUpdateGroupExtra(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGroupExtra *storagetypes.EventUpdateGroupExtra) map[string][]interface{} {
+func (m *Module) handleUpdateGroupExtra(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGroupExtra *storagetypes.EventUpdateGroupExtra) database.SQLStatements {
 	groupItem := &models.Group{
 		GroupID:    common.BigToHash(updateGroupExtra.GroupId.BigInt()),
 		AccountID:  common.HexToAddress("0"),
@@ -296,13 +281,10 @@ func (m *Module) handleUpdateGroupExtra(ctx context.Context, block *tmctypes.Res
 		Removed:    false,
 	}
 
-	k, v := m.db.UpdateGroupToSQL(ctx, groupItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateGroupToSQL(ctx, groupItem))
 }
 
-func (m *Module) handleMirrorGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorGroup *storagetypes.EventMirrorGroup) map[string][]interface{} {
+func (m *Module) handleMirrorGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorGroup *storagetypes.EventMirrorGroup) database.SQLStatements {
 	groupItem := &models.Group{
 		GroupID:    common.BigToHash(mirrorGroup.GroupId.BigInt()),
 		AccountID:  common.HexToAddress("0"),
@@ -312,13 +294,10 @@ func (m *Module) handleMirrorGroup(ctx context.Context, block *tmctypes.ResultBl
 		Removed:    false,
 	}
 
-	k, v := m.db.UpdateGroupToSQL(ctx, groupItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateGroupToSQL(ctx, groupItem))
 }
 
-func (m *Module) handleMirrorGroupResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorGroupResult *storagetypes.EventMirrorGroupResult) map[string][]interface{} {
+func (m *Module) handleMirrorGroupResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorGroupResult *storagetypes.EventMirrorGroupResult) database.SQLStatements {
 	sourceType := storagetypes.SOURCE_TYPE_ORIGIN.String()
 	if mirrorGroupResult.Status == 0 {
 		if mapped, ok := blockcommon.MapDestChainIDToSourceType(mirrorGroupResult.DestChainId); ok {
@@ -335,8 +314,5 @@ func (m *Module) handleMirrorGroupResult(ctx context.Context, block *tmctypes.Re
 		Removed:    false,
 	}
 
-	k, v := m.db.UpdateGroupToSQL(ctx, groupItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateGroupToSQL(ctx, groupItem))
 }

@@ -47,9 +47,9 @@ func TestMemberExpirationAtEpochIsStoredAsPast(t *testing.T) {
 	require.True(t, hasValue(added, int64(1)), "no expiration of 1 in %v", added)
 }
 
-func hasValue(statements map[string][]interface{}, want interface{}) bool {
-	for _, values := range statements {
-		if slices.Contains(values, want) {
+func hasValue(statements database.SQLStatements, want interface{}) bool {
+	for _, statement := range statements {
+		if slices.Contains(statement.Vars, want) {
 			return true
 		}
 	}

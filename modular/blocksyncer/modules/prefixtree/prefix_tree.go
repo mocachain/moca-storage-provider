@@ -13,6 +13,7 @@ import (
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -36,7 +37,7 @@ var BuildPrefixTreeEvents = map[string]bool{
 	EventRejectSealObject:   true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !BuildPrefixTreeEvents[event.Type] {
 		return nil, nil
 	}
@@ -92,15 +93,9 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	}
 }
 
-// HandleEvent handles the events relevant to the building of the PrefixTree.
-// It checks the type of the event and calls the appropriate handler for it.
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
 // handleCreateObject handles EventCreateObject.
 // It builds the directory tree structure for the object if necessary.
-func (m *Module) handleCreateObject(ctx context.Context, createObject *storagetypes.EventCreateObject) (map[string][]interface{}, error) {
+func (m *Module) handleCreateObject(ctx context.Context, createObject *storagetypes.EventCreateObject) (database.SQLStatements, error) {
 	var nodes []*bsdb.SlashPrefixTreeNode
 	objectPath := createObject.ObjectName
 	bucketName := createObject.BucketName
@@ -223,32 +218,29 @@ func (m *Module) handleCreateObject(ctx context.Context, createObject *storagety
 	if len(nodes) == 0 {
 		return nil, nil
 	}
-	k, v := m.db.CreatePrefixTree(ctx, nodes)
-	return map[string][]interface{}{
-		k: v,
-	}, nil
+	return database.OneStatement(m.db.CreatePrefixTree(ctx, nodes)), nil
 }
 
 // handleDeleteObject handles EventDeleteObject.
 // It removes the directory tree structure associated with the object.
-func (m *Module) handleDeleteObject(ctx context.Context, deleteObject *storagetypes.EventDeleteObject) (map[string][]interface{}, error) {
+func (m *Module) handleDeleteObject(ctx context.Context, deleteObject *storagetypes.EventDeleteObject) (database.SQLStatements, error) {
 	return m.deleteObject(ctx, deleteObject.ObjectName, deleteObject.BucketName, common.BigToHash(deleteObject.ObjectId.BigInt()))
 }
 
 // handleCancelCreateObject handles EventCancelCreateObject.
 // It removes the directory tree structure associated with the object.
-func (m *Module) handleCancelCreateObject(ctx context.Context, cancelCreateObject *storagetypes.EventCancelCreateObject) (map[string][]interface{}, error) {
+func (m *Module) handleCancelCreateObject(ctx context.Context, cancelCreateObject *storagetypes.EventCancelCreateObject) (database.SQLStatements, error) {
 	return m.deleteObject(ctx, cancelCreateObject.ObjectName, cancelCreateObject.BucketName, common.BigToHash(cancelCreateObject.ObjectId.BigInt()))
 }
 
 // handleRejectSealObject handles EventRejectSealObject.
 // It removes the directory tree structure associated with the object.
-func (m *Module) handleRejectSealObject(ctx context.Context, rejectSealObject *storagetypes.EventRejectSealObject) (map[string][]interface{}, error) {
+func (m *Module) handleRejectSealObject(ctx context.Context, rejectSealObject *storagetypes.EventRejectSealObject) (database.SQLStatements, error) {
 	return m.deleteObject(ctx, rejectSealObject.ObjectName, rejectSealObject.BucketName, common.BigToHash(rejectSealObject.ObjectId.BigInt()))
 }
 
 // deleteObject according to the given object path and bucket name.
-func (m *Module) deleteObject(ctx context.Context, objectPath, bucketName string, objectID common.Hash) (map[string][]interface{}, error) {
+func (m *Module) deleteObject(ctx context.Context, objectPath, bucketName string, objectID common.Hash) (database.SQLStatements, error) {
 	var nodes []*bsdb.SlashPrefixTreeNode
 	var err error
 	// Split full path to get the directories
@@ -293,11 +285,8 @@ func (m *Module) deleteObject(ctx context.Context, objectPath, bucketName string
 	if len(nodes) == 0 {
 		return nil, nil
 	}
-	k, v := m.db.DeletePrefixTree(ctx, nodes)
 	m.SetCtx(GenerateObjectExistKey(objectID.String()), 0)
-	return map[string][]interface{}{
-		k: v,
-	}, nil
+	return database.OneStatement(m.db.DeletePrefixTree(ctx, nodes)), nil
 }
 
 func GenerateFolderExistKey(folder string) string {

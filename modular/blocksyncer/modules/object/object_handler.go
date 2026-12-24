@@ -3,7 +3,6 @@ package object
 import (
 	"context"
 	"errors"
-	"strings"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
@@ -13,6 +12,7 @@ import (
 	"github.com/forbole/juno/v4/log"
 	"github.com/forbole/juno/v4/models"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	blockcommon "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/common"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -49,11 +49,7 @@ var ObjectEvents = map[string]bool{
 	EventMirrorObjectResult:         true,
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !ObjectEvents[event.Type] {
 		return nil, nil
 	}
@@ -160,7 +156,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) handleCreateObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createObject *storagetypes.EventCreateObject) map[string][]interface{} {
+func (m *Module) handleCreateObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createObject *storagetypes.EventCreateObject) database.SQLStatements {
 	object := &models.Object{
 		BucketID:       common.BigToHash(createObject.BucketId.BigInt()),
 		BucketName:     createObject.BucketName,
@@ -185,15 +181,10 @@ func (m *Module) handleCreateObject(ctx context.Context, block *tmctypes.ResultB
 		Removed:      false,
 	}
 
-	res := make(map[string][]interface{})
-
-	k, v := m.db.SaveObjectToSQL(ctx, object)
-	res[k] = v
-
-	return res
+	return database.OneStatement(m.db.SaveObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleSealObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, sealObject *storagetypes.EventSealObject) map[string][]interface{} {
+func (m *Module) handleSealObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, sealObject *storagetypes.EventSealObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName:          sealObject.BucketName,
 		ObjectName:          sealObject.ObjectName,
@@ -210,21 +201,15 @@ func (m *Module) handleSealObject(ctx context.Context, block *tmctypes.ResultBlo
 		Removed:      false,
 	}
 
-	res := make(map[string][]interface{})
-
-	k, v := m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(sealObject.ObjectId.BigInt()), sealObject.BucketName, "+")
-	res[k] = v
-
-	k, v = m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(sealObject.ObjectId.BigInt()), sealObject.BucketName, "+")
-	res[k] = v
-
-	k, v = m.db.UpdateObjectToSQL(ctx, object)
-	res[k] = v
+	var res database.SQLStatements
+	res.Add(m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(sealObject.ObjectId.BigInt()), sealObject.BucketName, "+"))
+	res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(sealObject.ObjectId.BigInt()), sealObject.BucketName, "+"))
+	res.Add(m.db.UpdateObjectToSQL(ctx, object))
 
 	return res
 }
 
-func (m *Module) handleCancelCreateObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelCreateObject *storagetypes.EventCancelCreateObject) map[string][]interface{} {
+func (m *Module) handleCancelCreateObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelCreateObject *storagetypes.EventCancelCreateObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName:   cancelCreateObject.BucketName,
 		ObjectName:   cancelCreateObject.ObjectName,
@@ -236,15 +221,10 @@ func (m *Module) handleCancelCreateObject(ctx context.Context, block *tmctypes.R
 		Removed:      true,
 	}
 
-	res := make(map[string][]interface{})
-
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	res[k] = v
-
-	return res
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, copyObject *storagetypes.EventCopyObject) (map[string][]interface{}, error) {
+func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, copyObject *storagetypes.EventCopyObject) (database.SQLStatements, error) {
 	destObject, err := m.db.GetObject(ctx, common.BigToHash(copyObject.SrcObjectId.BigInt()))
 	if err != nil {
 		return nil, err
@@ -267,20 +247,17 @@ func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlo
 		destObject.Status = storagetypes.OBJECT_STATUS_CREATED.String()
 	}
 
-	res := make(map[string][]interface{})
-
-	k, v := m.db.SaveObjectToSQL(ctx, destObject)
-	res[k] = v
+	var res database.SQLStatements
+	res.Add(m.db.SaveObjectToSQL(ctx, destObject))
 
 	if destObject.PayloadSize == 0 {
-		k, v = m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(copyObject.DstObjectId.BigInt()), copyObject.DstBucketName, "+")
-		res[k] = v
+		res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(copyObject.DstObjectId.BigInt()), copyObject.DstBucketName, "+"))
 	}
 
 	return res, nil
 }
 
-func (m *Module) handleDeleteObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteObject *storagetypes.EventDeleteObject) map[string][]interface{} {
+func (m *Module) handleDeleteObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteObject *storagetypes.EventDeleteObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName:          deleteObject.BucketName,
 		ObjectName:          deleteObject.ObjectName,
@@ -293,21 +270,16 @@ func (m *Module) handleDeleteObject(ctx context.Context, block *tmctypes.ResultB
 		Removed:      true,
 	}
 
-	res := make(map[string][]interface{})
-	k, v := m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(deleteObject.ObjectId.BigInt()), deleteObject.BucketName, "-")
-	res[k] = v
-
-	k, v = m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(deleteObject.ObjectId.BigInt()), deleteObject.BucketName, "-")
-	res[k] = v
-
-	k, v = m.db.UpdateObjectToSQL(ctx, object)
-	res[k] = v
+	var res database.SQLStatements
+	res.Add(m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(deleteObject.ObjectId.BigInt()), deleteObject.BucketName, "-"))
+	res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(deleteObject.ObjectId.BigInt()), deleteObject.BucketName, "-"))
+	res.Add(m.db.UpdateObjectToSQL(ctx, object))
 	return res
 }
 
 // RejectSeal event won't emit a delete event, need to be deleted manually here in metadata service
 // handle logic is set as removed, no need to set status
-func (m *Module) handleRejectSealObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, rejectSealObject *storagetypes.EventRejectSealObject) map[string][]interface{} {
+func (m *Module) handleRejectSealObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, rejectSealObject *storagetypes.EventRejectSealObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName: rejectSealObject.BucketName,
 		ObjectName: rejectSealObject.ObjectName,
@@ -323,13 +295,10 @@ func (m *Module) handleRejectSealObject(ctx context.Context, block *tmctypes.Res
 	} else {
 		object.Removed = true
 	}
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleEventDiscontinueObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, discontinueObject *storagetypes.EventDiscontinueObject) map[string][]interface{} {
+func (m *Module) handleEventDiscontinueObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, discontinueObject *storagetypes.EventDiscontinueObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName:   discontinueObject.BucketName,
 		ObjectID:     common.BigToHash(discontinueObject.ObjectId.BigInt()),
@@ -343,13 +312,10 @@ func (m *Module) handleEventDiscontinueObject(ctx context.Context, block *tmctyp
 		Removed:      false,
 	}
 
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleUpdateObjectInfo(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectInfo) map[string][]interface{} {
+func (m *Module) handleUpdateObjectInfo(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectInfo) database.SQLStatements {
 	object := &models.Object{
 		BucketName: updateObject.BucketName,
 		ObjectID:   common.BigToHash(updateObject.ObjectId.BigInt()),
@@ -362,13 +328,10 @@ func (m *Module) handleUpdateObjectInfo(ctx context.Context, block *tmctypes.Res
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContent) map[string][]interface{} {
+func (m *Module) handleUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContent) database.SQLStatements {
 	object := &models.Object{
 		BucketName: updateObject.BucketName,
 		ObjectID:   common.BigToHash(updateObject.ObjectId.BigInt()),
@@ -382,14 +345,11 @@ func (m *Module) handleUpdateObjectContent(ctx context.Context, block *tmctypes.
 		IsUpdating: true,
 	}
 
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
 // handleUpdateObjectContentSuccess, when sealing an updated object, EventUpdateObjectContentSuccess will be emitted before EventSealObjet.
-func (m *Module) handleUpdateObjectContentSuccess(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContentSuccess) map[string][]interface{} {
+func (m *Module) handleUpdateObjectContentSuccess(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContentSuccess) database.SQLStatements {
 	object := &models.Object{
 		BucketName: updateObject.BucketName,
 		ObjectID:   common.BigToHash(updateObject.ObjectId.BigInt()),
@@ -408,21 +368,15 @@ func (m *Module) handleUpdateObjectContentSuccess(ctx context.Context, block *tm
 		CheckSums:          updateObject.NewChecksums,
 		Version:            updateObject.Version,
 	}
-	res := make(map[string][]interface{})
-	vars := make([]interface{}, 0)
+	var res database.SQLStatements
 	// deduct the charged size of previous object.
-	k1, v1 := m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-")
-	vars = append(vars, v1...)
-	k2, v2 := m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-")
-	vars = append(vars, v2...)
-	k3, v3 := m.db.UpdateObjectToSQL(ctx, object)
-	vars = append(vars, v3...)
-	k := strings.Join([]string{k1, k2, k3}, "; ")
-	res[k] = vars
+	res.Add(m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-"))
+	res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-"))
+	res.Add(m.db.UpdateObjectToSQL(ctx, object))
 	return res
 }
 
-func (m *Module) handleCancelUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelUpdateObject *storagetypes.EventCancelUpdateObjectContent) map[string][]interface{} {
+func (m *Module) handleCancelUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelUpdateObject *storagetypes.EventCancelUpdateObjectContent) database.SQLStatements {
 	object := &models.Object{
 		BucketName: cancelUpdateObject.BucketName,
 		ObjectName: cancelUpdateObject.ObjectName,
@@ -435,14 +389,10 @@ func (m *Module) handleCancelUpdateObjectContent(ctx context.Context, block *tmc
 
 		IsUpdating: false,
 	}
-	res := make(map[string][]interface{})
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	res[k] = v
-
-	return res
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleMirrorObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorObject *storagetypes.EventMirrorObject) map[string][]interface{} {
+func (m *Module) handleMirrorObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorObject *storagetypes.EventMirrorObject) database.SQLStatements {
 	object := &models.Object{
 		BucketName:   mirrorObject.BucketName,
 		ObjectName:   mirrorObject.ObjectName,
@@ -453,13 +403,10 @@ func (m *Module) handleMirrorObject(ctx context.Context, block *tmctypes.ResultB
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleMirrorObjectResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorObjectResult *storagetypes.EventMirrorObjectResult) map[string][]interface{} {
+func (m *Module) handleMirrorObjectResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorObjectResult *storagetypes.EventMirrorObjectResult) database.SQLStatements {
 	sourceType := storagetypes.SOURCE_TYPE_ORIGIN.String()
 	if mirrorObjectResult.Status == 0 {
 		if mapped, ok := blockcommon.MapDestChainIDToSourceType(mirrorObjectResult.DestChainId); ok {
@@ -477,8 +424,5 @@ func (m *Module) handleMirrorObjectResult(ctx context.Context, block *tmctypes.R
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateObjectToSQL(ctx, object)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }

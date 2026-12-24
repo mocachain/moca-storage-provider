@@ -85,6 +85,17 @@ func TestRenewalAddsAMissingMember(t *testing.T) {
 	require.Equal(t, int64(2000), index.groupRows(t)[alice].ExpirationTime)
 }
 
+// The chain adds the members of an update before it removes members.
+func TestUpdateAddsAndRemovesTheSameMember(t *testing.T) {
+	index := newGroupIndex(t)
+	for range 20 {
+		require.NoError(t, index.indexBlock(t, updateMembers([]string{alice, bob}, alice)))
+		rows := index.groupRows(t)
+		require.NotContains(t, rows, alice)
+		require.Contains(t, rows, bob)
+	}
+}
+
 func TestMemberUpdatesKeepTheRowOfTheGroup(t *testing.T) {
 	const zero = "0x0000000000000000000000000000000000000000"
 	bobAsBech32, err := bech32.ConvertAndEncode("mc", common.HexToAddress(bob).Bytes())

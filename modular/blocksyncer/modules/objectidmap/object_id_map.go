@@ -11,6 +11,7 @@ import (
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -28,7 +29,7 @@ var buildPrefixTreeEvents = map[string]bool{
 	EventCopyObject:   true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !buildPrefixTreeEvents[event.Type] {
 		return nil, nil
 	}
@@ -59,33 +60,21 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	}
 }
 
-// HandleEvent handles the events relevant to the building of the PrefixTree.
-// It checks the type of the event and calls the appropriate handler for it.
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
 // handleCreateObject handles EventCreateObject.
-func (m *Module) handleCreateObject(ctx context.Context, createObject *storagetypes.EventCreateObject) map[string][]interface{} {
+func (m *Module) handleCreateObject(ctx context.Context, createObject *storagetypes.EventCreateObject) database.SQLStatements {
 	objectIDMap := &bsdb.ObjectIDMap{
 		ObjectID:   common.BigToHash(createObject.ObjectId.BigInt()),
 		BucketName: createObject.BucketName,
 	}
 
-	k, v := m.db.CreateObjectIDMap(ctx, objectIDMap)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.CreateObjectIDMap(ctx, objectIDMap))
 }
 
-func (m *Module) handleCopyObject(ctx context.Context, copyObject *storagetypes.EventCopyObject) map[string][]interface{} {
+func (m *Module) handleCopyObject(ctx context.Context, copyObject *storagetypes.EventCopyObject) database.SQLStatements {
 	objectIDMap := &bsdb.ObjectIDMap{
 		ObjectID:   common.BigToHash(copyObject.DstObjectId.BigInt()),
 		BucketName: copyObject.DstBucketName,
 	}
 
-	k, v := m.db.CreateObjectIDMap(ctx, objectIDMap)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.CreateObjectIDMap(ctx, objectIDMap))
 }
