@@ -35,8 +35,9 @@ type AuthNonceDB interface {
 
 // UploadObjectProgressDB interface which records upload object related progress(includes foreground and background) and state.
 type UploadObjectProgressDB interface {
-	// InsertUploadProgress inserts a new upload object progress.
-	InsertUploadProgress(objectID uint64, isAgentUpload bool) error
+	// InsertUploadProgress inserts a new upload object progress. A progress of an earlier upload of the object
+	// is deleted first, with the pending integrity of the primary SP.
+	InsertUploadProgress(object *storagetypes.ObjectInfo, isAgentUpload bool) error
 	// DeleteUploadProgress deletes the upload object progress.
 	DeleteUploadProgress(objectID uint64) error
 	// UpdateUploadProgress updates the upload object progress state.
@@ -134,6 +135,8 @@ type SignatureDB interface {
 	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
 	// AppendPendingPieceChecksum appends to the PieceChecksumList of the upload of the object, or creates it.
 	AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error
+	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
+	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error
 	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
 	SetPendingIntegrityChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error
 }

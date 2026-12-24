@@ -3,32 +3,71 @@ package sqldb
 import (
 	"testing"
 
+	sdkmath "cosmossdk.io/math"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSpDBImpl_InsertUploadProgressSuccess(t *testing.T) {
-	objectID := uint64(10)
-	s, mock := setupDB(t)
-	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `upload_object_progress` (`task_state`,`global_virtual_group_id`,`task_state_description`,`error_description`,`secondary_endpoints`,`secondary_signatures`,`create_timestamp_second`,`update_timestamp_second`,`is_agent_upload`,`object_id`) VALUES (?,?,?,?,?,?,?,?,?,?)").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectCommit()
-	err := s.InsertUploadProgress(objectID, false)
-	assert.Nil(t, err)
+const (
+	mockCountUploadProgress  = "SELECT count(*) FROM `upload_object_progress` WHERE object_id = ? and object_updated_at = ?"
+	mockDeleteUploadProgress = "DELETE FROM `upload_object_progress` WHERE `upload_object_progress`.`object_id` = ?"
+	mockInsertUploadProgress = "INSERT INTO `upload_object_progress` (`task_state`,`global_virtual_group_id`,`task_state_description`,`error_description`,`secondary_endpoints`,`secondary_signatures`,`create_timestamp_second`,`update_timestamp_second`,`is_agent_upload`,`object_updated_at`,`object_id`) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+)
+
+func TestSpDBImpl_InsertUploadProgress(t *testing.T) {
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(10), Version: 3, IsUpdating: true, UpdatedAt: 77}
+	cases := []struct {
+		name       string
+		sameUpdate int
+		insertErr  error
+	}{
+		{"deletes what an earlier upload left", 0, nil},
+		{"keeps the progress of the same update", 1, &mysql.MySQLError{Number: uint16(ErrDuplicateEntryCode), Message: "Duplicate entry"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock := setupDB(t)
+			mock.ExpectQuery(mockCountUploadProgress).WithArgs(10, 77).WillReturnRows(sqlmock.NewRows([]string{"count(*)"}).AddRow(tc.sameUpdate))
+			if tc.sameUpdate == 0 {
+				mock.ExpectBegin()
+				mock.ExpectExec(mockDeleteUploadProgress).WithArgs(10).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+				mock.ExpectBegin()
+				mock.ExpectExec("DELETE FROM `shadow_integrity_meta` WHERE version = ? AND (`shadow_integrity_meta`.`object_id`,`shadow_integrity_meta`.`redundancy_index`) IN ((?,?))").
+					WithArgs(3, 10, -1).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			}
+			mock.ExpectBegin()
+			insert := mock.ExpectExec(mockInsertUploadProgress)
+			if tc.insertErr == nil {
+				insert.WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectCommit()
+			} else {
+				insert.WillReturnError(tc.insertErr)
+				mock.ExpectRollback()
+			}
+			err := s.InsertUploadProgress(object, false)
+			if tc.insertErr == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, "Duplicate entry")
+			}
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestSpDBImpl_InsertUploadProgressFailure(t *testing.T) {
-	objectID := uint64(10)
 	s, mock := setupDB(t)
+	mock.ExpectQuery(mockCountUploadProgress).WillReturnRows(sqlmock.NewRows([]string{"count(*)"}).AddRow(1))
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `upload_object_progress` (`task_state`,`global_virtual_group_id`,`task_state_description`,`error_description`,`secondary_endpoints`,`secondary_signatures`,`create_timestamp_second`,`update_timestamp_second`,`is_agent_upload`,`object_id`) VALUES (?,?,?,?,?,?,?,?,?,?)").
-		WillReturnError(mockDBInternalError)
+	mock.ExpectExec(mockInsertUploadProgress).WillReturnError(mockDBInternalError)
 	mock.ExpectRollback()
-	mock.ExpectCommit()
-	err := s.InsertUploadProgress(objectID, false)
+	err := s.InsertUploadProgress(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(10)}, false)
 	assert.Contains(t, err.Error(), mockDBInternalError.Error())
 }
 

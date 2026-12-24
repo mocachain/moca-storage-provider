@@ -370,6 +370,20 @@ func (mr *MockSPDBMockRecorder) DeleteUploadProgress(objectID any) *gomock.Call 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteUploadProgress", reflect.TypeOf((*MockSPDB)(nil).DeleteUploadProgress), objectID)
 }
 
+// DropPendingIntegrity mocks base method.
+func (m *MockSPDB) DropPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DropPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DropPendingIntegrity indicates an expected call of DropPendingIntegrity.
+func (mr *MockSPDBMockRecorder) DropPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DropPendingIntegrity", reflect.TypeOf((*MockSPDB)(nil).DropPendingIntegrity), object, redundancyIndex)
+}
+
 // FetchAllSp mocks base method.
 func (m *MockSPDB) FetchAllSp(status ...types0.Status) ([]*types0.StorageProvider, error) {
 	m.ctrl.T.Helper()
@@ -972,17 +986,17 @@ func (mr *MockSPDBMockRecorder) InsertSwapOutUnit(meta any) *gomock.Call {
 }
 
 // InsertUploadProgress mocks base method.
-func (m *MockSPDB) InsertUploadProgress(objectID uint64, isAgentUpload bool) error {
+func (m *MockSPDB) InsertUploadProgress(object *types1.ObjectInfo, isAgentUpload bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "InsertUploadProgress", objectID, isAgentUpload)
+	ret := m.ctrl.Call(m, "InsertUploadProgress", object, isAgentUpload)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // InsertUploadProgress indicates an expected call of InsertUploadProgress.
-func (mr *MockSPDBMockRecorder) InsertUploadProgress(objectID, isAgentUpload any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) InsertUploadProgress(object, isAgentUpload any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockSPDB)(nil).InsertUploadProgress), objectID, isAgentUpload)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockSPDB)(nil).InsertUploadProgress), object, isAgentUpload)
 }
 
 // ListAuthKeysV2 mocks base method.
@@ -1813,17 +1827,17 @@ func (mr *MockUploadObjectProgressDBMockRecorder) InsertPutEvent(arg0 any) *gomo
 }
 
 // InsertUploadProgress mocks base method.
-func (m *MockUploadObjectProgressDB) InsertUploadProgress(objectID uint64, isAgentUpload bool) error {
+func (m *MockUploadObjectProgressDB) InsertUploadProgress(object *types1.ObjectInfo, isAgentUpload bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "InsertUploadProgress", objectID, isAgentUpload)
+	ret := m.ctrl.Call(m, "InsertUploadProgress", object, isAgentUpload)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // InsertUploadProgress indicates an expected call of InsertUploadProgress.
-func (mr *MockUploadObjectProgressDBMockRecorder) InsertUploadProgress(objectID, isAgentUpload any) *gomock.Call {
+func (mr *MockUploadObjectProgressDBMockRecorder) InsertUploadProgress(object, isAgentUpload any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).InsertUploadProgress), objectID, isAgentUpload)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).InsertUploadProgress), object, isAgentUpload)
 }
 
 // UpdateUploadProgress mocks base method.
@@ -2041,6 +2055,20 @@ func (m *MockSignatureDB) DeleteShadowObjectIntegrity(objectID uint64, redundanc
 func (mr *MockSignatureDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex, version)
+}
+
+// DropPendingIntegrity mocks base method.
+func (m *MockSignatureDB) DropPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DropPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DropPendingIntegrity indicates an expected call of DropPendingIntegrity.
+func (mr *MockSignatureDBMockRecorder) DropPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DropPendingIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DropPendingIntegrity), object, redundancyIndex)
 }
 
 // GetAllReplicatePieceChecksum mocks base method.
