@@ -8,6 +8,7 @@ import (
 
 	sdkmath "cosmossdk.io/math"
 	lru "github.com/hashicorp/golang-lru"
+	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"gorm.io/gorm"
 )
 
 func TestSplitToSegmentPieceInfos(t *testing.T) {
@@ -797,6 +799,55 @@ func TestHandleDownloadObjectTask_PieceStoreErrorIsReported(t *testing.T) {
 			assert.Equal(t, want.HttpStatusCode, got.HttpStatusCode)
 			assert.Contains(t, got.Description, tc.readErr.Error())
 			assert.Equal(t, err, mockTask.Error())
+		})
+	}
+}
+
+func TestHandleChallengePiece_RebuildsMissingIntegrityFromThePieces(t *testing.T) {
+	stored := [][]byte{[]byte("0123456789abcdef"), []byte("0123")}
+	storedChecksums := [][]byte{hash.GenerateChecksum(stored[0]), hash.GenerateChecksum(stored[1])}
+	cases := []struct {
+		name   string
+		sealed []byte
+		found  bool
+	}{
+		{"the pieces make the checksum on chain", hash.GenerateIntegrityHash(storedChecksums), true},
+		{"the pieces do not make the checksum on chain", hash.GenerateIntegrityHash(storedChecksums[:1]), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := setup(t)
+			d.challengeParallel = 100
+			d.pieceCache, _ = lru.New(100)
+			d.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+			ctrl := gomock.NewController(t)
+			pieces := piecestore.NewMockPieceStore(ctrl)
+			d.baseApp.SetPieceStore(pieces)
+			pieces.EXPECT().GetPiece(gomock.Any(), "s7_s0_v2", int64(0), int64(-1)).Return(stored[0], nil).MinTimes(1)
+			pieces.EXPECT().GetPiece(gomock.Any(), "s7_s1_v2", int64(0), int64(-1)).Return(stored[1], nil)
+			db := spdb.NewMockSPDB(ctrl)
+			d.baseApp.SetGfSpDB(db)
+			db.EXPECT().GetSealedIntegrity(uint64(7), int32(-1), tc.sealed).Return(nil, gorm.ErrRecordNotFound)
+			rebuilt := &spdb.IntegrityMeta{ObjectID: 7, RedundancyIndex: -1, IntegrityChecksum: tc.sealed, PieceChecksumList: storedChecksums, ObjectSize: 20}
+			if tc.found {
+				db.EXPECT().SetObjectIntegrity(rebuilt).Return(nil)
+			}
+
+			task := &gfsptask.GfSpChallengePieceTask{
+				Task:          &gfsptask.GfSpTask{},
+				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16, RedundantDataChunkNum: 4}},
+				RedundancyIdx: -1,
+				ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), PayloadSize: 20, Version: 2, Checksums: [][]byte{tc.sealed}},
+			}
+			integrity, checksums, piece, err := d.HandleChallengePiece(context.Background(), task)
+			if !tc.found {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.sealed, integrity)
+			assert.Equal(t, storedChecksums, checksums)
+			assert.Equal(t, stored[0], piece)
 		})
 	}
 }

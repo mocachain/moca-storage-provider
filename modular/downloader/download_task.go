@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mocachain/moca-common/go/hash"
 	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
@@ -489,6 +491,9 @@ func (d *DownloadModular) HandleChallengePiece(ctx context.Context, challengePie
 	getIntegrityTime := time.Now()
 	integrity, err = d.baseApp.GfSpDB().GetSealedIntegrity(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetRedundancyIdx(),
 		util.GetExpectedChecksum(challengePieceTask.GetObjectInfo().GetChecksums(), challengePieceTask.GetRedundancyIdx()))
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		integrity, err = d.rebuildSealedIntegrity(context.WithoutCancel(ctx), challengePieceTask)
+	}
 	metrics.PerfChallengeTimeHistogram.WithLabelValues("challenge_get_integrity_time").Observe(time.Since(getIntegrityTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get integrity hash", "task", challengePieceTask, "error", err)
@@ -519,6 +524,40 @@ func (d *DownloadModular) HandleChallengePiece(ctx context.Context, challengePie
 	}
 
 	return integrity.IntegrityChecksum, integrity.PieceChecksumList, data, nil
+}
+
+// rebuildSealedIntegrity computes the piece checksums of the object from the pieces that the SP stores for the
+// redundancy index of the task, and sets them as the integrity meta of the object if they make the integrity
+// checksum of the object on chain.
+func (d *DownloadModular) rebuildSealedIntegrity(ctx context.Context, challengePieceTask task.ChallengePieceTask) (*corespdb.IntegrityMeta, error) {
+	objectInfo, redundancyIdx := challengePieceTask.GetObjectInfo(), challengePieceTask.GetRedundancyIdx()
+	sealedChecksum := util.GetExpectedChecksum(objectInfo.GetChecksums(), redundancyIdx)
+	if len(sealedChecksum) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	segmentCount := d.baseApp.PieceOp().SegmentPieceCount(objectInfo.GetPayloadSize(),
+		challengePieceTask.GetStorageParams().VersionedParams.GetMaxSegmentSize())
+	pieceChecksums := make([][]byte, 0, segmentCount)
+	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
+		pieceKey := d.baseApp.PieceOp().ChallengePieceKey(objectInfo.Id.Uint64(), segmentIdx, redundancyIdx, objectInfo.GetVersion())
+		piece, err := d.baseApp.PieceStore().GetPiece(ctx, pieceKey, 0, -1)
+		if err != nil {
+			return nil, err
+		}
+		pieceChecksums = append(pieceChecksums, hash.GenerateChecksum(piece))
+	}
+	if !bytes.Equal(hash.GenerateIntegrityHash(pieceChecksums), sealedChecksum) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	integrity := &corespdb.IntegrityMeta{
+		ObjectID:          objectInfo.Id.Uint64(),
+		RedundancyIndex:   redundancyIdx,
+		IntegrityChecksum: sealedChecksum,
+		PieceChecksumList: pieceChecksums,
+		ObjectSize:        objectInfo.GetPayloadSize(),
+	}
+	log.CtxInfow(ctx, "rebuilt the integrity meta from the pieces", "object_id", objectInfo.Id, "redundancy_index", redundancyIdx)
+	return integrity, d.baseApp.GfSpDB().SetObjectIntegrity(integrity)
 }
 
 func (d *DownloadModular) PostChallengePiece(context.Context, task.ChallengePieceTask) {
