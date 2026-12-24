@@ -344,10 +344,7 @@ func (e *ExecuteModular) doReplicatePiece(ctx context.Context, waitGroup *sync.W
 	receive.SetSignature(signature)
 	replicateOnePieceTime := time.Now()
 	if err = retry.Do(func() error {
-		// timeout for single piece replication
-		ctxWithTimeout, cancel := context.WithTimeout(ctx, replicateTimeOut)
-		defer cancel()
-		return e.baseApp.GfSpClient().ReplicatePieceToSecondary(ctxWithTimeout, spEndpoint, receive, data)
+		return e.baseApp.GfSpClient().ReplicatePieceToSecondary(ctx, spEndpoint, receive, data)
 	}, RtyAttem,
 		RtyDelay,
 		RtyErr,
@@ -403,9 +400,7 @@ func (e *ExecuteModular) doneReplicatePiece(ctx context.Context, rTask coretask.
 	receive.SetSignature(taskSignature)
 	doneReplicateTime := time.Now()
 	if err = retry.Do(func() error {
-		ctxWithTimeout, cancel := context.WithTimeout(ctx, replicateTimeOut)
-		defer cancel()
-		signature, err = e.baseApp.GfSpClient().DoneReplicatePieceToSecondary(ctxWithTimeout, spEndpoint, receive)
+		signature, err = e.baseApp.GfSpClient().DoneReplicatePieceToSecondary(ctx, spEndpoint, receive)
 		return err
 	}, RtyAttem,
 		RtyDelay,

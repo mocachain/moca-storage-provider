@@ -47,6 +47,10 @@ Garbage Collection(GC) is the background service running in SP, which is used to
 
 When an update of an object is sealed, the checksums of the new version become the integrity meta of the object at once. The SP keeps the pieces of the version before for `GC.GCStaleVersionKeepTime` seconds (3600 by default), so that the downloads which started before the update can finish. It records that version in the `old_version` table of the SP database, and deletes the pieces and the record when the time is over. This does not depend on `GC.EnableGCStaleVersionObject`.
 
+## Requests to other SPs
+
+An HTTP request to another SP, for example to replicate or to migrate a piece, ends after `Task.PeerRequestTimeout` seconds (60 by default). The time includes the body of the request and of the reply. The read of a piece for a recovery ends after 10 seconds.
+
 ## AskTask
 
 The second param of AskTask method is `Limit` interface:

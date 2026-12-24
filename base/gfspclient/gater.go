@@ -79,7 +79,7 @@ const (
 func (s *GfSpClient) ReplicatePieceToSecondary(ctx context.Context, endpoint string, receive coretask.ReceivePieceTask,
 	data []byte,
 ) error {
-	req, err := http.NewRequest(http.MethodPut, endpoint+ReplicateObjectPiecePath, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint+ReplicateObjectPiecePath, bytes.NewReader(data))
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", endpoint, "error", err)
 		return err
@@ -135,7 +135,7 @@ func (s *GfSpClient) GetPieceFromECChunks(ctx context.Context, endpoint string, 
 func (s *GfSpClient) DoneReplicatePieceToSecondary(ctx context.Context, endpoint string,
 	receive coretask.ReceivePieceTask,
 ) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodPut, endpoint+ReplicateObjectPiecePath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint+ReplicateObjectPiecePath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", endpoint, "error", err)
 		return nil, err
@@ -166,7 +166,7 @@ func (s *GfSpClient) DoneReplicatePieceToSecondary(ctx context.Context, endpoint
 
 func (s *GfSpClient) MigratePiece(ctx context.Context, gvgTask *gfsptask.GfSpMigrateGVGTask, pieceTask *gfsptask.GfSpMigratePieceTask) ([]byte, error) {
 	endpoint := pieceTask.GetSrcSpEndpoint()
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s%s", endpoint, MigratePiecePath), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s%s", endpoint, MigratePiecePath), nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", endpoint, "error", err)
 		return nil, err
@@ -205,7 +205,7 @@ func (s *GfSpClient) MigratePiece(ctx context.Context, gvgTask *gfsptask.GfSpMig
 
 // NotifyDestSPMigrateSwapOut is used to notify dest sp start migrate swap out task.
 func (s *GfSpClient) NotifyDestSPMigrateSwapOut(ctx context.Context, destEndpoint string, swapOut *virtualgrouptypes.MsgSwapOut) error {
-	req, err := http.NewRequest(http.MethodPost, destEndpoint+NotifyMigrateSwapOutTaskPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, destEndpoint+NotifyMigrateSwapOutTaskPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", destEndpoint, "error", err)
 		return err
@@ -230,7 +230,7 @@ func (s *GfSpClient) NotifyDestSPMigrateSwapOut(ctx context.Context, destEndpoin
 
 // QueryLatestBucketQuota is used to query src sp bucket quota before send CompleteMigrateBucket Tx
 func (s *GfSpClient) QueryLatestBucketQuota(ctx context.Context, endpoint string, queryMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
-	req, err := http.NewRequest(http.MethodGet, endpoint+MigrateQueryBucketQuotaPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+MigrateQueryBucketQuotaPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", endpoint, "error", err)
 		return gfsptask.GfSpBucketQuotaInfo{}, err
@@ -267,7 +267,7 @@ func (s *GfSpClient) QueryLatestBucketQuota(ctx context.Context, endpoint string
 
 // PreMigrateBucket is used to notify src sp and deduct bucket quota before send dest sp migrate gvg task
 func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
-	req, err := http.NewRequest(http.MethodGet, srcSPEndpoint+PreMigrateBucketPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+PreMigrateBucketPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", srcSPEndpoint, "error", err)
 		return gfsptask.GfSpBucketQuotaInfo{}, err
@@ -305,7 +305,7 @@ func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string,
 // PostMigrateBucket is used to notify src sp the completion of bucket migrate before dest sp send CompleteMigrateBucket Tx
 func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	bucketID := postMsg.GetBucketId()
-	req, err := http.NewRequest(http.MethodGet, srcSPEndpoint+PostMigrateBucketPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+PostMigrateBucketPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", srcSPEndpoint, "error", err)
 		return gfsptask.GfSpBucketQuotaInfo{}, err
@@ -343,7 +343,7 @@ func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string
 
 // QuerySPHasEnoughQuotaForMigrateBucket is used to query src sp bucket quota at approval phase
 func (s *GfSpClient) QuerySPHasEnoughQuotaForMigrateBucket(ctx context.Context, srcSPEndpoint string, queryMsg *gfsptask.GfSpBucketMigrationInfo) error {
-	req, err := http.NewRequest(http.MethodGet, srcSPEndpoint+MigrateQueryBucketQuotaHasEnoughQuotaPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+MigrateQueryBucketQuotaHasEnoughQuotaPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", srcSPEndpoint, "error", err)
 		return err
@@ -389,7 +389,7 @@ func (s *GfSpClient) QuerySPHasEnoughQuotaForMigrateBucket(ctx context.Context, 
 func (s *GfSpClient) GetSecondarySPMigrationBucketApproval(ctx context.Context, secondarySPEndpoint string,
 	signDoc *storagetypes.SecondarySpMigrationBucketSignDoc,
 ) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, secondarySPEndpoint+SecondarySPMigrationBucketApprovalPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, secondarySPEndpoint+SecondarySPMigrationBucketApprovalPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "secondary_sp_endpoint", secondarySPEndpoint, "error", err)
 		return nil, err
@@ -431,7 +431,7 @@ func (s *GfSpClient) GetSecondarySPMigrationBucketApproval(ctx context.Context, 
 func (s *GfSpClient) GetSwapOutApproval(ctx context.Context, destSPEndpoint string, swapOutApproval *virtualgrouptypes.MsgSwapOut) (
 	*virtualgrouptypes.MsgSwapOut, error,
 ) {
-	req, err := http.NewRequest(http.MethodGet, destSPEndpoint+SwapOutApprovalPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, destSPEndpoint+SwapOutApprovalPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "dest_sp_endpoint", destSPEndpoint, "error", err)
 		return nil, err

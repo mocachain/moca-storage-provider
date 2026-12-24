@@ -1,6 +1,7 @@
 package gfspclient
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"net/http"
@@ -24,6 +25,8 @@ const (
 	HTTPMaxIdleConns = 20
 	// HTTPIdleConnTimout defines the idle time of connection for closing
 	HTTPIdleConnTimout = 60 * time.Second
+	// DefaultPeerRequestTimeout defines the default max duration of an HTTP request to another SP, including its body
+	DefaultPeerRequestTimeout = time.Minute
 
 	// DefaultStreamBufSize defines gateway stream forward payload buf size
 	DefaultStreamBufSize = 64 * 1024
@@ -62,6 +65,8 @@ type GfSpClient struct {
 	signerConn   *grpc.ClientConn
 	httpClient   *http.Client
 	metrics      bool
+
+	peerRequestTimeout time.Duration
 }
 
 func NewGfSpClient(approverEndpoint, managerEndpoint, downloaderEndpoint, receiverEndpoint, metadataEndpoint,
@@ -81,6 +86,11 @@ func NewGfSpClient(approverEndpoint, managerEndpoint, downloaderEndpoint, receiv
 		transportCredentials:  transportCredentials,
 		metrics:               metrics,
 	}
+}
+
+// SetPeerRequestTimeout sets the max duration of an HTTP request to another SP. It has to be called before the first request.
+func (s *GfSpClient) SetPeerRequestTimeout(timeout time.Duration) {
+	s.peerRequestTimeout = timeout
 }
 
 func (s *GfSpClient) Connection(ctx context.Context, address string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
@@ -152,6 +162,7 @@ func (s *GfSpClient) HTTPClient(ctx context.Context) *http.Client {
 	defer s.mux.Unlock()
 	if s.httpClient == nil {
 		s.httpClient = &http.Client{
+			Timeout: cmp.Or(s.peerRequestTimeout, DefaultPeerRequestTimeout),
 			Transport: &http.Transport{
 				MaxIdleConns:    HTTPMaxIdleConns,
 				IdleConnTimeout: HTTPIdleConnTimout,

@@ -3,9 +3,12 @@ package gfspclient
 import (
 	"context"
 	"encoding/hex"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -521,4 +524,113 @@ func TestGfSpClient_GetSwapOutApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGfSpClient_PeerRequestsStopWhenContextEnds(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(ctx context.Context, s *GfSpClient, endpoint string) error
+	}{
+		{"ReplicatePieceToSecondary", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			return s.ReplicatePieceToSecondary(ctx, endpoint, &gfsptask.GfSpReceivePieceTask{}, []byte("piece"))
+		}},
+		{"GetPieceFromECChunks", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			body, err := s.GetPieceFromECChunks(ctx, endpoint, &gfsptask.GfSpRecoverPieceTask{})
+			if body != nil {
+				body.Close()
+			}
+			return err
+		}},
+		{"DoneReplicatePieceToSecondary", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.DoneReplicatePieceToSecondary(ctx, endpoint, &gfsptask.GfSpReceivePieceTask{})
+			return err
+		}},
+		{"MigratePiece", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.MigratePiece(ctx, &gfsptask.GfSpMigrateGVGTask{}, &gfsptask.GfSpMigratePieceTask{SrcSpEndpoint: endpoint})
+			return err
+		}},
+		{"NotifyDestSPMigrateSwapOut", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			return s.NotifyDestSPMigrateSwapOut(ctx, endpoint, &virtualgrouptypes.MsgSwapOut{})
+		}},
+		{"QueryLatestBucketQuota", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.QueryLatestBucketQuota(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+			return err
+		}},
+		{"PreMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.PreMigrateBucket(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+			return err
+		}},
+		{"PostMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.PostMigrateBucket(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+			return err
+		}},
+		{"QuerySPHasEnoughQuotaForMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			return s.QuerySPHasEnoughQuotaForMigrateBucket(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+		}},
+		{"GetSecondarySPMigrationBucketApproval", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.GetSecondarySPMigrationBucketApproval(ctx, endpoint, &storagetypes.SecondarySpMigrationBucketSignDoc{})
+			return err
+		}},
+		{"GetSwapOutApproval", func(ctx context.Context, s *GfSpClient, endpoint string) error {
+			_, err := s.GetSwapOutApproval(ctx, endpoint, &virtualgrouptypes.MsgSwapOut{})
+			return err
+		}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			defer server.Close()
+			defer close(release)
+
+			s := setup(t, context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- tt.call(ctx, s, server.URL) }()
+
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("peer request did not stop when its context ended")
+			}
+		})
+	}
+}
+
+// TestGfSpClient_PeerRequestEndsWithoutCallerLimit checks that a request on a context with no end
+// stops after the peer request timeout when the other SP gives no answer.
+func TestGfSpClient_PeerRequestEndsWithoutCallerLimit(t *testing.T) {
+	for name, tc := range map[string]struct{ set, want time.Duration }{
+		"default":    {want: time.Minute},
+		"configured": {set: 90 * time.Second, want: 90 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) { checkPeerRequestEnds(t, tc.set, tc.want) })
+	}
+}
+
+func checkPeerRequestEnds(t *testing.T, set, want time.Duration) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := net.Pipe()
+		go io.Copy(io.Discard, peer)
+		time.AfterFunc(2*want, func() { peer.Close() })
+		s := &GfSpClient{}
+		s.SetPeerRequestTimeout(set)
+		s.HTTPClient(t.Context()).Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return local, nil
+		}
+
+		start := time.Now()
+		_, err := s.MigratePiece(context.Background(), &gfsptask.GfSpMigrateGVGTask{}, &gfsptask.GfSpMigratePieceTask{SrcSpEndpoint: "http://peer"})
+
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, want, time.Since(start))
+	})
 }

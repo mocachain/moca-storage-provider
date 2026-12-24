@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -299,7 +300,7 @@ func DefaultGfSpClientOption(app *GfSpBaseApp, cfg *gfspconfig.GfSpConfig) error
 	if cfg.Endpoint.AuthenticatorEndpoint == "" {
 		cfg.Endpoint.AuthenticatorEndpoint = cfg.GRPCAddress
 	}
-	app.client = gfspclient.NewGfSpClient(
+	client := gfspclient.NewGfSpClient(
 		cfg.Endpoint.ApproverEndpoint,
 		cfg.Endpoint.ManagerEndpoint,
 		cfg.Endpoint.DownloaderEndpoint,
@@ -311,6 +312,10 @@ func DefaultGfSpClientOption(app *GfSpBaseApp, cfg *gfspconfig.GfSpConfig) error
 		cfg.Endpoint.AuthenticatorEndpoint,
 		app.grpcClientCredentials,
 		!cfg.Monitor.DisableMetrics)
+	if cfg.Task.PeerRequestTimeout > 0 {
+		client.SetPeerRequestTimeout(time.Duration(cfg.Task.PeerRequestTimeout) * time.Second)
+	}
+	app.client = client
 	return nil
 }
 
