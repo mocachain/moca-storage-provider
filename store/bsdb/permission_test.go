@@ -17,7 +17,7 @@ func TestPermission_Eval_Actions(t *testing.T) {
 			if stored == asked || stored == permtypes.ACTION_TYPE_ALL {
 				want = permtypes.EFFECT_ALLOW
 			}
-			assert.Equal(t, want, Permission{}.Eval(asked, time.Now(), nil, statements), "stored %s, asked %s", stored, asked)
+			assert.Equal(t, want, Permission{}.Eval(asked, "", time.Now(), statements), "stored %s, asked %s", stored, asked)
 		}
 	}
 }
@@ -44,7 +44,7 @@ func TestPermission_Eval(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := Permission{ExpirationTime: tt.expiration}.Eval(permtypes.ACTION_LIST_OBJECT, now, nil, tt.statements)
+			got := Permission{ExpirationTime: tt.expiration}.Eval(permtypes.ACTION_LIST_OBJECT, "", now, tt.statements)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -69,7 +69,7 @@ func TestPermission_Eval_StatementsOfAnotherPolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, Permission{PolicyID: policyID}.Eval(get, time.Now(), nil, tt.statements))
+			assert.Equal(t, tt.want, Permission{PolicyID: policyID}.Eval(get, "", time.Now(), tt.statements))
 		})
 	}
 }

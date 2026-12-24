@@ -96,16 +96,16 @@ func (b *BsDBImpl) GetPermissionsByResourceAndPrincipleType(resourceType, princi
 	return permissions, err
 }
 
-// Eval returns the effect of the policy, as the chain's own Policy.Eval decides it. Statements of
-// other policies are skipped.
-func (p Permission) Eval(action permtypes.ActionType, blockTime time.Time, opts *permtypes.VerifyOptions, statements []*Statement) permtypes.Effect {
+// Eval returns the effect of the policy, as the chain's own Policy.Eval decides it. grn names the
+// resource that a bucket's policy is asked about. Statements of other policies are skipped.
+func (p Permission) Eval(action permtypes.ActionType, grn string, blockTime time.Time, statements []*Statement) permtypes.Effect {
 	policy := &permtypes.Policy{ExpirationTime: chainTime(p.ExpirationTime)}
 	for _, s := range statements {
 		if s.PolicyID == p.PolicyID {
 			policy.Statements = append(policy.Statements, s.toChain())
 		}
 	}
-	effect, _ := policy.Eval(action, blockTime, opts)
+	effect, _ := policy.Eval(action, blockTime, &permtypes.VerifyOptions{Resource: grn})
 	return effect
 }
 

@@ -126,3 +126,28 @@ func TestMetadataModular_ObjectCheckMatchesChain(t *testing.T) {
 		})
 	}
 }
+
+// TestMetadataModular_BucketCheckMatchesChain compares the answers for actions on the bucket itself.
+func TestMetadataModular_BucketCheckMatchesChain(t *testing.T) {
+	resources := map[string][]string{
+		"no resources":  nil,
+		"whole bucket":  {"grn:o::barry/*"},
+		"some objects":  {"grn:o::barry/photos/*"},
+		"other bucket":  {"grn:o::other/*"},
+		"several names": {"grn:o::barry/photos/*", "grn:o::barry/*"},
+	}
+	for name, resources := range resources {
+		for _, effect := range []permtypes.Effect{permtypes.EFFECT_ALLOW, permtypes.EFFECT_DENY} {
+			t.Run(effect.String()+" "+name, func(t *testing.T) {
+				statements := []*permtypes.Statement{{
+					Effect: effect, Actions: []permtypes.ActionType{permtypes.ACTION_TYPE_ALL}, Resources: resources,
+				}}
+				for _, action := range []permtypes.ActionType{
+					permtypes.ACTION_UPDATE_BUCKET_INFO, permtypes.ACTION_DELETE_BUCKET, permtypes.ACTION_LIST_OBJECT, permtypes.ACTION_CREATE_OBJECT,
+				} {
+					require.Equal(t, chainEffect(t, statements, action, ""), spEffect(t, statements, action, ""), action.String())
+				}
+			})
+		}
+	}
+}
