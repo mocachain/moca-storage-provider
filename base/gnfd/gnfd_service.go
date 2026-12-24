@@ -69,6 +69,10 @@ const (
 	ChainSuccessQueryObjectInfoByID = "query_object_info_by_id_success"
 	// ChainFailureQueryObjectInfoByID defines the metrics label of unsuccessfully query object info by id
 	ChainFailureQueryObjectInfoByID = "query_object_info_by_id_failure"
+	// ChainSuccessQueryPolicyByID defines the metrics label of successfully query policy by id
+	ChainSuccessQueryPolicyByID = "query_policy_by_id_success"
+	// ChainFailureQueryPolicyByID defines the metrics label of unsuccessfully query policy by id
+	ChainFailureQueryPolicyByID = "query_policy_by_id_failure"
 	// ChainSuccessQueryBucketInfoAndObjectInfo defines the metrics label of successfully query bucket and object info
 	ChainSuccessQueryBucketInfoAndObjectInfo = "query_bucket_and_object_info_success"
 	// ChainFailureQueryBucketInfoAndObjectInfo defines the metrics label of unsuccessfully query bucket and object info
@@ -656,6 +660,38 @@ func (g *Gnfd) QueryObjectInfoByID(ctx context.Context, objectID string) (object
 		return nil, err
 	}
 	return resp.GetObjectInfo(), nil
+}
+
+// QueryPolicyByID returns the policy by policy ID.
+func (g *Gnfd) QueryPolicyByID(ctx context.Context, policyID string) (policy *permissiontypes.Policy, err error) {
+	startTime := time.Now()
+	defer func() {
+		if err != nil {
+			metrics.GnfdChainCounter.WithLabelValues(ChainFailureQueryPolicyByID).Inc()
+			metrics.GnfdChainTime.WithLabelValues(ChainFailureQueryPolicyByID).Observe(
+				time.Since(startTime).Seconds())
+			metrics.GnfdChainCounter.WithLabelValues(ChainFailureTotal).Inc()
+			metrics.GnfdChainTime.WithLabelValues(ChainFailureTotal).Observe(
+				time.Since(startTime).Seconds())
+			return
+		}
+		metrics.GnfdChainCounter.WithLabelValues(ChainSuccessQueryPolicyByID).Inc()
+		metrics.GnfdChainTime.WithLabelValues(ChainSuccessQueryPolicyByID).Observe(
+			time.Since(startTime).Seconds())
+		metrics.GnfdChainCounter.WithLabelValues(ChainSuccessTotal).Inc()
+		metrics.GnfdChainTime.WithLabelValues(ChainSuccessTotal).Observe(
+			time.Since(startTime).Seconds())
+	}()
+
+	client := g.getCurrentClient().GnfdClient()
+	resp, err := client.QueryPolicyById(ctx, &storagetypes.QueryPolicyByIdRequest{
+		PolicyId: policyID,
+	})
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query policy", "policy_id", policyID, "error", err)
+		return nil, err
+	}
+	return resp.GetPolicy(), nil
 }
 
 // QueryBucketInfoAndObjectInfo returns bucket info and object info, if not found, return the corresponding error code

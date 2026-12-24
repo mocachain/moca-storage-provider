@@ -93,8 +93,36 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 		ExpirationTime:  util.ExpirationToUnix(policy.ExpirationTime),
 	}
 
+	statements, err := m.replaceStatements(ctx, p.PolicyID, policy.Statements)
+	if err != nil {
+		return nil, err
+	}
+	return append(database.OneStatement(m.db.SavePermissionToSQL(ctx, p)), statements...), nil
+}
+
+// SyncPolicy writes the principal and the statements that a policy has on the chain.
+func (m *Module) SyncPolicy(ctx context.Context, policyID common.Hash, policy *permissiontypes.Policy) (database.SQLStatements, error) {
+	principalValue, err := principalText(policy.Principal)
+	if err != nil {
+		return nil, err
+	}
+	statements, err := m.replaceStatements(ctx, policyID, policy.Statements)
+	if err != nil {
+		return nil, err
+	}
+	return append(m.db.ReplacePrincipalValueToSQL(ctx, &models.Permission{
+		PrincipalType:  int32(policy.Principal.Type),
+		PrincipalValue: principalValue,
+		ResourceType:   policy.ResourceType.String(),
+		ResourceID:     common.BigToHash(policy.ResourceId.BigInt()),
+		PolicyID:       policyID,
+	}), statements...), nil
+}
+
+// replaceStatements makes list the only statements of a policy.
+func (m *Module) replaceStatements(ctx context.Context, policyID common.Hash, list []*permissiontypes.Statement) (database.SQLStatements, error) {
 	statements := make([]*models.Statements, 0)
-	for _, statement := range policy.Statements {
+	for _, statement := range list {
 		actionValue := 0
 		for _, action := range statement.Actions {
 			value, ok := bsdb.ActionTypeMap[action]
@@ -104,7 +132,7 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 			actionValue |= 1 << value
 		}
 		s := &models.Statements{
-			PolicyID:       common.BigToHash(policy.PolicyId.BigInt()),
+			PolicyID:       policyID,
 			Effect:         statement.Effect.String(),
 			ActionValue:    actionValue,
 			ExpirationTime: util.ExpirationToUnix(statement.ExpirationTime),
@@ -118,10 +146,7 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 		statements = append(statements, s)
 	}
 
-	var res database.SQLStatements
-	res.Add(m.db.SavePermissionToSQL(ctx, p))
-	// the event has the whole new list
-	res.Add(m.db.DeleteStatementsToSQL(ctx, p.PolicyID))
+	res := database.OneStatement(m.db.DeleteStatementsToSQL(ctx, policyID))
 	if len(statements) != 0 {
 		res.Add(m.db.MultiSaveStatementToSQL(ctx, statements))
 	}
@@ -130,13 +155,17 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 }
 
 func (m *Module) handleDeletePolicy(ctx context.Context, block *tmctypes.ResultBlock, event *permissiontypes.EventDeletePolicy) database.SQLStatements {
-	policyIDHash := common.BigToHash(event.PolicyId.BigInt())
+	return m.RemovePolicy(ctx, common.BigToHash(event.PolicyId.BigInt()), block.Block.Time.Unix())
+}
+
+// RemovePolicy marks a policy and its statements as removed.
+func (m *Module) RemovePolicy(ctx context.Context, policyID common.Hash, updateTime int64) database.SQLStatements {
 	var res database.SQLStatements
 	res.Add(m.db.UpdatePermissionToSQL(ctx, &models.Permission{
-		PolicyID:        policyIDHash,
+		PolicyID:        policyID,
 		Removed:         true,
-		UpdateTimestamp: block.Block.Time.Unix(),
+		UpdateTimestamp: updateTime,
 	}))
-	res.Add(m.db.RemoveStatementsToSQL(ctx, policyIDHash))
+	res.Add(m.db.RemoveStatementsToSQL(ctx, policyID))
 	return res
 }

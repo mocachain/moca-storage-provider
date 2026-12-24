@@ -200,6 +200,9 @@ func (b *BlockSyncerModular) dataMigration(ctx context.Context) {
 	// update bucket size after the bucket_size column is added
 	b.syncBucketSize()
 	b.syncSlashPrefixTree()
+	if err := b.syncPolicyStatements(ctx); err != nil {
+		log.Errorw("failed to sync the policy statements, they are synced again at the next start", "error", err)
+	}
 }
 
 // serve start BlockSyncer rpc service
@@ -574,8 +577,9 @@ func newBackupBlockSyncerService(cfg *config.TomlConfig, mainDBIsMaster bool) (*
 	}
 
 	BackupService = &BlockSyncerModular{
-		config: backUpConfig,
-		name:   BlockSyncerModularBackupName,
+		config:  backUpConfig,
+		name:    BlockSyncerModularBackupName,
+		baseApp: MainService.baseApp,
 	}
 
 	if err = BackupService.initClient(nil); err != nil {
