@@ -215,126 +215,114 @@ func (gc *GCWorker) isRecovering(gvgID uint32, redundancyIndex int32) bool {
 }
 
 func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {
-	var (
-		err                error
-		waitingGCObjects   []*metadatatypes.Object
-		currentGCBlockID   uint64
-		currentGCObjectID  uint64
-		responseEndBlockID uint64
-		gcObjectNumber     int
-		tryAgainLater      bool
-		taskIsCanceled     bool
-		hasNoObject        bool
-		isSucceed          bool
-	)
-
-	reportProgress := func() bool {
-		reportErr := e.ReportTask(ctx, task)
-		log.CtxDebugw(ctx, "gc object task report progress", "task_info", task.Info(), "error", reportErr)
-		return errors.Is(reportErr, manager.ErrCanceledTask)
+	done, err := e.gcDeletedObjects(ctx, task)
+	if done {
+		task.SetCurrentBlockNumber(task.GetEndBlockNumber() + 1)
+	} else {
+		task.SetError(err)
 	}
+	reportErr := e.ReportTask(ctx, task)
+	log.CtxDebugw(ctx, "gc object task", "task_info", task.Info(), "done", done, "error", err, "report_error", reportErr)
+}
 
-	defer func() {
-		if err == nil && (isSucceed || hasNoObject) { // succeed
-			task.SetCurrentBlockNumber(task.GetEndBlockNumber() + 1)
-			reportProgress()
-		} else { // failed
-			task.SetError(err)
-			reportProgress()
-		}
-		log.CtxDebugw(ctx, "gc object task", "task_info", task.Info(), "is_succeed", isSucceed,
-			"response_end_block_id", responseEndBlockID, "waiting_gc_object_number", len(waitingGCObjects),
-			"has_gc_object_number", gcObjectNumber, "try_again_later", tryAgainLater,
-			"task_is_canceled", taskIsCanceled, "has_no_object", hasNoObject, "error", err)
-	}()
-
-	if waitingGCObjects, responseEndBlockID, err = e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
-		e.baseApp.OperatorAddress(), task.GetStartBlockNumber(), task.GetEndBlockNumber(), true); err != nil {
+// gcDeletedObjects deletes what the SP stores of the objects that were deleted in the block range of the task, and
+// reports the progress after each object. It returns whether the range is done.
+func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCObjectTask) (bool, error) {
+	objects, responseEndBlockID, err := e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
+		e.baseApp.OperatorAddress(), task.GetStartBlockNumber(), task.GetEndBlockNumber(), true)
+	if err != nil {
 		log.CtxErrorw(ctx, "failed to query deleted object list", "task_info", task.Info(), "error", err)
-		return
+		return false, err
 	}
 	if responseEndBlockID < task.GetStartBlockNumber() || responseEndBlockID < task.GetEndBlockNumber() {
-		tryAgainLater = true
 		log.CtxInfow(ctx, "metadata is not latest, try again later", "response_end_block_id",
 			responseEndBlockID, "task_info", task.Info())
-		return
-	}
-	if len(waitingGCObjects) == 0 {
-		log.Info("no waiting gc objects")
-		hasNoObject = true
-		return
+		return false, nil
 	}
 
-	// TODO get sp id from config
-	spId, err := e.getSPID()
-	if err != nil {
-		log.Errorw("failed to get sp id", "error", err)
-		return
-	}
-
-	for _, object := range waitingGCObjects {
-		currentGCBlockID = uint64(object.GetDeleteAt())
+	for _, object := range objects {
 		objectInfo := object.GetObjectInfo()
-		currentGCObjectID = objectInfo.Id.Uint64()
-		if currentGCBlockID < task.GetCurrentBlockNumber() {
+		deletedAt := uint64(object.GetDeleteAt())
+		if deletedAt < task.GetCurrentBlockNumber() {
 			log.Errorw("skip gc object", "object_info", objectInfo,
 				"task_current_gc_block_id", task.GetCurrentBlockNumber())
 			continue
 		}
-		if _, queryErr := e.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(currentGCObjectID)); queryErr == nil {
-			log.CtxInfow(ctx, "skip gc object that still exists on chain", "object_id", currentGCObjectID)
-			continue
-		} else if !strings.Contains(queryErr.Error(), "No such object") {
-			err = queryErr
-			log.CtxErrorw(ctx, "failed to confirm object deletion on chain", "object_id", currentGCObjectID, "error", queryErr)
-			return
-		}
-		segmentPieceKeyPrefix := fmt.Sprintf("s%d_", currentGCObjectID)
-		deletedSize, deleteErr := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, segmentPieceKeyPrefix)
-		log.CtxDebugw(ctx, "delete the primary sp pieces", "object_info", objectInfo,
-			"piece_key_prefix", segmentPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-		bucketInfo, err := e.baseApp.GfSpClient().GetBucketInfoByBucketName(ctx, objectInfo.BucketName)
-		if err != nil || bucketInfo == nil {
-			log.Errorw("failed to get bucket by bucket name", "bucket_name", objectInfo.BucketName, "error", err)
-			return
-		}
-		gvg, err := e.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.BucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
+		deleted, err := e.gcDeletedObject(ctx, objectInfo)
 		if err != nil {
-			log.Errorw("failed to get global virtual group", "error", err)
-			return
+			return false, err
 		}
-
-		var redundancyIndex int32 = -1
-		// since in GC the object will be completely deleted, simply find all pieces with the piece key prefix and remove them
-		ECPieceKeyPrefix := fmt.Sprintf("e%d_", currentGCObjectID)
-		if len(gvg.GetSecondarySpIds()) != 0 {
-			for rIdx, sspId := range gvg.GetSecondarySpIds() {
-				if spId == sspId {
-					redundancyIndex = int32(rIdx)
-					// ignore this delete api error, TODO: refine gc workflow by enrich metadata index.
-					deletedSize, deleteErr = e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, ECPieceKeyPrefix)
-					log.CtxDebugw(ctx, "delete the secondary sp pieces by prefix",
-						"object_info", objectInfo, "piece_key_prefix", ECPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-				}
-			}
-		} else {
-			log.CtxErrorw(ctx, "skip gc ec pieces because the secondary sp list is empty", "object_id", currentGCObjectID)
+		if !deleted {
+			continue
 		}
-
-		// ignore this delete api error, TODO: refine gc workflow by enrich metadata index
-		deleteErr = e.baseApp.GfSpDB().DeleteObjectIntegrity(objectInfo.Id.Uint64(), redundancyIndex)
-		log.CtxDebugw(ctx, "delete the object integrity meta", "object_info", objectInfo, "error", deleteErr)
-		task.SetCurrentBlockNumber(currentGCBlockID)
-		task.SetLastDeletedObjectId(currentGCObjectID)
+		task.SetCurrentBlockNumber(deletedAt)
+		task.SetLastDeletedObjectId(objectInfo.Id.Uint64())
 		metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
-		if taskIsCanceled = reportProgress(); taskIsCanceled {
+		if errors.Is(e.ReportTask(ctx, task), manager.ErrCanceledTask) {
 			log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
-			return
+			return false, nil
 		}
-		log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", currentGCBlockID)
-		gcObjectNumber++
+		log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", deletedAt)
 	}
-	isSucceed = true
+	return true, nil
+}
+
+// gcDeletedObject deletes the pieces and the integrity meta that the SP stores of an object, if the chain no longer
+// has the object. It returns whether it deleted them.
+func (e *ExecuteModular) gcDeletedObject(ctx context.Context, objectInfo *storagetypes.ObjectInfo) (bool, error) {
+	// TODO get sp id from config
+	spID, err := e.getSPID()
+	if err != nil {
+		log.Errorw("failed to get sp id", "error", err)
+		return false, err
+	}
+	objectID := objectInfo.Id.Uint64()
+	if _, err := e.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(objectID)); err == nil {
+		log.CtxInfow(ctx, "skip gc object that still exists on chain", "object_id", objectID)
+		return false, nil
+	} else if !strings.Contains(err.Error(), "No such object") {
+		log.CtxErrorw(ctx, "failed to confirm object deletion on chain", "object_id", objectID, "error", err)
+		return false, err
+	}
+	segmentPieceKeyPrefix := fmt.Sprintf("s%d_", objectID)
+	deletedSize, deleteErr := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, segmentPieceKeyPrefix)
+	log.CtxDebugw(ctx, "delete the primary sp pieces", "object_info", objectInfo,
+		"piece_key_prefix", segmentPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
+	bucketInfo, err := e.baseApp.GfSpClient().GetBucketInfoByBucketName(ctx, objectInfo.BucketName)
+	if err == nil && bucketInfo == nil {
+		err = errors.New("no such bucket in metadata")
+	}
+	if err != nil {
+		log.Errorw("failed to get bucket by bucket name", "bucket_name", objectInfo.BucketName, "error", err)
+		return false, err
+	}
+	gvg, err := e.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.BucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
+	if err != nil {
+		log.Errorw("failed to get global virtual group", "error", err)
+		return false, err
+	}
+
+	var redundancyIndex int32 = -1
+	// since in GC the object will be completely deleted, simply find all pieces with the piece key prefix and remove them
+	ECPieceKeyPrefix := fmt.Sprintf("e%d_", objectID)
+	if len(gvg.GetSecondarySpIds()) != 0 {
+		for rIdx, sspId := range gvg.GetSecondarySpIds() {
+			if spID == sspId {
+				redundancyIndex = int32(rIdx)
+				// ignore this delete api error, TODO: refine gc workflow by enrich metadata index.
+				deletedSize, deleteErr = e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, ECPieceKeyPrefix)
+				log.CtxDebugw(ctx, "delete the secondary sp pieces by prefix",
+					"object_info", objectInfo, "piece_key_prefix", ECPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
+			}
+		}
+	} else {
+		log.CtxErrorw(ctx, "skip gc ec pieces because the secondary sp list is empty", "object_id", objectID)
+	}
+
+	// ignore this delete api error, TODO: refine gc workflow by enrich metadata index
+	deleteErr = e.baseApp.GfSpDB().DeleteObjectIntegrity(objectID, redundancyIndex)
+	log.CtxDebugw(ctx, "delete the object integrity meta", "object_info", objectInfo, "error", deleteErr)
+	return true, nil
 }
 
 func (e *ExecuteModular) HandleGCZombiePieceTask(ctx context.Context, task coretask.GCZombiePieceTask) {
