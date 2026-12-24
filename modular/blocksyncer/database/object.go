@@ -63,6 +63,7 @@ func (db *DB) UpdateObjectToSQL(ctx context.Context, object *models.Object) (str
 }
 
 func (db *DB) UpdateObjectByBucketNameAndObjectNameToSQL(ctx context.Context, object *models.Object) (string, []interface{}) {
-	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(bsdb.GetObjectsTableName(object.BucketName)).Where("bucket_name = ? AND object_name =? AND removed=false", object.BucketName, object.ObjectName).Updates(object).Statement
+	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(bsdb.GetObjectsTableName(object.BucketName)).
+		Where("bucket_name = ? AND removed=false", object.BucketName).Where(bsdb.ExactName("object_name", object.ObjectName)).Updates(object).Statement
 	return stat.SQL.String(), stat.Vars
 }

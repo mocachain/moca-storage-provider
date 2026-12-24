@@ -174,7 +174,8 @@ func (b *BsDBImpl) GetObjectByName(objectName string, bucketName string, include
 
 	query := b.db.Table(GetObjectsTableName(bucketName)).
 		Select("*").
-		Where("object_name = ? and bucket_name = ? and removed = false", objectName, bucketName)
+		Where("bucket_name = ? and removed = false", bucketName).
+		Where(ExactName("object_name", objectName))
 	if !includePrivate {
 		query = query.Scopes(PublicReadOnlyFilter(bucketName))
 	}

@@ -48,12 +48,12 @@ func TestListObjectsByBucketName_OwnerQueryKeepsEveryObject(t *testing.T) {
 func TestGetObjectByName_PublicOnlyQueryFiltersVisibility(t *testing.T) {
 	s, mock := setupDB(t)
 
-	mock.ExpectQuery(fmt.Sprintf("SELECT * FROM `%s` WHERE (object_name = ? and bucket_name = ? and removed = false) "+
-		"AND (visibility = 'VISIBILITY_TYPE_PUBLIC_READ' or "+
+	mock.ExpectQuery(fmt.Sprintf("SELECT * FROM `%s` WHERE (bucket_name = ? and removed = false) "+
+		"AND (object_name = ? AND CAST(object_name AS BINARY) = ?) AND (visibility = 'VISIBILITY_TYPE_PUBLIC_READ' or "+
 		"(visibility = 'VISIBILITY_TYPE_INHERIT' and exists "+
 		"(select 1 from buckets where buckets.bucket_name = ? and buckets.visibility = 'VISIBILITY_TYPE_PUBLIC_READ'))) "+
 		"LIMIT ?", GetObjectsTableName(bucketName))).
-		WithArgs("photo.jpg", bucketName, bucketName, 1).
+		WithArgs(bucketName, "photo.jpg", "photo.jpg", bucketName, 1).
 		WillReturnRows(sqlmock.NewRows([]string{"object_name"}).AddRow("photo.jpg"))
 
 	object, err := s.GetObjectByName("photo.jpg", bucketName, false)
