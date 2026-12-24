@@ -2,9 +2,14 @@ package gater
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/assert"
@@ -20,7 +25,10 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/modular/executor"
+	"github.com/mocachain/moca-storage-provider/util"
+	"github.com/mocachain/moca/v2/sdk/keys"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
+	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
@@ -56,6 +64,8 @@ type peerChain struct {
 	// moves are the open migrations and swap outs that the index knows, indexErr is its answer if it is set
 	moves    []peerMove
 	indexErr error
+	// signer is the sp whose operator signs the requests that a handler gets
+	signer uint32
 }
 
 // peerMove is a bucket that migrates to an sp or, with bucket id 0, a gvg that sp 1 swaps out to an sp.
@@ -112,7 +122,12 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 			}
 			return nil, errors.New("swap in info not exist")
 		}).AnyTimes()
+	consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, operator string) (*sptypes.StorageProvider, error) {
+			return &sptypes.StorageProvider{Id: chain.signer, OperatorAddress: operator}, nil
+		}).AnyTimes()
 	g.baseApp.SetConsensus(consensusMock)
+	g.spCachePool = NewSPCachePool(consensusMock)
 
 	reads := &[]peerRead{}
 	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -401,6 +416,68 @@ func TestPeerPiece(t *testing.T) {
 				want = pieces[tt.slot]
 			}
 			assert.Equal(t, want, data)
+		})
+	}
+}
+
+// signPeerTask signs the task of a request with the operator key of an sp and returns the header value for it.
+func signPeerTask(t *testing.T, task interface {
+	GetSignBytes() []byte
+	SetSignature([]byte)
+},
+) string {
+	km, err := keys.NewPrivateKeyManager(util.RandHexKey())
+	require.NoError(t, err)
+	signature, err := km.Sign(task.GetSignBytes())
+	require.NoError(t, err)
+	task.SetSignature(signature)
+	msg, err := json.Marshal(task)
+	require.NoError(t, err)
+	return hex.EncodeToString(msg)
+}
+
+// TestPeerPiece_RecoveryHandler sends recovery requests of the secondary sp 3 to the primary sp 1.
+func TestPeerPiece_RecoveryHandler(t *testing.T) {
+	cases := []struct {
+		name       string
+		named      func(o *storagetypes.ObjectInfo)
+		signer     uint32
+		wantStatus int
+		wantBody   string
+		wantReads  []peerRead
+	}{
+		{name: "the sp of the slot gets the piece of the object on chain", signer: 3,
+			wantStatus: http.StatusOK, wantBody: string(peerSegment),
+			wantReads: []peerRead{{key: "s7_s0_v2", offset: 4, length: 4, version: 2, priority: recoveryReadPriority}}},
+		{name: "a request that names another object id is refused", signer: 3,
+			named:      func(o *storagetypes.ObjectInfo) { o.Id = sdkmath.NewUint(99) },
+			wantStatus: http.StatusNotAcceptable, wantBody: ErrObjectChanged.GetDescription()},
+		{name: "a request that names another version is refused", signer: 3,
+			named:      func(o *storagetypes.ObjectInfo) { o.Version = 1 },
+			wantStatus: http.StatusNotAcceptable, wantBody: ErrObjectChanged.GetDescription()},
+		{name: "an sp of another slot is refused", signer: 4,
+			wantStatus: int(ErrRecoverySP.GetHttpStatusCode()), wantBody: ErrRecoverySP.GetDescription()},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := newPeerChain(peerGVGPrimary)
+			chain.signer = tt.signer
+			g, reads := setupPeer(t, chain)
+			named := *chain.object
+			if tt.named != nil {
+				tt.named(&named)
+			}
+			task := &gfsptask.GfSpRecoverPieceTask{
+				Task: &gfsptask.GfSpTask{UpdateTime: time.Now().Unix()}, ObjectInfo: &named, EcIdx: 1,
+			}
+			req := httptest.NewRequest(http.MethodGet, scheme+testDomain+RecoverObjectPiecePath, nil)
+			req.Header.Set(GnfdRecoveryMsgHeader, signPeerTask(t, task))
+			w := httptest.NewRecorder()
+			mockGetRecoverDataHandlerRoute(t, g).ServeHTTP(w, req)
+
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Contains(t, w.Body.String(), tt.wantBody)
+			assert.Equal(t, tt.wantReads, append([]peerRead(nil), *reads...))
 		})
 	}
 }

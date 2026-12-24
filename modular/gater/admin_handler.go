@@ -12,17 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/s3"
 	sdktypes "github.com/cosmos/cosmos-sdk/types"
 	commonhash "github.com/mocachain/moca-common/go/hash"
-	"github.com/mocachain/moca-common/go/redundancy"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	modelgateway "github.com/mocachain/moca-storage-provider/model/gateway"
-	"github.com/mocachain/moca-storage-provider/modular/downloader"
-	"github.com/mocachain/moca-storage-provider/modular/executor"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/util"
@@ -848,63 +844,15 @@ func (g *GateModular) getRecoverDataHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// handle request from primary SP to recovery segment {
-	objectInfo := recoveryTask.GetObjectInfo()
-	if objectInfo == nil {
-		log.CtxErrorw(reqCtx.Context(), "recovery task params error")
-		err = ErrInvalidHeader
-		return
-	}
-
-	if objectInfo.RedundancyType != storagetypes.REDUNDANCY_EC_TYPE {
-		log.CtxErrorw(reqCtx.Context(), "recovery redundancy type only support EC")
-		err = ErrRecoveryRedundancyType
-		return
-	}
-
-	chainObjectInfo, bucketInfo, params, err := g.getObjectChainMeta(reqCtx.Context(), objectInfo.ObjectName, objectInfo.BucketName)
+	caller, err := g.spCachePool.QuerySPByAddress(signatureAddr.String())
 	if err != nil {
-		err = ErrInvalidHeader
+		log.CtxErrorw(reqCtx.Context(), "failed to query the sp of the recovery task", "address", signatureAddr.String(), "error", err)
+		err = ErrRecoverySP
 		return
 	}
-
-	if chainObjectInfo.ObjectStatus != storagetypes.OBJECT_STATUS_SEALED {
-		err = ErrNotSealedState
-		return
-	}
-
-	redundancyIdx := recoveryTask.EcIdx
-	maxRedundancyIndex := int32(params.GetRedundantParityChunkNum()+params.GetRedundantDataChunkNum()) - 1
-	if redundancyIdx < int32(RecoveryMinEcIndex) || redundancyIdx > maxRedundancyIndex {
-		err = executor.ErrRecoveryPieceIndex
-		return
-	}
-
-	var pieceData []byte
-
-	spID, err := g.getSPID()
+	pieceData, err := g.peerRecoveryPiece(reqCtx.Context(), caller.GetId(), &recoveryTask)
 	if err != nil {
-		err = ErrConsensusWithDetail("failed to getSPID, operator_address: " + g.baseApp.OperatorAddress() + ", error: " + err.Error())
 		return
-	}
-	bucketSPID, err := util.GetBucketPrimarySPID(reqCtx.Context(), g.baseApp.Consensus(), bucketInfo)
-	if err != nil {
-		err = ErrConsensusWithDetail("failed to getBucketPrimarySPID, bucket_name: " + bucketInfo.GetBucketName() + ", error: " + err.Error())
-		return
-	}
-
-	if redundancyIdx >= 0 && spID == bucketSPID {
-		// get segment piece data from primary SP
-		pieceData, err = g.getRecoverSegment(reqCtx.Context(), chainObjectInfo, bucketInfo, recoveryTask, params, signatureAddr)
-		if err != nil {
-			return
-		}
-	} else {
-		// get EC piece data from secondary SP
-		pieceData, err = g.getRecoverPiece(reqCtx.Context(), chainObjectInfo, bucketInfo, recoveryTask, params, signatureAddr)
-		if err != nil {
-			return
-		}
 	}
 
 	_, err = w.Write(pieceData)
@@ -914,248 +862,4 @@ func (g *GateModular) getRecoverDataHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	log.CtxDebugw(reqCtx.Context(), "succeed to get one ec piece data")
-}
-
-// getRecoverPiece get EC piece data from handler and return
-func (g *GateModular) getRecoverPiece(ctx context.Context, objectInfo *storagetypes.ObjectInfo, bucketInfo *storagetypes.BucketInfo,
-	recoveryTask gfsptask.GfSpRecoverPieceTask, params *storagetypes.Params, signatureAddr sdktypes.AccAddress,
-) ([]byte, error) {
-	var err error
-
-	bucketSPID, err := util.GetBucketPrimarySPID(ctx, g.baseApp.Consensus(), bucketInfo)
-	if err != nil {
-		return nil, err
-	}
-	primarySp, err := g.baseApp.Consensus().QuerySPByID(ctx, bucketSPID)
-	if err != nil {
-		return nil, err
-	}
-
-	// the primary sp of the object should be consistent with task signature
-	gvg, err := g.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
-	if err != nil {
-		return nil, err
-	}
-
-	sspAddress := make([]string, 0)
-	for _, sspID := range gvg.SecondarySpIds {
-		sp, queryErr := g.baseApp.Consensus().QuerySPByID(ctx, sspID)
-		if queryErr != nil {
-			return nil, queryErr
-		}
-		sspAddress = append(sspAddress, sp.OperatorAddress)
-	}
-
-	var (
-		isSuccessorPrimary   bool
-		isSuccessorSecondary bool
-		successorSP          *sptypes.StorageProvider
-		swapInInfo           *virtualgrouptypes.SwapInInfo
-	)
-	if recoveryTask.GetBySuccessorSp() {
-		swapInInfo, err = g.baseApp.Consensus().QuerySwapInInfo(ctx, gvg.FamilyId, virtualgrouptypes.NoSpecifiedGVGId)
-		if err == nil {
-			successorSP, err = g.baseApp.Consensus().QuerySPByID(ctx, swapInInfo.SuccessorSpId)
-			if err != nil {
-				return nil, ErrConsensusWithDetail("failed to query sp, SuccessorSpId: " + fmt.Sprint(swapInInfo.SuccessorSpId) + ", err: " + err.Error())
-			}
-			if primarySp.Id == swapInInfo.TargetSpId && successorSP.OperatorAddress == signatureAddr.String() {
-				isSuccessorPrimary = true
-			}
-		} else {
-			swapInInfo, err = g.baseApp.Consensus().QuerySwapInInfo(ctx, virtualgrouptypes.NoSpecifiedFamilyID, gvg.Id)
-			if err != nil {
-				return nil, ErrConsensusWithDetail("failed to query swapInInfo, gvg_id: " + fmt.Sprint(gvg.Id) + ", err: " + err.Error())
-			}
-			successorSP, err = g.baseApp.Consensus().QuerySPByID(ctx, swapInInfo.SuccessorSpId)
-			if err != nil {
-				return nil, ErrConsensusWithDetail("failed to query sp, SuccessorSpId: " + fmt.Sprint(swapInInfo.SuccessorSpId) + ", err: " + err.Error())
-			}
-			for _, sspID := range gvg.SecondarySpIds {
-				if sspID == swapInInfo.TargetSpId && successorSP.OperatorAddress == signatureAddr.String() {
-					isSuccessorSecondary = true
-					break
-				}
-			}
-		}
-	}
-
-	// if myself is secondary, the sender of the request can be both of the primary SP or the secondary SP of the gvg
-	if primarySp.OperatorAddress != signatureAddr.String() && !isSuccessorPrimary && !isSuccessorSecondary {
-		log.CtxDebug(ctx, "recovery request not come from primary sp", "secondary sp", signatureAddr.String())
-		// judge if the sender is not one of the secondary SP
-		isRequestFromSecondary := false
-		var taskECIndex int32
-		for idx, sspAddr := range sspAddress {
-			if sspAddr == signatureAddr.String() {
-				isRequestFromSecondary = true
-				taskECIndex = int32(idx)
-			}
-		}
-		if !isRequestFromSecondary || (isRequestFromSecondary && taskECIndex != recoveryTask.GetEcIdx()) {
-			log.CtxErrorw(ctx, "recovery request not come from the correct secondary sp")
-			err = ErrRecoverySP
-			return nil, err
-		}
-	}
-
-	isOneOfSecondary := false
-	var ECIndex int
-	for idx, spAddr := range sspAddress {
-		if spAddr == g.baseApp.OperatorAddress() {
-			isOneOfSecondary = true
-			ECIndex = idx
-			break
-		}
-	}
-
-	// if the handler SP is not one of the secondary SP of the task object, return err
-	if !isOneOfSecondary {
-		return nil, ErrRecoverySP
-	}
-
-	ECPieceSize := g.baseApp.PieceOp().ECPieceSize(objectInfo.PayloadSize, recoveryTask.GetSegmentIdx(),
-		params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
-	ECPieceKey := g.baseApp.PieceOp().ECPieceKey(recoveryTask.GetObjectInfo().Id.Uint64(), recoveryTask.GetSegmentIdx(), uint32(ECIndex), objectInfo.GetVersion())
-
-	pieceTask := &gfsptask.GfSpDownloadPieceTask{}
-	// no need to check quota when recovering primary SP segment data
-	pieceTask.InitDownloadPieceTask(objectInfo, bucketInfo, params, g.baseApp.TaskPriority(pieceTask),
-		false, primarySp.OperatorAddress, uint64(ECPieceSize), ECPieceKey, 0, uint64(ECPieceSize),
-		g.baseApp.TaskTimeout(pieceTask, uint64(pieceTask.GetSize())), g.baseApp.TaskMaxRetry(pieceTask))
-
-	pieceData, err := g.baseApp.GfSpClient().GetPiece(ctx, pieceTask)
-	if err != nil {
-		log.CtxErrorw(ctx, "failed to download piece", "error", err)
-		pieceStoreErrDetail := "failed to download piece, error: " + err.Error()
-		if isErrNoSuchKey(err) {
-			return nil, downloader.ErrPieceStoreNoSuchKeyWithDetail(pieceStoreErrDetail)
-		} else {
-			return nil, downloader.ErrPieceStoreWithDetail(pieceStoreErrDetail)
-		}
-	}
-
-	return pieceData, nil
-}
-
-// getRecoverSegment get segment piece data from handler and return the EC piece data based on recovery task info
-func (g *GateModular) getRecoverSegment(ctx context.Context, objectInfo *storagetypes.ObjectInfo, bucketInfo *storagetypes.BucketInfo,
-	recoveryTask gfsptask.GfSpRecoverPieceTask, params *storagetypes.Params, signatureAddr sdktypes.AccAddress,
-) ([]byte, error) {
-	ECPieceSize := g.baseApp.PieceOp().ECPieceSize(objectInfo.PayloadSize, recoveryTask.GetSegmentIdx(),
-		params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
-
-	// if the handler is not the primary SP of the object, return error
-	spID, err := g.getSPID()
-	if err != nil {
-		return nil, ErrConsensusWithDetail("failed to getSPID , object_name: " + objectInfo.GetObjectName() + "bucket_name:" + bucketInfo.GetBucketName() + ", error: " + err.Error())
-	}
-	bucketSPID, err := util.GetBucketPrimarySPID(ctx, g.baseApp.Consensus(), bucketInfo)
-	if err != nil {
-		return nil, ErrConsensusWithDetail("GetBucketPrimarySPID, bucket_name: " + bucketInfo.GetBucketName() + ",  error: " + err.Error())
-	}
-
-	if bucketSPID != spID {
-		log.CtxErrorw(ctx, "it is not the right the primary SP to handle secondary SP recovery", "actual_sp_id", spID,
-			"expected_sp_id", bucketSPID)
-		return nil, ErrRecoverySP
-	}
-	gvg, err := g.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
-	if err != nil {
-		return nil, ErrRecoverySP
-	}
-	// if the sender is not one of the secondarySp or the successor of the exiting secondary SP, return err
-	isOneOfSecondary := false
-	isSuccessor := false
-	var (
-		ECIndex     int32
-		swapInInfo  *virtualgrouptypes.SwapInInfo
-		successorSP *sptypes.StorageProvider
-	)
-	if recoveryTask.GetBySuccessorSp() {
-		swapInInfo, err = g.baseApp.Consensus().QuerySwapInInfo(ctx, 0, gvg.Id)
-		if err != nil {
-			return nil, ErrConsensusWithDetail("failed to query swapInInfo, gvg_id: " + fmt.Sprint(gvg.Id) + ", err: " + err.Error())
-		}
-		successorSP, err = g.baseApp.Consensus().QuerySPByID(ctx, swapInInfo.SuccessorSpId)
-		if err != nil {
-			return nil, ErrConsensusWithDetail("failed to query sp, swapInInfo.SuccessorSpId: " + fmt.Sprint(swapInInfo.SuccessorSpId) + ", err: " + err.Error())
-		}
-	}
-
-	for idx, sspId := range gvg.GetSecondarySpIds() {
-		ssp, err := g.baseApp.Consensus().QuerySPByID(ctx, sspId)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to query SP by ID", "sp_id", sspId, "error", err)
-			return nil, ErrConsensusWithDetail("failed to querySPByID, sp_id : " + fmt.Sprint(sspId) + ", error: " + err.Error())
-		}
-
-		if ssp.OperatorAddress == signatureAddr.String() {
-			isOneOfSecondary = true
-			ECIndex = int32(idx)
-		} else if recoveryTask.GetBySuccessorSp() && ssp.Id == swapInInfo.TargetSpId && successorSP.OperatorAddress == signatureAddr.String() {
-			isSuccessor = true
-			ECIndex = int32(idx)
-		}
-	}
-	redundancyIdx := recoveryTask.EcIdx
-	if (!isOneOfSecondary && !isSuccessor) || ECIndex != recoveryTask.EcIdx {
-		log.CtxErrorw(ctx, "failed to recover", "is_one_of_secondary", isOneOfSecondary, "EC_index", recoveryTask.EcIdx, "is_successor", isSuccessor)
-		return nil, ErrRecoverySP
-	}
-	pieceTask := &gfsptask.GfSpDownloadPieceTask{}
-	segmentPieceKey := g.baseApp.PieceOp().SegmentPieceKey(recoveryTask.GetObjectInfo().Id.Uint64(), recoveryTask.GetSegmentIdx(), recoveryTask.GetObjectInfo().GetVersion())
-
-	// if recovery data chunk, just download the data part of segment in primarySP
-	// no need to check quota when recovering primary SP or secondary SP data
-	bucketPrimarySp, err := g.baseApp.Consensus().QuerySPByID(ctx, bucketSPID)
-	if err != nil {
-		log.CtxErrorw(ctx, "failed query SP by ID", "sp_id", bucketSPID, "error", err)
-		return nil, err
-	}
-	if redundancyIdx < int32(params.GetRedundantDataChunkNum())-1 {
-		pieceOffset := int64(redundancyIdx) * ECPieceSize
-
-		pieceTask.InitDownloadPieceTask(objectInfo, bucketInfo, params, g.baseApp.TaskPriority(pieceTask),
-			false, bucketPrimarySp.OperatorAddress, uint64(ECPieceSize), segmentPieceKey, uint64(pieceOffset), uint64(ECPieceSize),
-			g.baseApp.TaskTimeout(pieceTask, uint64(pieceTask.GetSize())), g.baseApp.TaskMaxRetry(pieceTask))
-
-		pieceData, err := g.baseApp.GfSpClient().GetPiece(ctx, pieceTask)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to download piece", "error", err)
-			pieceStoreErrDetail := "failed to download piece, error: " + err.Error()
-			if isErrNoSuchKey(err) {
-				return nil, downloader.ErrPieceStoreNoSuchKeyWithDetail(pieceStoreErrDetail)
-			} else {
-				return nil, downloader.ErrPieceStoreWithDetail(pieceStoreErrDetail)
-			}
-		}
-		return pieceData, nil
-	}
-
-	// if recovery parity chunk, need to download the total segment and ec encode it
-	segmentPieceSize := g.baseApp.PieceOp().SegmentPieceSize(objectInfo.PayloadSize, recoveryTask.GetSegmentIdx(), params.GetMaxSegmentSize())
-	pieceTask.InitDownloadPieceTask(objectInfo, bucketInfo, params, g.baseApp.TaskPriority(pieceTask),
-		false, bucketPrimarySp.OperatorAddress, uint64(ECPieceSize), segmentPieceKey, 0, uint64(segmentPieceSize),
-		g.baseApp.TaskTimeout(pieceTask, uint64(pieceTask.GetSize())), g.baseApp.TaskMaxRetry(pieceTask))
-
-	segmentData, err := g.baseApp.GfSpClient().GetPiece(ctx, pieceTask)
-	if err != nil {
-		log.CtxErrorw(ctx, "failed to download piece", "error", err)
-		return nil, executor.ErrPieceStoreWithDetail("failed to download piece, error: " + err.Error())
-	}
-
-	ecData, err := redundancy.EncodeRawSegment(segmentData, int(params.GetRedundantDataChunkNum()),
-		int(params.GetRedundantParityChunkNum()))
-	if err != nil {
-		log.CtxErrorw(ctx, "failed to ec encode data when recovering secondary SP", "error", err)
-		return nil, err
-	}
-
-	return ecData[redundancyIdx], nil
-}
-
-func isErrNoSuchKey(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, s3.ErrCodeNoSuchKey)
 }
