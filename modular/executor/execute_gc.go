@@ -225,44 +225,40 @@ func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.G
 	log.CtxDebugw(ctx, "gc object task", "task_info", task.Info(), "done", done, "error", err, "report_error", reportErr)
 }
 
-// gcDeletedObjects deletes what the SP stores of the objects that were deleted in the block range of the task, and
-// reports the progress after each object. It returns whether the range is done.
+// gcDeletedObjects deletes what the SP stores of the objects that were deleted in the block range of the task. The
+// metadata lists them in parts and returns the block that each part ends with. The current block of the task is the
+// block that the list starts with if the task runs again. It returns whether the range is done.
 func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCObjectTask) (bool, error) {
-	objects, responseEndBlockID, err := e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
-		e.baseApp.OperatorAddress(), task.GetStartBlockNumber(), task.GetEndBlockNumber(), true)
-	if err != nil {
-		log.CtxErrorw(ctx, "failed to query deleted object list", "task_info", task.Info(), "error", err)
-		return false, err
-	}
-	if responseEndBlockID < task.GetStartBlockNumber() || responseEndBlockID < task.GetEndBlockNumber() {
-		log.CtxInfow(ctx, "metadata is not latest, try again later", "response_end_block_id",
-			responseEndBlockID, "task_info", task.Info())
-		return false, nil
-	}
-
-	for _, object := range objects {
-		objectInfo := object.GetObjectInfo()
-		deletedAt := uint64(object.GetDeleteAt())
-		if deletedAt < task.GetCurrentBlockNumber() {
-			log.Errorw("skip gc object", "object_info", objectInfo,
-				"task_current_gc_block_id", task.GetCurrentBlockNumber())
-			continue
-		}
-		deleted, err := e.gcDeletedObject(ctx, objectInfo)
+	for start := max(task.GetStartBlockNumber(), task.GetCurrentBlockNumber()); start <= task.GetEndBlockNumber(); {
+		objects, listedBlock, err := e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
+			e.baseApp.OperatorAddress(), start, task.GetEndBlockNumber(), true)
 		if err != nil {
+			log.CtxErrorw(ctx, "failed to query deleted object list", "task_info", task.Info(), "error", err)
 			return false, err
 		}
-		if !deleted {
-			continue
-		}
-		task.SetCurrentBlockNumber(deletedAt)
-		task.SetLastDeletedObjectId(objectInfo.Id.Uint64())
-		metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
-		if errors.Is(e.ReportTask(ctx, task), manager.ErrCanceledTask) {
-			log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
+		if listedBlock < start {
+			log.CtxInfow(ctx, "metadata is not latest, try again later", "listed_block", listedBlock, "task_info", task.Info())
 			return false, nil
 		}
-		log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", deletedAt)
+		for _, object := range objects {
+			objectInfo := object.GetObjectInfo()
+			deleted, err := e.gcDeletedObject(ctx, objectInfo)
+			if err != nil {
+				return false, err
+			}
+			if !deleted {
+				continue
+			}
+			task.SetCurrentBlockNumber(uint64(object.GetUpdateAt()))
+			metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
+			if errors.Is(e.ReportTask(ctx, task), manager.ErrCanceledTask) {
+				log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
+				return false, nil
+			}
+			log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", object.GetUpdateAt())
+		}
+		start = listedBlock + 1
+		task.SetCurrentBlockNumber(start)
 	}
 	return true, nil
 }

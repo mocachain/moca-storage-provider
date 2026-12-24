@@ -674,6 +674,7 @@ func TestExecuteModular_HandleGCObjectTask(t *testing.T) {
 			task: &gfsptask.GfSpGCObjectTask{
 				Task:             &gfsptask.GfSpTask{},
 				StartBlockNumber: 1,
+				EndBlockNumber:   2,
 			},
 			fn: func() *ExecuteModular {
 				e := setup(t)
