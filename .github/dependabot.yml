@@ -35,6 +35,7 @@ updates:
     go-modules:
       patterns:
       - "*"
-  # needs its own pull request, it brings many new modules
+  # go-libp2p needs its own pull request, it brings many new modules; go-multiaddr moves with it
   ignore:
   - dependency-name: "github.com/libp2p/go-libp2p"
+  - dependency-name: "github.com/multiformats/go-multiaddr"
