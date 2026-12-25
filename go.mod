@@ -33,7 +33,7 @@ require (
 	github.com/mocachain/moca/v2 v2.0.0-rc8
 	github.com/multiformats/go-multiaddr v0.12.3
 	github.com/pelletier/go-toml/v2 v2.2.4
-	github.com/pkg/sftp v1.13.6
+	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.23.2
 	github.com/shopspring/decimal v1.4.0
 	github.com/spaolacci/murmur3 v1.1.0
