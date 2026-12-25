@@ -18,7 +18,7 @@ jobs:
     name: BlockSyncer E2E
     strategy:
       matrix:
-        go-version: [ 1.26.11 ]
+        go-version: [ 1.26.12 ]
         os: [ ubuntu-26.04 ]
     runs-on: ubuntu-26.04
     env:

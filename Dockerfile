@@ -1,4 +1,4 @@
-FROM golang:1.26.11-trixie AS builder
+FROM golang:1.26.12-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045 AS builder
 
 ENV CGO_CFLAGS="-O -D__BLST_PORTABLE__"
 ENV CGO_CFLAGS_ALLOW="-O -D__BLST_PORTABLE__"
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod tidy && make build
 
 
-FROM golang:1.26.11-trixie
+FROM golang:1.26.12-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045
 
 WORKDIR /app
 
