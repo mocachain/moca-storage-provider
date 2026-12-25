@@ -13,6 +13,7 @@ import (
 	"github.com/forbole/juno/v4/models"
 
 	blockcommon "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/common"
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
@@ -212,9 +213,8 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 				UpdateAt:   block.Block.Height,
 				UpdateTime: block.Block.Time.UTC().Unix(),
 				Removed:    false,
-			}
-			if memberToAdd.ExpirationTime != nil {
-				groupItem.ExpirationTime = memberToAdd.ExpirationTime.Unix()
+
+				ExpirationTime: util.ExpirationToUnix(memberToAdd.ExpirationTime),
 			}
 			membersToAddList = append(membersToAddList, groupItem)
 		}
@@ -256,12 +256,8 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.ResultBlock, renewGroupMember *storagetypes.EventRenewGroupMember) map[string][]interface{} {
 	res := map[string][]interface{}{}
 	for _, e := range renewGroupMember.Members {
-		expirationTime := int64(0)
-		if e.ExpirationTime != nil {
-			expirationTime = e.ExpirationTime.Unix()
-		}
 		k := "Update `groups` set expiration_time = ?, update_at = ?, update_time = ? where account_id = ? and group_id = ?"
-		v := []interface{}{expirationTime, block.Block.Height, block.Block.Time.UTC().Unix(), common.HexToAddress(e.Member), common.BigToHash(renewGroupMember.GroupId.BigInt())}
+		v := []interface{}{util.ExpirationToUnix(e.ExpirationTime), block.Block.Height, block.Block.Time.UTC().Unix(), common.HexToAddress(e.Member), common.BigToHash(renewGroupMember.GroupId.BigInt())}
 		res[k] = v
 	}
 
