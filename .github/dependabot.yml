@@ -1,0 +1,40 @@
+version: 2
+updates:
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+  groups:
+    github-actions:
+      patterns:
+      - "*"
+- package-ecosystem: docker
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+  # patch updates of the Go image only
+  ignore:
+  - dependency-name: "golang"
+    update-types: ["version-update:semver-minor"]
+- package-ecosystem: gomod
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+  # direct modules, and golang.org/x, which is indirect only
+  allow:
+  - dependency-type: direct
+  - dependency-name: "golang.org/x/*"
+    dependency-type: indirect
+  groups:
+    go-modules:
+      patterns:
+      - "*"
+  # needs its own pull request, it brings many new modules
+  ignore:
+  - dependency-name: "github.com/libp2p/go-libp2p"
