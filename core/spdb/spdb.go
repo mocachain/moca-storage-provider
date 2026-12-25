@@ -125,6 +125,19 @@ type SignatureDB interface {
 	// ListShadowIntegrityMeta lists the shadow integrity metas that follow the object id and redundancy index, in
 	// that order and with the default limit.
 	ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error)
+	// PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of
+	// the object, and records the version before it as an old version. Without a shadow integrity meta info of the
+	// version it does nothing.
+	PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
+
+	/*
+	  An old version is a version of an object that a sealed update replaced, and whose pieces the SP still stores.
+	*/
+	// ListOldVersion lists the old versions that follow the id and were replaced at the time or earlier, in the
+	// order of their ids and up to the limit.
+	ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error)
+	// DeleteOldVersion deletes the record of an old version.
+	DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error
 
 	/*
 	  Pending integrity is the integrity of an upload that is not sealed yet. It is the ShadowObjectIntegrity for an

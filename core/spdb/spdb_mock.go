@@ -286,6 +286,20 @@ func (mr *MockSPDBMockRecorder) DeleteObjectIntegrity(objectID, redundancyIndex 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteObjectIntegrity), objectID, redundancyIndex)
 }
 
+// DeleteOldVersion mocks base method.
+func (m *MockSPDB) DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteOldVersion indicates an expected call of DeleteOldVersion.
+func (mr *MockSPDBMockRecorder) DeleteOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteOldVersion", reflect.TypeOf((*MockSPDB)(nil).DeleteOldVersion), objectID, redundancyIndex, version)
+}
+
 // DeleteRecoverFailedObject mocks base method.
 func (m *MockSPDB) DeleteRecoverFailedObject(objectID uint64) error {
 	m.ctrl.T.Helper()
@@ -1104,6 +1118,21 @@ func (mr *MockSPDBMockRecorder) ListMigrateGVGUnitsByBucketID(bucketID any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateGVGUnitsByBucketID", reflect.TypeOf((*MockSPDB)(nil).ListMigrateGVGUnitsByBucketID), bucketID)
 }
 
+// ListOldVersion mocks base method.
+func (m *MockSPDB) ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListOldVersion", afterID, replacedAt, limit)
+	ret0, _ := ret[0].([]*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListOldVersion indicates an expected call of ListOldVersion.
+func (mr *MockSPDBMockRecorder) ListOldVersion(afterID, replacedAt, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListOldVersion", reflect.TypeOf((*MockSPDB)(nil).ListOldVersion), afterID, replacedAt, limit)
+}
+
 // ListReplicatePieceChecksumByObjectIDRange mocks base method.
 func (m *MockSPDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID int64) ([]*GCPieceMeta, error) {
 	m.ctrl.T.Helper()
@@ -1132,6 +1161,20 @@ func (m *MockSPDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancy
 func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
+}
+
+// PromoteShadowObjectIntegrity mocks base method.
+func (m *MockSPDB) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PromoteShadowObjectIntegrity", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PromoteShadowObjectIntegrity indicates an expected call of PromoteShadowObjectIntegrity.
+func (mr *MockSPDBMockRecorder) PromoteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PromoteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).PromoteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // QueryBucketMigrateSubscribeProgress mocks base method.
@@ -2030,6 +2073,20 @@ func (mr *MockSignatureDBMockRecorder) DeleteObjectIntegrity(objectID, redundanc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteObjectIntegrity), objectID, redundancyIndex)
 }
 
+// DeleteOldVersion mocks base method.
+func (m *MockSignatureDB) DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteOldVersion indicates an expected call of DeleteOldVersion.
+func (mr *MockSignatureDBMockRecorder) DeleteOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).DeleteOldVersion), objectID, redundancyIndex, version)
+}
+
 // DeleteReplicatePieceChecksum mocks base method.
 func (m *MockSignatureDB) DeleteReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) error {
 	m.ctrl.T.Helper()
@@ -2206,6 +2263,21 @@ func (mr *MockSignatureDBMockRecorder) ListIntegrityMetaByObjectIDRange(startObj
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListIntegrityMetaByObjectIDRange", reflect.TypeOf((*MockSignatureDB)(nil).ListIntegrityMetaByObjectIDRange), startObjectID, endObjectID, includePrivate)
 }
 
+// ListOldVersion mocks base method.
+func (m *MockSignatureDB) ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListOldVersion", afterID, replacedAt, limit)
+	ret0, _ := ret[0].([]*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListOldVersion indicates an expected call of ListOldVersion.
+func (mr *MockSignatureDBMockRecorder) ListOldVersion(afterID, replacedAt, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).ListOldVersion), afterID, replacedAt, limit)
+}
+
 // ListReplicatePieceChecksumByObjectIDRange mocks base method.
 func (m *MockSignatureDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID int64) ([]*GCPieceMeta, error) {
 	m.ctrl.T.Helper()
@@ -2234,6 +2306,20 @@ func (m *MockSignatureDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRed
 func (mr *MockSignatureDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
+}
+
+// PromoteShadowObjectIntegrity mocks base method.
+func (m *MockSignatureDB) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PromoteShadowObjectIntegrity", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PromoteShadowObjectIntegrity indicates an expected call of PromoteShadowObjectIntegrity.
+func (mr *MockSignatureDBMockRecorder) PromoteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PromoteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).PromoteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // SetObjectIntegrity mocks base method.

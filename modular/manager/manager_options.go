@@ -77,6 +77,8 @@ const (
 	DefaultGlobalGCMetaTimeInterval int = 10 * 60
 	//	DefaultGlobalGCStaleVersionObjectInterval int = 10 * 60
 	DefaultGlobalGCStaleVersionObjectInterval = 1 * 60
+	// DefaultGCStaleVersionKeepTime defines the default seconds for which the pieces of an old version are kept.
+	DefaultGCStaleVersionKeepTime = 60 * 60
 	// DefaultGlobalSyncConsensusInfoInterval defines the default interval for sync the sp
 	// info list to sp db.
 	DefaultGlobalSyncConsensusInfoInterval uint64 = 600
@@ -210,6 +212,9 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 	if cfg.GC.GCStaleVersionTimeInterval == 0 {
 		cfg.GC.GCStaleVersionTimeInterval = DefaultGlobalGCStaleVersionObjectInterval
 	}
+	if cfg.GC.GCStaleVersionKeepTime == 0 {
+		cfg.GC.GCStaleVersionKeepTime = DefaultGCStaleVersionKeepTime
+	}
 	if cfg.Parallel.GlobalSyncConsensusInfoInterval == 0 {
 		cfg.Parallel.GlobalSyncConsensusInfoInterval = DefaultGlobalSyncConsensusInfoInterval
 	}
@@ -252,6 +257,7 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 	manager.gcMetaTimeInterval = cfg.GC.GCMetaTimeInterval
 	manager.gcStaleVersionObjectEnabled = cfg.GC.EnableGCStaleVersionObject
 	manager.gcStaleVersionObjectTimeInterval = cfg.GC.GCStaleVersionTimeInterval
+	manager.gcStaleVersionKeepTime = cfg.GC.GCStaleVersionKeepTime
 	manager.gcExpiredOffChainAuthKeysEnabled = cfg.GC.EnableGCExpiredOffChainAuthKeys
 	manager.gcExpiredOffChainAuthKeysTimeInterval = cfg.GC.GCExpiredOffChainAuthKeysTimeInterval
 	manager.syncConsensusInfoInterval = cfg.Parallel.GlobalSyncConsensusInfoInterval

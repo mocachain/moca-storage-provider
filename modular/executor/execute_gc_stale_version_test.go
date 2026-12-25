@@ -9,7 +9,6 @@ import (
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
-	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
@@ -18,11 +17,9 @@ import (
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
-// staleVersionGC runs the gc stale version object task of a shadow integrity meta with two pieces of object 1,
-// against the given object on chain and the given integrity metas of the object, and returns what it changed.
-func staleVersionGC(t *testing.T, redundancyIndex int32, version int64, object *storagetypes.ObjectInfo,
-	integrityMetas ...*corespdb.IntegrityMeta,
-) (changes []string, err error) {
+// staleVersionGC runs the gc stale version object task of a shadow integrity meta or an old version with two pieces
+// of object 1, against the given object on chain, and returns what it changed.
+func staleVersionGC(t *testing.T, redundancyIndex int32, version int64, object *storagetypes.ObjectInfo) (changes []string, err error) {
 	t.Helper()
 	e := setup(t)
 	ctrl := gomock.NewController(t)
@@ -49,21 +46,12 @@ func staleVersionGC(t *testing.T, redundancyIndex int32, version int64, object *
 	}).AnyTimes()
 	db := corespdb.NewMockSPDB(ctrl)
 	e.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), gomock.Any()).DoAndReturn(func(_ uint64, index int32) (*corespdb.IntegrityMeta, error) {
-		for _, meta := range integrityMetas {
-			if meta.RedundancyIndex == index {
-				return meta, nil
-			}
-		}
-		return nil, gorm.ErrRecordNotFound
-	}).AnyTimes()
-	db.EXPECT().ListIntegrityMetaByObjectIDRange(int64(1), int64(2), true).Return(integrityMetas, nil).AnyTimes()
-	db.EXPECT().DeleteObjectIntegrity(uint64(1), gomock.Any()).DoAndReturn(func(_ uint64, index int32) error {
-		changes = append(changes, fmt.Sprintf("delete integrity %d", index))
+	db.EXPECT().PromoteShadowObjectIntegrity(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(func(_ uint64, index int32, version int64) error {
+		changes = append(changes, fmt.Sprintf("promote shadow integrity %d v%d", index, version))
 		return nil
 	}).AnyTimes()
-	db.EXPECT().SetObjectIntegrity(gomock.Any()).DoAndReturn(func(meta *corespdb.IntegrityMeta) error {
-		changes = append(changes, fmt.Sprintf("set integrity %d to %s", meta.RedundancyIndex, meta.IntegrityChecksum))
+	db.EXPECT().DeleteOldVersion(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(func(_ uint64, index int32, version int64) error {
+		changes = append(changes, fmt.Sprintf("delete old version %d v%d", index, version))
 		return nil
 	}).AnyTimes()
 	db.EXPECT().DeleteShadowObjectIntegrity(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(func(_ uint64, index int32, version int64) error {
@@ -82,44 +70,28 @@ func TestGCStaleVersionObject(t *testing.T) {
 	object := func(version int64, updating bool) *storagetypes.ObjectInfo {
 		return &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), Version: version, IsUpdating: updating}
 	}
-	oldPrimary := &corespdb.IntegrityMeta{ObjectID: 1, RedundancyIndex: primary, PieceChecksumList: [][]byte{[]byte("o")}}
-	oldSecondary := &corespdb.IntegrityMeta{ObjectID: 1, RedundancyIndex: 2, PieceChecksumList: [][]byte{[]byte("o")}}
-	dropPrimary := []string{"delete segment 0 v2", "delete segment 1 v2", "delete shadow integrity -1 v2"}
+	dropPrimary := []string{"delete segment 0 v2", "delete segment 1 v2", "delete old version -1 v2", "delete shadow integrity -1 v2"}
 	cases := []struct {
 		name            string
 		redundancyIndex int32
 		object          *storagetypes.ObjectInfo
-		integrityMetas  []*corespdb.IntegrityMeta
 		want            []string
 	}{
-		{"the object is deleted", primary, nil, nil, dropPrimary},
-		{"a later version is sealed", primary, object(3, false), nil, dropPrimary},
-		{"the update is cancelled", primary, object(1, false), nil, dropPrimary},
-		{"the update is not sealed yet", primary, object(1, true), nil, nil},
+		{"the object is deleted", primary, nil, dropPrimary},
+		{"a later version is sealed", primary, object(3, false), dropPrimary},
+		{"the update is cancelled", primary, object(1, false), dropPrimary},
+		{"the update is not sealed yet", primary, object(1, true), nil},
+		{"the version is sealed, primary", primary, object(2, false), []string{"promote shadow integrity -1 v2"}},
+		{"the version is sealed and the object is updated again", primary, object(2, true), []string{"promote shadow integrity -1 v2"}},
+		{"the version is sealed, secondary", 2, object(2, false), []string{"promote shadow integrity 2 v2"}},
 		{
-			"the version is sealed, primary", primary, object(2, false), []*corespdb.IntegrityMeta{oldPrimary, oldSecondary},
-			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1 v2"},
-		},
-		{
-			"the version is sealed and the object is updated again", primary, object(2, true), []*corespdb.IntegrityMeta{oldPrimary},
-			[]string{"delete segment 0 v1", "delete integrity -1", "set integrity -1 to new", "delete shadow integrity -1 v2"},
-		},
-		{
-			"the version is sealed, secondary", 2, object(2, false), []*corespdb.IntegrityMeta{oldPrimary, oldSecondary},
-			[]string{"delete piece 0 of SP 2 v1", "delete integrity 2", "set integrity 2 to new", "delete shadow integrity 2 v2"},
-		},
-		{
-			"the version is sealed, primary without integrity meta", primary, object(2, false), nil,
-			[]string{"set integrity -1 to new", "delete shadow integrity -1 v2"},
-		},
-		{
-			"the version is sealed, secondary without integrity meta", 2, object(2, false), []*corespdb.IntegrityMeta{oldPrimary},
-			[]string{"set integrity 2 to new", "delete shadow integrity 2 v2"},
+			"a later version is sealed, secondary", 2, object(3, false),
+			[]string{"delete piece 0 of SP 2 v2", "delete piece 1 of SP 2 v2", "delete old version 2 v2", "delete shadow integrity 2 v2"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			changes, err := staleVersionGC(t, tc.redundancyIndex, 2, tc.object, tc.integrityMetas...)
+			changes, err := staleVersionGC(t, tc.redundancyIndex, 2, tc.object)
 			assert.NoError(t, err)
 			assert.Equal(t, tc.want, changes)
 		})

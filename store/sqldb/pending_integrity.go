@@ -7,8 +7,11 @@ import (
 	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
+	"github.com/mocachain/moca-storage-provider/util"
 )
 
 // SetPendingIntegrity sets the integrity meta info of the upload of the object.
@@ -16,7 +19,8 @@ func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *co
 	if !object.GetIsUpdating() {
 		return s.SetObjectIntegrity(meta)
 	}
-	if err := s.keepSealedShadowIntegrity(object, meta.RedundancyIndex); err != nil {
+	// a shadow integrity meta info of the version before is the one of the sealed version
+	if err := s.PromoteShadowObjectIntegrity(object.Id.Uint64(), meta.RedundancyIndex, object.GetVersion()-1); err != nil {
 		return err
 	}
 	return s.SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
@@ -93,36 +97,67 @@ func (s *SpDBImpl) GetSealedIntegrity(objectID uint64, redundancyIndex int32, in
 	if !bytes.Equal(hash.GenerateIntegrityHash(shadow.PieceChecksumList), integrityChecksum) {
 		return nil, gorm.ErrRecordNotFound
 	}
-	meta = &corespdb.IntegrityMeta{
-		ObjectID:          objectID,
-		RedundancyIndex:   redundancyIndex,
-		IntegrityChecksum: integrityChecksum,
+	shadow.IntegrityChecksum = integrityChecksum
+	return s.promoteShadowIntegrity(shadow)
+}
+
+// PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of the
+// object, and records the version before it as an old version. Without a shadow integrity meta info of the
+// version it does nothing.
+func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
+	shadow, err := s.GetShadowObjectIntegrity(objectID, redundancyIndex)
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && shadow.Version != version) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.promoteShadowIntegrity(shadow)
+	return err
+}
+
+// promoteShadowIntegrity records the integrity meta info that the SP has of the version before the shadow one as
+// an old version, makes the shadow integrity meta info the one of the object, and deletes the shadow one.
+func (s *SpDBImpl) promoteShadowIntegrity(shadow *corespdb.ShadowIntegrityMeta) (*corespdb.IntegrityMeta, error) {
+	replaced := &IntegrityMetaTable{}
+	query := s.db.Table(GetIntegrityMetasTableName(shadow.ObjectID)).Where("object_id = ?", shadow.ObjectID)
+	if shadow.RedundancyIndex == piecestore.PrimarySPRedundancyIndex {
+		query = query.Where("redundancy_index = ?", piecestore.PrimarySPRedundancyIndex)
+	} else {
+		// a secondary SP might have stored the version before for another redundancy index
+		query = query.Where("redundancy_index <> ?", piecestore.PrimarySPRedundancyIndex)
+	}
+	err := query.Take(replaced).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if err == nil {
+		// an old version that is recorded already keeps its piece count and its time
+		err = s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&OldVersionTable{
+			ObjectID:        shadow.ObjectID,
+			RedundancyIndex: replaced.RedundancyIndex,
+			Version:         shadow.Version - 1,
+			PieceCount:      uint32(len(util.SplitByComma(replaced.PieceChecksumList))),
+			ReplacedAt:      GetCurrentUnixTime(),
+		}).Error
+		if err == nil && replaced.RedundancyIndex != shadow.RedundancyIndex {
+			err = s.DeleteObjectIntegrity(shadow.ObjectID, replaced.RedundancyIndex)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	meta := &corespdb.IntegrityMeta{
+		ObjectID:          shadow.ObjectID,
+		RedundancyIndex:   shadow.RedundancyIndex,
+		IntegrityChecksum: shadow.IntegrityChecksum,
 		PieceChecksumList: shadow.PieceChecksumList,
 		ObjectSize:        shadow.ObjectSize,
 	}
 	if err = s.SetObjectIntegrity(meta); err != nil {
 		return nil, err
 	}
-	return meta, s.DeleteShadowObjectIntegrity(objectID, redundancyIndex, shadow.Version)
-}
-
-// keepSealedShadowIntegrity makes the shadow integrity meta info of an earlier version of the object, which is
-// sealed by now, the integrity meta info of the object. That is the version before the one of the object info.
-func (s *SpDBImpl) keepSealedShadowIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error {
-	meta, err := s.GetShadowObjectIntegrity(object.Id.Uint64(), redundancyIndex)
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && meta.Version != object.GetVersion()-1) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return s.SetObjectIntegrity(&corespdb.IntegrityMeta{
-		ObjectID:          meta.ObjectID,
-		RedundancyIndex:   meta.RedundancyIndex,
-		IntegrityChecksum: meta.IntegrityChecksum,
-		PieceChecksumList: meta.PieceChecksumList,
-		ObjectSize:        meta.ObjectSize,
-	})
+	return meta, s.DeleteShadowObjectIntegrity(shadow.ObjectID, shadow.RedundancyIndex, shadow.Version)
 }
 
 // SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.

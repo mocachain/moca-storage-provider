@@ -26,6 +26,30 @@ const (
 
 var mockIntegrityColumns = []string{"object_id", "redundancy_index", "integrity_checksum", "piece_checksum_list", "version", "object_size"}
 
+// expectPromoteShadowIntegrity expects what promoteShadowIntegrity does with the shadow integrity meta info of
+// version 2 that a secondary SP has of object 10 for redundancy index 2. replacedList is the piece checksum list of
+// the integrity meta info of the object, or "" if the SP has none.
+func expectPromoteShadowIntegrity(mock sqlmock.Sqlmock, replacedList string, integrityChecksum, pieceChecksumList string, objectSize int) {
+	replaced := sqlmock.NewRows(mockIntegrityColumns[:4])
+	if replacedList != "" {
+		replaced.AddRow(10, 2, "", replacedList)
+	}
+	mock.ExpectQuery("SELECT * FROM `integrity_meta_00` WHERE object_id = ? AND redundancy_index <> ? LIMIT 1").WithArgs(10, -1).WillReturnRows(replaced)
+	if replacedList != "" {
+		mock.ExpectBegin()
+		mock.ExpectExec("INSERT INTO `old_version` (`object_id`,`redundancy_index`,`version`,`piece_count`,`replaced_at`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `id`=`id`").
+			WithArgs(10, 2, 1, len(util.SplitByComma(replacedList)), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+	}
+	mock.ExpectBegin()
+	mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, integrityChecksum, pieceChecksumList, objectSize).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectCommit()
+	mock.ExpectBegin()
+	mock.ExpectExec("DELETE FROM `shadow_integrity_meta` WHERE version = ? AND (`shadow_integrity_meta`.`object_id`,`shadow_integrity_meta`.`redundancy_index`) IN ((?,?))").
+		WithArgs(2, 10, 2).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+}
+
 func mockPendingObject(updating bool) *storagetypes.ObjectInfo {
 	return &storagetypes.ObjectInfo{Id: sdkmath.NewUint(10), Version: 3, IsUpdating: updating}
 }
@@ -61,9 +85,7 @@ func TestSpDBImpl_SetPendingIntegrityOfUpdate(t *testing.T) {
 			}
 			mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(rows)
 			if tc.keepsSealed {
-				mock.ExpectBegin()
-				mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, "6f", "6f6c64", 7).WillReturnResult(sqlmock.NewResult(0, 2))
-				mock.ExpectCommit()
+				expectPromoteShadowIntegrity(mock, "61,62", "6f", "6f6c64", 7)
 			}
 			mock.ExpectBegin()
 			// MySQL reports two affected rows when the insert replaces a row.
@@ -120,9 +142,7 @@ func TestSpDBImpl_AppendPendingPieceChecksumOfUpdate(t *testing.T) {
 				mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(sqlmock.NewRows(mockIntegrityColumns).AddRow(10, 2, "", "61", tc.shadowVersion, 1))
 			}
 			if tc.shadowVersion == 2 {
-				mock.ExpectBegin()
-				mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, "", "61", 1).WillReturnResult(sqlmock.NewResult(1, 1))
-				mock.ExpectCommit()
+				expectPromoteShadowIntegrity(mock, "", "", "61", 1)
 			}
 			mock.ExpectBegin()
 			mock.ExpectExec(mockInsertShadowIntegrity).WithArgs(10, 2, "", tc.wantList, 3, tc.wantSize).WillReturnResult(sqlmock.NewResult(0, 2))
@@ -172,20 +192,14 @@ func TestSpDBImpl_GetSealedIntegrity(t *testing.T) {
 				rows.AddRow(10, 2, "", tc.row)
 			}
 			if tc.shadowRow != "" {
-				shadowRows.AddRow(10, 2, "", tc.shadowRow, 3, 7)
+				shadowRows.AddRow(10, 2, "", tc.shadowRow, 2, 7)
 			}
 			mock.ExpectQuery(mockSelectIntegrity).WillReturnRows(rows)
 			if tc.row != sealedRow {
 				mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(shadowRows)
 			}
 			if tc.found && tc.row != sealedRow {
-				mock.ExpectBegin()
-				mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, hex.EncodeToString(sealed), sealedRow, 7).WillReturnResult(sqlmock.NewResult(0, 2))
-				mock.ExpectCommit()
-				mock.ExpectBegin()
-				mock.ExpectExec("DELETE FROM `shadow_integrity_meta` WHERE version = ? AND (`shadow_integrity_meta`.`object_id`,`shadow_integrity_meta`.`redundancy_index`) IN ((?,?))").
-					WithArgs(3, 10, 2).WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectCommit()
+				expectPromoteShadowIntegrity(mock, tc.row, hex.EncodeToString(sealed), sealedRow, 7)
 			}
 			meta, err := s.GetSealedIntegrity(10, 2, sealed)
 			if tc.found {

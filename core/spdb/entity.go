@@ -68,6 +68,16 @@ type ShadowIntegrityMeta struct {
 	ObjectSize        uint64
 }
 
+// OldVersion defines a version of an object that a sealed update replaced, and whose pieces the SP still stores for
+// the redundancy index.
+type OldVersion struct {
+	ID              uint64
+	ObjectID        uint64
+	RedundancyIndex int32
+	Version         int64
+	PieceCount      uint32
+}
+
 // ReadRecord defines a read request record, will decrease the bucket read quota.
 type ReadRecord struct {
 	BucketID        uint64

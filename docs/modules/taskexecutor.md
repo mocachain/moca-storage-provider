@@ -44,6 +44,8 @@ Garbage Collection(GC) is the background service running in SP, which is used to
 - Get the deleted object list from the metadata service based on block height, construct GC tasks and dispatch them to TaskNode service;
 - Each TaskNode runs GC tasks to remove all the pieces of the deleted objects from piece store, updates local SP's metadata as well.
 
+When an update of an object is sealed, the checksums of the new version become the integrity meta of the object at once. The SP keeps the pieces of the version before for `GC.GCStaleVersionKeepTime` seconds (3600 by default), so that the downloads which started before the update can finish. It records that version in the `old_version` table of the SP database, and deletes the pieces and the record when the time is over. This does not depend on `GC.EnableGCStaleVersionObject`.
+
 ## AskTask
 
 The second param of AskTask method is `Limit` interface:

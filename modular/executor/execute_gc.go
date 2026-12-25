@@ -20,7 +20,6 @@ import (
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
-	"gorm.io/gorm"
 )
 
 type GCWorker struct {
@@ -655,90 +654,41 @@ func (e *ExecuteModular) gcStaleVersionObjectFromShadowIntegrityMeta(ctx context
 		log.Errorw("failed to query object info", "object_id", task.GetObjectId(), "error", err)
 		// if the object is deleted, can gc the piece according to the shadow integrity meta
 		if strings.Contains(err.Error(), "No such object") {
-			return e.gcShadowVersion(ctx, task)
+			return e.gcStaleVersion(ctx, task)
 		}
 		return err
 	}
 
 	switch {
 	case task.GetVersion() < objectInfo.Version:
-		return e.gcShadowVersion(ctx, task)
+		return e.gcStaleVersion(ctx, task)
 	case task.GetVersion() > objectInfo.Version:
 		// user cancels the update
 		if !objectInfo.IsUpdating {
-			return e.gcShadowVersion(ctx, task)
+			return e.gcStaleVersion(ctx, task)
 		}
 		return nil
 	default:
-		return e.promoteShadowVersion(ctx, task)
+		// the pieces of the version before are deleted by the task of the old version
+		return e.baseApp.GfSpDB().PromoteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex(), task.GetVersion())
 	}
 }
 
-// gcShadowVersion deletes the pieces of the version of the shadow integrity meta, and the shadow integrity meta.
-func (e *ExecuteModular) gcShadowVersion(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
+// gcStaleVersion deletes the pieces of the version of the task, and what the SP recorded of that version: its
+// shadow integrity meta or its old version.
+func (e *ExecuteModular) gcStaleVersion(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
 	err := e.deleteVersionPieces(ctx, task.GetObjectId(), uint32(len(task.GetPieceChecksumList())), task.GetRedundancyIndex(), task.GetVersion())
 	if err != nil {
 		log.Errorw("failed to gc stale pieces", "object_id", task.GetObjectId(), "version", task.GetVersion(),
 			"redundancy_index", task.GetRedundancyIndex(), "error", err)
 		return err
 	}
-	return e.deleteShadowIntegrityMeta(ctx, task)
-}
-
-// promoteShadowVersion deletes the pieces and the integrity meta of the previous version, and makes the shadow
-// integrity meta the integrity meta of the object.
-func (e *ExecuteModular) promoteShadowVersion(ctx context.Context, task coretask.GCStaleVersionObjectTask) error {
-	staleIntegrityMeta, err := e.staleIntegrityMeta(task)
+	err = e.baseApp.GfSpDB().DeleteOldVersion(task.GetObjectId(), task.GetRedundancyIndex(), task.GetVersion())
 	if err != nil {
-		log.Errorw("failed to get object integrity meta", "object_id", task.GetObjectId(), "error", err)
-		return err
-	}
-	if staleIntegrityMeta != nil {
-		err = e.deleteVersionPieces(ctx, task.GetObjectId(), uint32(len(staleIntegrityMeta.PieceChecksumList)),
-			staleIntegrityMeta.RedundancyIndex, task.GetVersion()-1)
-		if err != nil {
-			return err
-		}
-		err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectId(), staleIntegrityMeta.RedundancyIndex)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to delete the object integrity meta", "object_id", task.GetObjectId(), "error", err)
-			return err
-		}
-	}
-	err = e.baseApp.GfSpDB().SetObjectIntegrity(&spdb.IntegrityMeta{
-		ObjectID:          task.GetObjectId(),
-		RedundancyIndex:   task.GetRedundancyIndex(),
-		IntegrityChecksum: task.GetIntegrityChecksum(),
-		PieceChecksumList: task.GetPieceChecksumList(),
-		ObjectSize:        task.GetObjectSize(),
-	})
-	if err != nil {
+		log.CtxErrorw(ctx, "failed to delete old version", "object_id", task.GetObjectId(), "error", err)
 		return err
 	}
 	return e.deleteShadowIntegrityMeta(ctx, task)
-}
-
-// staleIntegrityMeta returns the integrity meta of the previous version of the object, or nil if the SP has none:
-// the previous version might have no payload, or the GCZombie job might have deleted the integrity meta.
-func (e *ExecuteModular) staleIntegrityMeta(task coretask.GCStaleVersionObjectTask) (*spdb.IntegrityMeta, error) {
-	if task.GetRedundancyIndex() == piecestore.PrimarySPRedundancyIndex {
-		integrityMeta, err := e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil
-		}
-		return integrityMeta, err
-	}
-	// the SP might have 2 integrityMetas for an objet if SP play as primary and 1 of secondary in GVG
-	integrityMetas, err := e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetObjectId()), int64(task.GetObjectId())+1, true)
-	if err != nil {
-		return nil, err
-	}
-	for _, integrityMeta := range integrityMetas {
-		if integrityMeta.RedundancyIndex != piecestore.PrimarySPRedundancyIndex {
-			return integrityMeta, nil
-		}
-	}
-	return nil, nil
 }
 
 // deleteVersionPieces deletes the pieces of a version of the object that the SP stores for the redundancy index.

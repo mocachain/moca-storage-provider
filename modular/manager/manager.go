@@ -109,6 +109,10 @@ type ManageModular struct {
 	// the last shadow integrity meta that gcObjectStaleVersionPiece listed
 	gcStaleVersionObjectID        uint64
 	gcStaleVersionRedundancyIndex int32
+	// the seconds for which the pieces of an old version are kept
+	gcStaleVersionKeepTime int
+	// the last old version that gcOldVersionPiece listed
+	gcOldVersionID uint64
 
 	gcExpiredOffChainAuthKeysEnabled      bool
 	gcExpiredOffChainAuthKeysTimeInterval int
@@ -352,10 +356,10 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 			go m.discontinueBuckets(ctx)
 			log.Infow("finished to discontinue buckets", "time", time.Now())
 		case <-gcObjectStaleVersionPieceTicker.C:
-			if !m.gcStaleVersionObjectEnabled {
-				continue
+			if m.gcStaleVersionObjectEnabled {
+				m.gcObjectStaleVersionPiece(ctx)
 			}
-			m.gcObjectStaleVersionPiece(ctx)
+			m.gcOldVersionPiece(ctx)
 		case <-gcExpiredOffChainAuthKeysTicker.C:
 			if !m.gcExpiredOffChainAuthKeysEnabled {
 				continue
@@ -387,6 +391,38 @@ func (m *ManageModular) gcObjectStaleVersionPiece(ctx context.Context) {
 			continue
 		}
 		log.CtxDebugw(ctx, "succeed to push gc stale version object task to queue", "object_id", meta.ObjectID)
+	}
+}
+
+// gcOldVersionPiece pushes the gc stale version object tasks of the old versions that were replaced at least
+// gcStaleVersionKeepTime ago and follow those of the call before, as many as the queue has room for. After the last
+// old version it starts with the first one again.
+func (m *ManageModular) gcOldVersionPiece(ctx context.Context) {
+	room := m.gcStaleVersionObjectQueue.Cap() - m.gcStaleVersionObjectQueue.Len()
+	if room <= 0 {
+		return
+	}
+	replacedAt := time.Now().Unix() - int64(m.gcStaleVersionKeepTime)
+	oldVersions, err := m.baseApp.GfSpDB().ListOldVersion(m.gcOldVersionID, replacedAt, room)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query old version list", "error", err)
+		return
+	}
+	if len(oldVersions) == 0 {
+		m.gcOldVersionID = 0
+		return
+	}
+	m.gcOldVersionID = oldVersions[len(oldVersions)-1].ID
+	for _, oldVersion := range oldVersions {
+		// the task takes the number of the pieces from the length of its piece checksum list
+		err = m.pushGCStaleVersionObjectTask(&spdb.ShadowIntegrityMeta{
+			ObjectID:          oldVersion.ObjectID,
+			RedundancyIndex:   oldVersion.RedundancyIndex,
+			PieceChecksumList: make([][]byte, oldVersion.PieceCount),
+			Version:           oldVersion.Version,
+		})
+		log.CtxDebugw(ctx, "push gc stale version object task of old version to queue", "object_id", oldVersion.ObjectID,
+			"version", oldVersion.Version, "error", err)
 	}
 }
 
