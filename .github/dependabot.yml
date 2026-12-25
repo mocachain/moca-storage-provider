@@ -1,0 +1,56 @@
+version: 2
+updates:
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+  groups:
+    github-actions:
+      patterns:
+      - "*"
+- package-ecosystem: docker
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+- package-ecosystem: gomod
+  directory: "/"
+  schedule:
+    interval: weekly
+    time: "10:00"
+  open-pull-requests-limit: 10
+  groups:
+    golang-x:
+      patterns:
+      - "golang.org/x/*"
+  # modules replaced in go.mod
+  ignore:
+  - dependency-name: "cosmossdk.io/api"
+  - dependency-name: "cosmossdk.io/client/v2"
+  - dependency-name: "cosmossdk.io/math"
+  - dependency-name: "cosmossdk.io/simapp"
+  - dependency-name: "cosmossdk.io/store"
+  - dependency-name: "cosmossdk.io/x/circuit"
+  - dependency-name: "cosmossdk.io/x/feegrant"
+  - dependency-name: "cosmossdk.io/x/nft"
+  - dependency-name: "cosmossdk.io/x/tx"
+  - dependency-name: "github.com/0xPolygon/polygon-edge"
+  - dependency-name: "github.com/99designs/keyring"
+  - dependency-name: "github.com/btcsuite/btcd"
+  - dependency-name: "github.com/btcsuite/btcd/btcec/v2"
+  - dependency-name: "github.com/cometbft/cometbft"
+  - dependency-name: "github.com/confio/ics23/go"
+  - dependency-name: "github.com/cosmos/cosmos-sdk"
+  - dependency-name: "github.com/cosmos/evm"
+  - dependency-name: "github.com/ethereum/go-ethereum"
+  - dependency-name: "github.com/forbole/juno/v4"
+  - dependency-name: "github.com/gin-gonic/gin"
+  - dependency-name: "github.com/gogo/protobuf"
+  - dependency-name: "github.com/lyft/protoc-gen-validate"
+  - dependency-name: "github.com/mocachain/moca-go-sdk"
+  - dependency-name: "github.com/quic-go/quic-go"
+  - dependency-name: "github.com/syndtr/goleveldb"
+  - dependency-name: "nhooyr.io/websocket"
