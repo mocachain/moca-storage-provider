@@ -1,6 +1,6 @@
 module github.com/mocachain/moca-storage-provider
 
-go 1.26.11
+go 1.26.12
 
 require (
 	cosmossdk.io/errors v1.1.0

@@ -15,7 +15,7 @@ jobs:
   build-test:
     strategy:
       matrix:
-        go-version: [1.26.11]
+        go-version: [1.26.12]
         os: [ ubuntu-26.04 ]
     runs-on: ${{ matrix.os }}
     steps:

@@ -309,7 +309,7 @@ release-dry-run:
 		--rm \
 		--privileged \
 		-e CGO_ENABLED=1 \
-		-e GOTOOLCHAIN=go1.26.11 \
+		-e GOTOOLCHAIN=go1.26.12 \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v `pwd`:/go/src/$(PACKAGE_NAME) \
 		-v ${GOPATH}/pkg:/go/pkg \
@@ -326,7 +326,7 @@ release:
 		--rm \
 		--privileged \
 		-e CGO_ENABLED=1 \
-		-e GOTOOLCHAIN=go1.26.11 \
+		-e GOTOOLCHAIN=go1.26.12 \
 		--env-file .release-env \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v `pwd`:/go/src/$(PACKAGE_NAME) \
