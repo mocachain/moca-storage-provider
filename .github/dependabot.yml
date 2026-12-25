@@ -25,13 +25,16 @@ updates:
   schedule:
     interval: weekly
     time: "10:00"
-  open-pull-requests-limit: 5
+  open-pull-requests-limit: 10
   # direct modules, and golang.org/x, which is indirect only
   allow:
   - dependency-type: direct
   - dependency-name: "golang.org/x/*"
     dependency-type: indirect
   groups:
-    golang-x:
+    go-modules:
       patterns:
-      - "golang.org/x/*"
+      - "*"
+  # needs its own pull request, it brings many new modules
+  ignore:
+  - dependency-name: "github.com/libp2p/go-libp2p"
