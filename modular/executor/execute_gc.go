@@ -751,8 +751,7 @@ func (e *ExecuteModular) deleteVersionPieces(ctx context.Context, objectID uint6
 			pieceKey = e.baseApp.PieceOp().ECPieceKey(objectID, segIdx, uint32(redundancyIndex), version)
 		}
 		err := e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
-		// the piece might have been gc by the gcZombiePiece task
-		if err != nil && !strings.Contains(err.Error(), "The specified key does not exist") {
+		if err != nil {
 			log.CtxErrorw(ctx, "failed to delete the stale sp pieces", "object_id", objectID, "piece_key", pieceKey, "error", err)
 			return err
 		}

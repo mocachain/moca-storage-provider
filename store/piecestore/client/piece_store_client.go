@@ -105,7 +105,7 @@ func (client *StoreClient) PutPiece(ctx context.Context, key string, value []byt
 	return err
 }
 
-// DeletePiece deletes piece from piece store.
+// DeletePiece deletes piece from piece store. A piece that is not in the piece store counts as deleted.
 func (client *StoreClient) DeletePiece(ctx context.Context, key string) error {
 	var (
 		startTime = time.Now()
@@ -124,11 +124,9 @@ func (client *StoreClient) DeletePiece(ctx context.Context, key string) error {
 			time.Since(startTime).Seconds())
 		metrics.PieceStoreUsageAmountGauge.WithLabelValues(PieceStoreSuccessDel).Add(0 - float64(valSize))
 	}()
-	val, err := client.GetPiece(ctx, key, 0, -1)
-	if err != nil {
-		return err
+	if val, getErr := client.GetPiece(ctx, key, 0, -1); getErr == nil {
+		valSize = len(val)
 	}
-	valSize = len(val)
 	err = client.ps.Delete(ctx, key)
 	return err
 }
