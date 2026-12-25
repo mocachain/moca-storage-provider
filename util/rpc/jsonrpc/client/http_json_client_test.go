@@ -199,5 +199,7 @@ func TestDefaultHTTPClient(t *testing.T) {
 func TestDefaultHTTPClientDropsIdleConnectionsFirst(t *testing.T) {
 	client, err := DefaultHTTPClient("http://127.0.0.1:9000")
 	require.NoError(t, err)
-	assert.Less(t, client.Transport.(*http.Transport).IdleConnTimeout, server.DefaultConfig().ReadTimeout)
+	idle := client.Transport.(*http.Transport).IdleConnTimeout
+	assert.Positive(t, idle, "0 means that idle connections are never closed")
+	assert.Less(t, idle, server.DefaultConfig().ReadTimeout)
 }
