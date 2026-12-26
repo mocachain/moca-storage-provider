@@ -82,7 +82,7 @@ func (e *ExecuteModular) HandleSealObjectTask(ctx context.Context, task coretask
 	blsAggSigs, _ := blsSig.Aggregate().Marshal()
 	task.AppendLog("executor-begin-handle-seal-task")
 	if task.GetIsAgentUpload() {
-		checksums, makeErr := e.makeCheckSumsForAgentUpload(ctx, task.GetObjectInfo(), len(task.GetSecondaryAddresses()), task.GetStorageParams())
+		checksums, makeErr := e.makeCheckSumsForAgentUpload(ctx, task.GetObjectInfo(), len(blsSigBts), task.GetStorageParams())
 		if makeErr != nil {
 			task.SetError(makeErr)
 			return
