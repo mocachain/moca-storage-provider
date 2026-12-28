@@ -166,7 +166,8 @@ func (m *GfSpRecoverPieceTask) SetError(err error) {
 }
 
 func (m *GfSpRecoverPieceTask) EstimateLimit() corercmgr.Limit {
-	l := &gfsplimit.GfSpLimit{Memory: 2 * int64(m.GetObjectInfo().PayloadSize)}
+	// the pieces of one segment and the segment that is rebuilt from them
+	l := &gfsplimit.GfSpLimit{Memory: 2 * largestSegment(m.GetObjectInfo(), m.GetStorageParams())}
 	l.Add(LimitEstimateByPriority(m.GetPriority()))
 	return l
 }
