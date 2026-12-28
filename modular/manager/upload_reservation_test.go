@@ -426,6 +426,22 @@ func TestUploadInPartsOneAfterTheOther(t *testing.T) {
 }
 
 // TestUploadOfASealedObject: a request that read the object info before the object was sealed stores nothing.
+func TestUploadOfAnUploadedObject(t *testing.T) {
+	for name, kind := range uploadKinds {
+		for _, state := range []types.TaskState{types.TaskState_TASK_STATE_UPLOAD_OBJECT_DONE, types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING} {
+			t.Run(name+", "+state.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					b.recorded, b.state = true, state
+					err := b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload))
+					assert.ErrorIs(t, err, uploader.ErrInvalidUploadRequest)
+					assert.Empty(t, b.pieces)
+				})
+			})
+		}
+	}
+}
+
 func TestUploadOfASealedObject(t *testing.T) {
 	for name, kind := range uploadKinds {
 		t.Run(name, func(t *testing.T) {
