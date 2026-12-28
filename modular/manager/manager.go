@@ -179,7 +179,7 @@ func (m *ManageModular) Start(ctx context.Context) error {
 	m.migrateGVGQueue.SetRetireTaskStrategy(m.GCMigrateGVGQueue)
 	m.migrateGVGQueue.SetFilterTaskStrategy(m.FilterGVGTask)
 	m.gcBucketMigrationQueue.SetRetireTaskStrategy(m.ResetGCBucketMigrationQueue)
-	m.gcBucketMigrationQueue.SetFilterTaskStrategy(m.FilterGCTask)
+	m.gcBucketMigrationQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
 	m.gcStaleVersionObjectQueue.SetRetireTaskStrategy(m.ResetGCStaleVersionObjectQueue)
 	m.gcStaleVersionObjectQueue.SetFilterTaskStrategy(m.FilterGCTask)
 

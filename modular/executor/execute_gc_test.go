@@ -87,11 +87,13 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 	cases := []struct {
 		name         string
 		firstErr     error // result of the chain query for the first object
+		paramsErr    error // result of the first query for the storage params
 		wantDeleted  []string
 		wantFinished bool
 	}{
 		{name: "all objects checked", wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
 		{name: "first object not checked", firstErr: mockErr, wantDeleted: []string{"s2_s0"}},
+		{name: "first object not deleted", paramsErr: mockErr, wantDeleted: []string{"s2_s0"}},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -127,8 +129,9 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			first := chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, tt.firstErr)
 			chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, nil).After(first)
 			chain.EXPECT().QuerySwapInInfo(gomock.Any(), familyID, uint32(0)).Return(nil, errors.New("swap in info not exist")).AnyTimes()
-			chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(
-				&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}, nil).AnyTimes()
+			params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}
+			first = chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, tt.paramsErr)
+			chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, nil).AnyTimes().After(first)
 			e.baseApp.SetConsensus(chain)
 
 			var deleted []string

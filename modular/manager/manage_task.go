@@ -817,8 +817,14 @@ func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucke
 		if gcBucketMigrationTask.GetFinished() {
 			log.CtxInfow(ctx, "succeed to finish the gc bucket migration task", "task_info", gcBucketMigrationTask.Info())
 			m.gcBucketMigrationQueue.PopByKey(gcBucketMigrationTask.Key())
+			return nil
 		}
-
+		// a run that still reports isn't handed out again
+		m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
+			if qTask.Key() == gcBucketMigrationTask.Key() {
+				qTask.SetUpdateTime(time.Now().Unix())
+			}
+		})
 		return nil
 	}
 	gcBucketMigrationTask.SetUpdateTime(time.Now().Unix())
