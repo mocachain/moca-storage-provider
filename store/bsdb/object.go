@@ -172,21 +172,13 @@ func (b *BsDBImpl) GetObjectByName(objectName string, bucketName string, include
 		}
 	}()
 
-	if includePrivate {
-		err = b.db.Table(GetObjectsTableName(bucketName)).
-			Select("*").
-			Where("object_name = ? and bucket_name = ? and removed = false", objectName, bucketName).
-			Take(&object).Error
-		return object, err
+	query := b.db.Table(GetObjectsTableName(bucketName)).
+		Select("*").
+		Where("object_name = ? and bucket_name = ? and removed = false", objectName, bucketName)
+	if !includePrivate {
+		query = query.Scopes(PublicReadOnlyFilter(bucketName))
 	}
-
-	err = b.db.Table(GetObjectsTableName(bucketName)).
-		Select("objects.*").
-		Joins("left join objects on buckets.bucket_id = objects.bucket_id").
-		Where("objects.object_name = ? and objects.bucket_name = ? and objects.removed = false and "+
-			"((objects.visibility='VISIBILITY_TYPE_PUBLIC_READ') or (objects.visibility='VISIBILITY_TYPE_INHERIT' and buckets.visibility='VISIBILITY_TYPE_PUBLIC_READ'))",
-			objectName, bucketName).
-		Take(&object).Error
+	err = query.Take(&object).Error
 	return object, err
 }
 
@@ -221,13 +213,7 @@ func (b *BsDBImpl) ListObjectsByIDs(ids []common.Hash, includeRemoved bool, incl
 			Select("*").
 			Where("object_id = ?", id)
 		if !includePrivate {
-			// Restrict the batch lookup to publicly-readable objects: visibility
-			// PUBLIC_READ, or INHERIT when the parent bucket is public. Matches the
-			// single-item GetObjectByName(includePrivate=false) path.
-			query = query.Where("visibility = 'VISIBILITY_TYPE_PUBLIC_READ' or "+
-				"(visibility = 'VISIBILITY_TYPE_INHERIT' and exists "+
-				"(select 1 from buckets where buckets.bucket_name = ? and buckets.visibility = 'VISIBILITY_TYPE_PUBLIC_READ'))",
-				bucketName)
+			query = query.Scopes(PublicReadOnlyFilter(bucketName))
 		}
 		err = query.
 			Scopes(filters...).
