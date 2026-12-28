@@ -304,6 +304,11 @@ func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgS
 		}
 	}
 
+	// added before its gvgs, which can finish as soon as they are added
+	if err = s.taskRunner.AddNewSwapOut(swapOut); err != nil {
+		log.Errorw("failed to add swap out to task runner", "swap_out", swapOut, "error", err)
+		return err
+	}
 	for _, gvg := range gvgList {
 		redundancyIndex, _ := util.GetSecondarySPIndexFromGVG(gvg, srcSP.GetId())
 		gUnit := &SPExitGVGExecuteUnit{}
@@ -319,7 +324,7 @@ func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgS
 		}
 		log.Infow("succeed to add gvg unit to task runner", "gvg_unit", gUnit)
 	}
-	return s.taskRunner.AddNewSwapOut(swapOut)
+	return nil
 }
 
 func (s *SPExitScheduler) subscribeEvents() {

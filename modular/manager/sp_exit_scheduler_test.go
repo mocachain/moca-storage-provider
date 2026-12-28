@@ -277,6 +277,59 @@ func TestDestSPTaskRunnerRetriesFamilyQueryBeforeCompletion(t *testing.T) {
 	}
 }
 
+// A gvg that finishes while the other gvgs of its swap out are still being added counts for the completion.
+func TestSPExitSchedulerCountsGVGsThatFinishEarly(t *testing.T) {
+	const familyID = uint32(7)
+	insertErr := errors.New("db insert failed")
+
+	for name, failedInserts := range map[string]int{
+		"every gvg finishes as soon as it is added":            0,
+		"adding the second gvg fails, the next notice adds it": 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+
+			gvgs := []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: familyID}, {Id: 19, FamilyId: familyID}}
+			swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-2", GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1}
+			chain.EXPECT().QuerySP(gomock.Any(), "operator-2").Return(&sptypes.StorageProvider{Id: 2}, nil).AnyTimes()
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).Return(gvgs, nil).AnyTimes()
+
+			runner := NewDestSPTaskRunner(manager, nil)
+			scheduler := &SPExitScheduler{manager: manager, selfSP: &sptypes.StorageProvider{Id: 1}, taskRunner: runner}
+			finish := func(gvgID uint32) error {
+				return runner.UpdateMigrateGVGStatus(MakeGVGMigrateKey(gvgID, familyID, piecestore.PrimarySPRedundancyIndex), Migrated)
+			}
+
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(makeSwapOutKey(swapOut), gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(nil).AnyTimes()
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).DoAndReturn(func(meta *spdb.MigrateGVGUnitMeta) error {
+				if meta.GlobalVirtualGroupID == gvgs[1].GetId() && failedInserts > 0 {
+					failedInserts--
+					return insertErr
+				}
+				return finish(meta.GlobalVirtualGroupID)
+			}).Times(len(gvgs))
+			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
+
+			if failedInserts > 0 {
+				require.ErrorIs(t, scheduler.AddSwapOutToTaskRunner(swapOut), insertErr)
+				require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
+				require.NoError(t, finish(gvgs[1].GetId()))
+				return
+			}
+			require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
+		})
+	}
+}
+
 // A swap-out whose send keeps failing is reported, not treated as already on chain.
 func TestGetSwapOutApprovalAndSendTxReturnsSendError(t *testing.T) {
 	noSendAndConfirmBackoff(t)
