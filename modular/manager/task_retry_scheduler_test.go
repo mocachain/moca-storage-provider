@@ -106,10 +106,12 @@ func TestRejectUnsealIteratorReadsEveryUploadPastTheSealWindow(t *testing.T) {
 
 // staleUpload is an upload past the seal window, together with the chain state and the results
 // that retryRejectUnsealTask gets for it. SP 1 is this SP, and GVG 5 of family 3 has the
-// secondary SPs 2 and 4.
+// secondary SPs 2 and 4. The object has one piece with the segment size of its time, 16, and three
+// with the current one, 4.
 type staleUpload struct {
 	object        *storagetypes.ObjectInfo
 	shadow        *storagetypes.ShadowObjectInfo
+	updatedAt     int64
 	meta          *spdb.UploadObjectMeta
 	familyPrimary uint32
 	familyGVGs    []uint32
@@ -123,9 +125,10 @@ func newStaleUpload(t *testing.T) *staleUpload {
 	u := &staleUpload{
 		object: &storagetypes.ObjectInfo{
 			Id: sdkmath.NewUint(1), BucketName: "bucket", ObjectName: "object", PayloadSize: 10,
-			ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, Checksums: [][]byte{[]byte("c0"), []byte("c1"), []byte("c2")},
+			CreateAt: 100, ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, Checksums: [][]byte{[]byte("c0"), []byte("c1"), []byte("c2")},
 		},
 		meta:          &spdb.UploadObjectMeta{ObjectID: 1, GlobalVirtualGroupID: 5, SecondaryEndpoints: []string{"sp2", "sp4"}},
+		updatedAt:     100,
 		familyPrimary: 1,
 		familyGVGs:    []uint32{5},
 	}
@@ -178,12 +181,17 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 			Return(&sptypes.StorageProvider{Id: spID, BlsKey: u.secondaryKeys[i].PublicKey().Marshal()}, nil).AnyTimes()
 	}
 	chain.EXPECT().QueryStorageParams(gomock.Any()).
+		Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 4}}, nil).AnyTimes()
+	chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), u.updatedAt).
 		Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}, nil).AnyTimes()
 	chain.EXPECT().QueryShadowObjectInfo(gomock.Any(), "bucket", "object").Return(u.shadow, nil).AnyTimes()
 	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).
 		Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("p0")}}, u.integrityErr).AnyTimes()
-	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), uint32(1)).DoAndReturn(
-		func(_ uint64, redundancyIdx int32, _ uint32) ([][]byte, error) {
+	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {
+			if pieceCount != 1 {
+				return nil, gorm.ErrRecordNotFound
+			}
 			return [][]byte{{byte(redundancyIdx)}}, nil
 		}).AnyTimes()
 
@@ -225,6 +233,7 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 			Id: u.object.Id, PayloadSize: 10, Version: 2, UpdatedAt: time.Now().Add(-age).Unix(),
 			Checksums: [][]byte{[]byte("n0"), []byte("n1"), []byte("n2")},
 		}
+		u.updatedAt = u.shadow.UpdatedAt
 	}
 	cases := []struct {
 		name    string
@@ -258,6 +267,10 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 			update(u, 48*time.Hour)
 			u.sign(t, u.shadow.Checksums)
 		}, []string{"seal", "delete progress"}, nil},
+		{"update, replicated, delegated", func(t *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			delegated(t, u)
+		}, []string{"seal v2", "delete progress"}, nil},
 		{"update, not replicated", func(_ *testing.T, u *staleUpload) { update(u, 48*time.Hour) }, []string{"reject", "delete progress"}, nil},
 		{"update began in the seal window", func(_ *testing.T, u *staleUpload) { update(u, time.Minute) }, nil, nil},
 		{"object deleted", func(_ *testing.T, u *staleUpload) {

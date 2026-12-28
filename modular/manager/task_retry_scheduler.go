@@ -536,9 +536,9 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 	}
 	expectChecksums := make([][]byte, 0)
 	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
-	params, err := s.manager.baseApp.Consensus().QueryStorageParams(ctx)
+	params, err := s.manager.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, objectInfo.GetLatestUpdatedTime())
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to QueryStorageParams",
+		log.CtxErrorw(ctx, "failed to query storage params by timestamp",
 			"objectID", objectInfo.Id.Uint64(), "error", err)
 		return nil, err
 	}
