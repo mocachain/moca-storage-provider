@@ -111,6 +111,11 @@ func (g *GateModular) putObjectHandler(w http.ResponseWriter, r *http.Request) {
 		err = ErrInvalidPayloadSize
 		return
 	}
+	if len(objectInfo.GetChecksums()) == 0 {
+		log.CtxErrorw(reqCtx.Context(), "failed to put object, the object has no checksums", "object_id", objectInfo.Id)
+		err = ErrNoObjectChecksums
+		return
+	}
 	startGetStorageParamTime := time.Now()
 	params, err = g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
 	metrics.PerfPutObjectTime.WithLabelValues("gateway_put_object_query_params_cost").Observe(time.Since(startGetStorageParamTime).Seconds())
@@ -265,6 +270,11 @@ func (g *GateModular) resumablePutObjectHandler(w http.ResponseWriter, r *http.R
 	if objectInfo.GetPayloadSize() == 0 || objectInfo.GetPayloadSize() > params.GetMaxPayloadSize() {
 		log.CtxErrorw(reqCtx.Context(), "failed to put object payload size is zero")
 		err = ErrInvalidPayloadSize
+		return
+	}
+	if len(objectInfo.GetChecksums()) == 0 {
+		log.CtxErrorw(reqCtx.Context(), "failed to put object, the object has no checksums", "object_id", objectInfo.Id)
+		err = ErrNoObjectChecksums
 		return
 	}
 

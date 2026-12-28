@@ -452,6 +452,41 @@ func TestUploadModular_HandleUploadObjectTaskFailure6(t *testing.T) {
 	assert.Contains(t, err.Error(), mockErr.Error())
 }
 
+func TestUploadModular_ObjectWithoutChecksums(t *testing.T) {
+	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1)}
+	cases := map[string]func(u *UploadModular) error{
+		"upload": func(u *UploadModular) error {
+			return u.HandleUploadObjectTask(context.Background(), &gfsptask.GfSpUploadObjectTask{
+				Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo, StorageParams: &storagetypes.Params{},
+			}, strings.NewReader(""))
+		},
+		"resumable upload": func(u *UploadModular) error {
+			return u.HandleResumableUploadObjectTask(context.Background(), &gfsptask.GfSpResumableUploadObjectTask{
+				Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo, StorageParams: &storagetypes.Params{}, Completed: true,
+			}, strings.NewReader(""))
+		},
+	}
+	for name, handle := range cases {
+		t.Run(name, func(t *testing.T) {
+			u := setup(t)
+			u.uploadQueue = gfsptqueue.NewGfSpTQueue("upload", 1)
+			u.resumeableUploadQueue = gfsptqueue.NewGfSpTQueue("resumable", 1)
+			ctrl := gomock.NewController(t)
+			pieceOp := piecestore.NewMockPieceOp(ctrl)
+			pieceOp.EXPECT().MaxSegmentPieceSize(gomock.Any(), gomock.Any()).Return(int64(1))
+			u.baseApp.SetPieceOp(pieceOp)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			u.baseApp.SetGfSpClient(client)
+			db := corespdb.NewMockSPDB(ctrl)
+			db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{}, nil).AnyTimes()
+			u.baseApp.SetGfSpDB(db)
+
+			require.ErrorIs(t, handle(u), ErrInvalidIntegrity)
+		})
+	}
+}
+
 func TestUploadModular_PreResumableUploadObject(t *testing.T) {
 	cases := []struct {
 		name             string

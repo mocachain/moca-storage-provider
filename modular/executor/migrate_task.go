@@ -425,14 +425,7 @@ func (e *ExecuteModular) setMigratePiecesMetadata(objectInfo *storagetypes.Objec
 	}
 	migratedIntegrityHash := hash.GenerateIntegrityHash(pieceChecksums)
 
-	var chainIntegrityHash []byte
-	if redundancyIdx == piecestore.PrimarySPRedundancyIndex {
-		// primarySP
-		chainIntegrityHash = objectInfo.GetChecksums()[0]
-	} else {
-		// secondarySP
-		chainIntegrityHash = objectInfo.GetChecksums()[redundancyIdx+1]
-	}
+	chainIntegrityHash := util.GetExpectedChecksum(objectInfo.GetChecksums(), redundancyIdx)
 	if !bytes.Equal(migratedIntegrityHash, chainIntegrityHash) {
 		log.Errorw("migrated pieces integrity is different from integrity hash on chain", "object_info",
 			objectInfo, "expected_checksum", chainIntegrityHash, "actual_checksum", migratedIntegrityHash, "redundancy_index", redundancyIdx)
