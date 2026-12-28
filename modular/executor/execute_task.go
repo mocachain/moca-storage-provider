@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -265,9 +266,14 @@ func (e *ExecuteModular) HandleReceivePieceTask(ctx context.Context, task coreta
 		if err != nil {
 			log.CtxError(ctx, "failed to delete integrity")
 		}
+		// the piece names of an object that is not erasure coded do not contain the position
+		if task.GetObjectInfo().GetRedundancyType() != storagetypes.REDUNDANCY_EC_TYPE &&
+			(gvg.GetPrimarySpId() == spID || slices.Contains(gvg.GetSecondarySpIds(), spID)) {
+			return
+		}
 		var pieceKey string
 		segmentCount := e.baseApp.PieceOp().SegmentPieceCount(offChainObject.GetPayloadSize(),
-			task.GetStorageParams().GetMaxPayloadSize())
+			task.GetStorageParams().GetMaxSegmentSize())
 		for i := uint32(0); i < segmentCount; i++ {
 			if task.GetObjectInfo().GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
 				pieceKey = e.baseApp.PieceOp().ECPieceKey(offChainObject.Id.Uint64(), i, uint32(task.GetRedundancyIdx()), offChainObject.Version)
