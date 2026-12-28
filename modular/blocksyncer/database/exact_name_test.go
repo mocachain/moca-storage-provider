@@ -25,10 +25,11 @@ const (
 	upper  = "photos/A.jpg"
 	lower  = "photos/a.jpg"
 	folder = "PHOTOS/a.jpg"
+	accent = "photos/á.jpg"
 )
 
 // newNameTestDB returns the reader and the writer of a new database with the default collation of
-// MySQL 8.0, which ignores case and accents. It holds three objects whose names it takes for equal.
+// MySQL 8.0, which ignores case and accents. It holds four objects whose names it takes for equal.
 func newNameTestDB(t *testing.T) (*bsdb.BsDBImpl, *database.DB) {
 	t.Helper()
 	cfg := &gfspconfig.GfSpConfig{BsDB: config.SQLDBConfig{
@@ -41,12 +42,13 @@ func newNameTestDB(t *testing.T) (*bsdb.BsDBImpl, *database.DB) {
 	require.NoError(t, err)
 	db, err := bsdb.InitDB(&cfg.BsDB)
 	require.NoError(t, err)
+	require.NoError(t, db.Exec("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci").Error)
 
 	objects, prefixes := bsdb.GetObjectsTableName(bucket), bsdb.GetPrefixesTableName(bucket)
 	require.NoError(t, db.Table(objects).AutoMigrate(&models.Object{}))
 	require.NoError(t, db.Table(prefixes).AutoMigrate(&bsdb.SlashPrefixTreeNode{}))
 	require.NoError(t, db.AutoMigrate(&models.Bucket{}, &models.Group{}))
-	for i, name := range []string{upper, lower, folder} {
+	for i, name := range []string{upper, lower, folder, accent} {
 		id := common.Hash{31: byte(i + 1)}
 		require.NoError(t, db.Table(objects).Create(&models.Object{BucketName: bucket, ObjectName: name, ObjectID: id}).Error)
 		require.NoError(t, db.Table(prefixes).Create(&bsdb.SlashPrefixTreeNode{
@@ -59,15 +61,15 @@ func newNameTestDB(t *testing.T) (*bsdb.BsDBImpl, *database.DB) {
 func TestObjectLookupsByExactName(t *testing.T) {
 	reader, _ := newNameTestDB(t)
 
-	for _, name := range []string{upper, lower, folder} {
+	for _, name := range []string{upper, lower, folder, accent} {
 		object, err := reader.GetObjectByName(name, bucket, true)
 		require.NoError(t, err)
 		require.Equal(t, name, object.ObjectName)
 	}
-	_, err := reader.GetObjectByName("photos/á.jpg", bucket, true)
+	_, err := reader.GetObjectByName("photos/à.jpg", bucket, true)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 
-	for prefix, want := range map[string][]string{"photos/": {upper, lower}, "photos/a": {lower}, "PHOTOS/": {folder}, "photos/_": nil} {
+	for prefix, want := range map[string][]string{"photos/": {upper, lower, accent}, "photos/a": {lower}, "photos/á": {accent}, "PHOTOS/": {folder}, "photos/_": nil} {
 		for _, delimiter := range []string{"", "/"} {
 			results, err := reader.ListObjectsByBucketName(bucket, "", prefix, delimiter, 10, false, true)
 			require.NoError(t, err)
@@ -89,7 +91,7 @@ func TestIndexUpdatesByExactName(t *testing.T) {
 	}
 
 	run(db.UpdateObjectByBucketNameAndObjectNameToSQL(ctx, &models.Object{BucketName: bucket, ObjectName: lower, UpdateAt: 7}))
-	for name, want := range map[string]int64{upper: 0, lower: 7, folder: 0} {
+	for name, want := range map[string]int64{upper: 0, lower: 7, folder: 0, accent: 0} {
 		object, err := reader.GetObjectByName(name, bucket, true)
 		require.NoError(t, err)
 		require.Equal(t, want, object.UpdateAt, name)
@@ -104,7 +106,7 @@ func TestIndexUpdatesByExactName(t *testing.T) {
 	require.Equal(t, []string{"group"}, updated)
 
 	run(db.DeletePrefixTree(ctx, []*bsdb.SlashPrefixTreeNode{{BucketName: bucket, FullName: lower, IsObject: true}}))
-	for path, want := range map[string]int64{"photos/": 1, "PHOTOS/": 1, "Photos/": 0} {
+	for path, want := range map[string]int64{"photos/": 2, "PHOTOS/": 1, "Photos/": 0} {
 		count, err := db.GetPrefixTreeCount(ctx, path, bucket)
 		require.NoError(t, err)
 		require.Equal(t, want, count, path)
