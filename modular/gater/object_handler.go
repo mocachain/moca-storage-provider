@@ -1742,10 +1742,14 @@ func (g *GateModular) delegateCreateFolderHandler(w http.ResponseWriter, r *http
 	log.Debugw("succeed to delegate create folder", "xml_info", respBytes)
 }
 
+// isPrivateObject follows the rule of the chain: only a public read object, or an object that
+// inherits from a public read bucket, is public.
 func isPrivateObject(bucket *storagetypes.BucketInfo, object *storagetypes.ObjectInfo) bool {
-	return object.GetVisibility() == storagetypes.VISIBILITY_TYPE_PRIVATE ||
-		(object.GetVisibility() == storagetypes.VISIBILITY_TYPE_INHERIT &&
-			bucket.GetVisibility() == storagetypes.VISIBILITY_TYPE_PRIVATE)
+	visibility := object.GetVisibility()
+	if visibility == storagetypes.VISIBILITY_TYPE_INHERIT {
+		visibility = bucket.GetVisibility()
+	}
+	return visibility != storagetypes.VISIBILITY_TYPE_PUBLIC_READ
 }
 
 func shouldConfirmCosmosTx(txHash string) bool {

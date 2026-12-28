@@ -2824,10 +2824,31 @@ func TestGateModular_getObjectByUniversalEndpointHandler(t *testing.T) {
 }
 
 func Test_isPrivateObject(t *testing.T) {
-	bucket := &storagetypes.BucketInfo{Visibility: 2}
-	object := &storagetypes.ObjectInfo{Visibility: 1}
-	result := isPrivateObject(bucket, object)
-	assert.Equal(t, false, result)
+	const (
+		unspecified = storagetypes.VISIBILITY_TYPE_UNSPECIFIED
+		publicRead  = storagetypes.VISIBILITY_TYPE_PUBLIC_READ
+		private     = storagetypes.VISIBILITY_TYPE_PRIVATE
+		inherit     = storagetypes.VISIBILITY_TYPE_INHERIT
+	)
+	cases := []struct {
+		object, bucket storagetypes.VisibilityType
+		want           bool
+	}{
+		{object: publicRead, bucket: private, want: false},
+		{object: publicRead, bucket: inherit, want: false},
+		{object: private, bucket: publicRead, want: true},
+		{object: inherit, bucket: publicRead, want: false},
+		{object: inherit, bucket: private, want: true},
+		{object: inherit, bucket: inherit, want: true},
+		{object: inherit, bucket: unspecified, want: true},
+		{object: unspecified, bucket: publicRead, want: true},
+	}
+	for _, tt := range cases {
+		t.Run(fmt.Sprintf("%s in %s", tt.object, tt.bucket), func(t *testing.T) {
+			got := isPrivateObject(&storagetypes.BucketInfo{Visibility: tt.bucket}, &storagetypes.ObjectInfo{Visibility: tt.object})
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func Test_checkIfRequestFromBrowser(t *testing.T) {
