@@ -109,6 +109,7 @@ func TestRejectUnsealIteratorReadsEveryUploadPastTheSealWindow(t *testing.T) {
 // secondary SPs 2 and 4.
 type staleUpload struct {
 	object        *storagetypes.ObjectInfo
+	shadow        *storagetypes.ShadowObjectInfo
 	meta          *spdb.UploadObjectMeta
 	familyPrimary uint32
 	familyGVGs    []uint32
@@ -178,6 +179,7 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 	}
 	chain.EXPECT().QueryStorageParams(gomock.Any()).
 		Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}, nil).AnyTimes()
+	chain.EXPECT().QueryShadowObjectInfo(gomock.Any(), "bucket", "object").Return(u.shadow, nil).AnyTimes()
 	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).
 		Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("p0")}}, u.integrityErr).AnyTimes()
 	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), uint32(1)).DoAndReturn(
@@ -214,6 +216,16 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 			hash.GenerateIntegrityHash([][]byte{{0}}), hash.GenerateIntegrityHash([][]byte{{1}}),
 		})
 	}
+	// update turns the upload into the content of an update that began the given time ago. The
+	// stored secondary signatures stay those of the sealed content.
+	update := func(u *staleUpload, age time.Duration) {
+		u.object.ObjectStatus = storagetypes.OBJECT_STATUS_SEALED
+		u.object.IsUpdating = true
+		u.shadow = &storagetypes.ShadowObjectInfo{
+			Id: u.object.Id, PayloadSize: 10, Version: 2, UpdatedAt: time.Now().Add(-age).Unix(),
+			Checksums: [][]byte{[]byte("n0"), []byte("n1"), []byte("n2")},
+		}
+	}
 	cases := []struct {
 		name    string
 		change  func(t *testing.T, u *staleUpload)
@@ -242,6 +254,12 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 		{"object sealed", func(_ *testing.T, u *staleUpload) {
 			u.object.ObjectStatus = storagetypes.OBJECT_STATUS_SEALED
 		}, []string{"delete progress"}, nil},
+		{"update, replicated", func(t *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			u.sign(t, u.shadow.Checksums)
+		}, []string{"seal", "delete progress"}, nil},
+		{"update, not replicated", func(_ *testing.T, u *staleUpload) { update(u, 48*time.Hour) }, []string{"reject", "delete progress"}, nil},
+		{"update began in the seal window", func(_ *testing.T, u *staleUpload) { update(u, time.Minute) }, nil, nil},
 		{"object deleted", func(_ *testing.T, u *staleUpload) {
 			u.objectErr = errors.New("rpc error: code = Unknown desc = No such object: unknown request")
 		}, []string{"delete progress"}, nil},

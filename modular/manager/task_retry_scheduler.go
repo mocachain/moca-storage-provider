@@ -303,6 +303,16 @@ func (s *TaskRetryScheduler) retryRejectUnsealTask(meta *spdb.UploadObjectMeta) 
 		return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 	}
 
+	if objectInfo.GetIsUpdating() {
+		if err = s.assignShadowObjectInfo(objectInfo); err != nil {
+			log.Errorw("failed to query shadow object info", "object_id", meta.ObjectID, "error", err)
+			return err
+		}
+		if objectInfo.GetUpdatedAt() > sqldb.GetCurrentUnixTime()-s.rejectUnsealThresholdSecond {
+			log.Infow("the update began in the seal window", "object_id", meta.ObjectID, "updated_at", objectInfo.GetUpdatedAt())
+			return nil
+		}
+	}
 	bucketInfo, err := chain.QueryBucketInfo(ctx, objectInfo.GetBucketName())
 	if err != nil {
 		log.Errorw("failed to query bucket info", "bucket", objectInfo.GetBucketName(), "error", err)
@@ -359,11 +369,6 @@ func (s *TaskRetryScheduler) isSealable(ctx context.Context, meta *spdb.UploadOb
 		return false, nil
 	}
 
-	if objectInfo.GetIsUpdating() {
-		if err = s.assignShadowObjectInfo(objectInfo); err != nil {
-			return false, err
-		}
-	}
 	checksums := objectInfo.GetChecksums()
 	if meta.IsAgentUpload {
 		checksums, err = s.makeCheckSumsForAgentUpload(ctx, objectInfo, meta.SecondaryEndpoints)

@@ -202,7 +202,7 @@ func (s *SpDBImpl) GetUploadMetasToRejectUnsealByRangeTS(limit int, startTS int6
 		return nil, fmt.Errorf("failed to query upload table: %s", result.Error)
 	}
 	for _, u := range uploadObjectProgresses {
-		// a signature that does not decode is left empty
+		// a list that does not decode is incomplete, and does not verify
 		secondarySignatures, _ := util.StringToBytesSlice(u.SecondarySignatures)
 		returnUploadObjectMetas = append(returnUploadObjectMetas, &corespdb.UploadObjectMeta{
 			ObjectID:              u.ObjectID,
