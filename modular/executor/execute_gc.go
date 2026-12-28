@@ -408,6 +408,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 	var (
 		gvgList         []*virtualgrouptypes.GlobalVirtualGroup
 		err             error
+		checkErr        error  // the first failed check of an object
 		startAfter      uint64 = 0
 		limit           uint32 = 100
 		objectList      []*metadatatypes.ObjectDetails
@@ -469,9 +470,12 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 				gcNum++
 				objectInfo := obj.GetObject().GetObjectInfo()
 				startAfter = obj.GetObject().GetObjectInfo().Id.Uint64()
-				if e.gcWorker.checkGVGMatchSP(ctx, objectInfo, piecestore.PrimarySPRedundancyIndex) == ErrInvalidRedundancyIndex {
+				matchErr := e.gcWorker.checkGVGMatchSP(ctx, objectInfo, piecestore.PrimarySPRedundancyIndex)
+				if matchErr == ErrInvalidRedundancyIndex {
 					err = e.gcWorker.deleteObjectSegmentsAndIntegrity(ctx, objectInfo)
 					log.CtxInfow(ctx, "succeed to delete objects by gvg and bucket for gc", "object", objectInfo, "error", err)
+				} else if checkErr == nil {
+					checkErr = matchErr
 				}
 				if gcNum%reportProgressPerN == 0 || index == len(objectList)-1 {
 					log.Infow("bucket migration gc report task", "current_gvg", gvg, "bucket_id", bucketID,
@@ -495,6 +499,10 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 		}
 	}
 
+	if err = checkErr; err != nil {
+		log.CtxErrorw(ctx, "failed to check all objects in gc bucket migration, the task has to run again", "bucket_id", bucketID, "error", err)
+		return
+	}
 	log.CtxInfow(ctx, "succeed to gc bucket migration by bucket id", "bucket_id", bucketID, "gvgs", gvgList, "vgfID", vgfID, "gc_num", gcNum)
 }
 

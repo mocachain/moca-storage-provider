@@ -10,7 +10,12 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -73,6 +78,74 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 			err := NewGCWorker(e).checkGVGMatchSP(context.Background(),
 				&storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}, tt.index)
 			assert.Equal(t, tt.wantDelete, err == ErrInvalidRedundancyIndex)
+		})
+	}
+}
+
+// A bucket with two objects has migrated to another SP.
+func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
+	cases := []struct {
+		name         string
+		firstErr     error // result of the chain query for the first object
+		wantDeleted  []string
+		wantFinished bool
+	}{
+		{name: "all objects checked", wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
+		{name: "first object not checked", firstErr: mockErr, wantDeleted: []string{"s2_s0"}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			const bucketID, familyID, self, other = uint64(5), uint32(2), uint32(1), uint32(9)
+			ctrl := gomock.NewController(t)
+			e := setup(t)
+			e.spID = self
+			e.gcWorker = NewGCWorker(e)
+			e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+			bucket := &storagetypes.BucketInfo{Id: sdkmath.NewUint(bucketID), GlobalVirtualGroupFamilyId: familyID}
+			group := &virtualgrouptypes.GlobalVirtualGroup{Id: 3, FamilyId: familyID, PrimarySpId: other}
+			var objects []*metadatatypes.ObjectDetails
+			for id := uint64(1); id <= 2; id++ {
+				objects = append(objects, &metadatatypes.ObjectDetails{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{
+					Id: sdkmath.NewUint(id), PayloadSize: 1, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED,
+				}}})
+			}
+
+			var last coretask.GCBucketMigrationTask
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.Task) error {
+				last = task.(coretask.GCBucketMigrationTask)
+				return nil
+			}).AnyTimes()
+			client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), bucketID).Return([]*virtualgrouptypes.GlobalVirtualGroup{group}, nil)
+			client.EXPECT().ListObjectsByGVGAndBucketForGC(gomock.Any(), group.Id, bucketID, uint64(0), gomock.Any()).Return(objects, nil)
+			client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{BucketInfo: bucket}, nil).Times(2)
+			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), bucketID, gomock.Any()).Return(group, nil).Times(2)
+			e.baseApp.SetGfSpClient(client)
+
+			chain := consensus.NewMockConsensus(ctrl)
+			chain.EXPECT().QueryBucketInfoById(gomock.Any(), bucketID).Return(bucket, nil)
+			first := chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, tt.firstErr)
+			chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, nil).After(first)
+			chain.EXPECT().QuerySwapInInfo(gomock.Any(), familyID, uint32(0)).Return(nil, errors.New("swap in info not exist")).AnyTimes()
+			chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(
+				&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}, nil).AnyTimes()
+			e.baseApp.SetConsensus(chain)
+
+			var deleted []string
+			store := piecestore.NewMockPieceStore(ctrl)
+			store.EXPECT().DeletePiece(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string) error {
+				deleted = append(deleted, key)
+				return nil
+			}).AnyTimes()
+			e.baseApp.SetPieceStore(store)
+			db := corespdb.NewMockSPDB(ctrl)
+			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).AnyTimes()
+			e.baseApp.SetGfSpDB(db)
+
+			e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: bucketID})
+			assert.Equal(t, tt.wantDeleted, deleted)
+			assert.Equal(t, tt.wantFinished, last.GetFinished())
+			assert.Equal(t, tt.wantFinished, last.Error() == nil)
 		})
 	}
 }
