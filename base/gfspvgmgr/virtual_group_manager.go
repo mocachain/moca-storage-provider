@@ -156,7 +156,7 @@ func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroup(vgfID uint32, filt
 	return vgfm.vgfIDToVgf[vgfID].GVGMap[globalVirtualGroupID], nil
 }
 
-func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroupForBucketMigrate(vgfFilter vgmgr.VGFPickFilter, gvgFilter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
+func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroupForBucketMigrate(vgfFilter *vgmgr.PickVGFFilter, gvgFilter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
 	var (
 		picker               FreeStorageSizeWeightPicker
 		globalVirtualGroupID uint32
@@ -237,7 +237,7 @@ func (sm *spManager) pickSPByFilter(filter vgmgr.SPPickFilter, healthChecker *He
 }
 
 func (sm *spManager) querySPByID(spID uint32) (*sptypes.StorageProvider, error) {
-	if sm.selfSP.GetId() == spID {
+	if sm.selfSP != nil && sm.selfSP.GetId() == spID {
 		return sm.selfSP, nil
 	}
 	for _, sp := range sm.otherSPs {
@@ -274,6 +274,8 @@ func NewVirtualGroupManager(selfOperatorAddress string, chainClient consensus.Co
 		selfOperatorAddress: selfOperatorAddress,
 		chainClient:         chainClient,
 		gfspClient:          gfspClient,
+		spManager:           &spManager{},
+		vgfManager:          &virtualGroupFamilyManager{},
 		freezeSPPool:        NewFreezeSPPool(),
 		healthChecker:       healthChecker,
 		gvgGCMap:            sync.Map{},
@@ -394,8 +396,8 @@ func (vgm *virtualGroupManager) refreshGVGMeta(byChain bool) {
 			}
 			deposited, deleted, err := vgm.monitorGVGUsage(gvg, vgParams, byChain)
 			if err != nil {
+				// the group stays in the list with its present size and stake
 				log.Errorw("failed to monitor global virtual group usage", "gvgID", gvg.Id, "error", err)
-				return
 			}
 			if deleted {
 				continue
@@ -456,12 +458,12 @@ func (vgm *virtualGroupManager) PickGlobalVirtualGroup(vgfID uint32, excludeGVGs
 // PickGlobalVirtualGroupForBucketMigrate picks a global virtual group(If failed to pick,
 // new GVG will be created by primary SP) in migrate bucket workflow.
 func (vgm *virtualGroupManager) PickGlobalVirtualGroupForBucketMigrate(filter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
-	vgm.mutex.RLock()
-	defer vgm.mutex.RUnlock()
 	vgfFilter, err := vgm.genVgfFilter()
 	if err != nil {
 		return nil, err
 	}
+	vgm.mutex.RLock()
+	defer vgm.mutex.RUnlock()
 	return vgm.vgfManager.pickGlobalVirtualGroupForBucketMigrate(vgfFilter, filter)
 }
 
@@ -509,6 +511,8 @@ func (vgm *virtualGroupManager) QuerySPByID(spID uint32) (*sptypes.StorageProvid
 	return vgm.chainClient.QuerySPByID(context.Background(), spID)
 }
 
+// genVgfFilter returns the families that the chain reports as available, or nil to allow every
+// family if that query fails. It takes the lock itself, so the caller must not hold it.
 func (vgm *virtualGroupManager) genVgfFilter() (*vgmgr.PickVGFFilter, error) {
 	vgm.mutex.RLock()
 	vgfIDs := make([]uint32, len(vgm.vgfManager.vgfIDToVgf))
@@ -544,8 +548,8 @@ func (vgm *virtualGroupManager) releaseSPAndGVGLoop() {
 	ticker := time.NewTicker(ReleaseSPJobInterval)
 	for range ticker.C {
 		vgm.mutex.RLock()
-		if vgm.spManager == nil {
-			log.Warnw("failed to init sp manager")
+		if vgm.vgParams == nil {
+			log.Warnw("no refresh has finished yet, keep the frozen sps")
 			vgm.mutex.RUnlock()
 			continue
 		}
