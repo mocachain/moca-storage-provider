@@ -237,7 +237,7 @@ func (sm *spManager) pickSPByFilter(filter vgmgr.SPPickFilter, healthChecker *He
 }
 
 func (sm *spManager) querySPByID(spID uint32) (*sptypes.StorageProvider, error) {
-	if sm.selfSP.GetId() == spID {
+	if sm.selfSP != nil && sm.selfSP.GetId() == spID {
 		return sm.selfSP, nil
 	}
 	for _, sp := range sm.otherSPs {
@@ -547,6 +547,14 @@ func (vgm *virtualGroupManager) ReleaseAllSP() {
 func (vgm *virtualGroupManager) releaseSPAndGVGLoop() {
 	ticker := time.NewTicker(ReleaseSPJobInterval)
 	for range ticker.C {
+		vgm.mutex.RLock()
+		if vgm.vgParams == nil {
+			log.Warnw("no refresh has finished yet, keep the frozen sps")
+			vgm.mutex.RUnlock()
+			continue
+		}
+		vgm.mutex.RUnlock()
+
 		vgm.freezeSPPool.ReleaseSP()
 		vgm.mutex.RLock()
 		aliveSP := make([]*sptypes.StorageProvider, 0)

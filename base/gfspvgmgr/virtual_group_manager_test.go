@@ -307,6 +307,7 @@ func TestVirtualGroupManager_FailedFirstRefresh(t *testing.T) {
 	chain := consensus.NewMockConsensus(ctrl)
 	chain.EXPECT().ListSPs(gomock.Any()).Return(nil, errors.New("node is down")).AnyTimes()
 	chain.EXPECT().QuerySPByID(gomock.Any(), uint32(2)).Return(&sptypes.StorageProvider{Id: 2}, nil)
+	chain.EXPECT().QuerySPByID(gomock.Any(), uint32(0)).Return(nil, errors.New("no such sp"))
 	vgm, err := NewVirtualGroupManager("operator", chain, gfspclient.NewMockGfSpClientAPI(ctrl), false)
 	assert.NoError(t, err)
 
@@ -321,6 +322,8 @@ func TestVirtualGroupManager_FailedFirstRefresh(t *testing.T) {
 	sp, err := vgm.QuerySPByID(2)
 	assert.NoError(t, err)
 	assert.Equal(t, uint32(2), sp.GetId())
+	_, err = vgm.QuerySPByID(0)
+	assert.Error(t, err, "an unknown id must not return the missing own SP")
 }
 
 type anyGVGFilter struct{}
