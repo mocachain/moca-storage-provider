@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -60,12 +61,6 @@ func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _
 }
 
 func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBlock, policy *permissiontypes.EventPutPolicy) (map[string][]interface{}, error) {
-	var expireTime int64
-	if policy.ExpirationTime == nil {
-		expireTime = 0
-	} else {
-		expireTime = policy.ExpirationTime.Unix()
-	}
 	p := &models.Permission{
 		PrincipalType:   int32(policy.Principal.Type),
 		PrincipalValue:  policy.Principal.Value,
@@ -73,7 +68,7 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 		ResourceID:      common.BigToHash(policy.ResourceId.BigInt()),
 		PolicyID:        common.BigToHash(policy.PolicyId.BigInt()),
 		CreateTimestamp: block.Block.Time.Unix(),
-		ExpirationTime:  expireTime,
+		ExpirationTime:  util.ExpirationToUnix(policy.ExpirationTime),
 	}
 
 	statements := make([]*models.Statements, 0)
@@ -87,12 +82,10 @@ func (m *Module) handlePutPolicy(ctx context.Context, block *tmctypes.ResultBloc
 			actionValue |= 1 << value
 		}
 		s := &models.Statements{
-			PolicyID:    common.BigToHash(policy.PolicyId.BigInt()),
-			Effect:      statement.Effect.String(),
-			ActionValue: actionValue,
-		}
-		if statement.ExpirationTime != nil {
-			s.ExpirationTime = statement.ExpirationTime.UTC().Unix()
+			PolicyID:       common.BigToHash(policy.PolicyId.BigInt()),
+			Effect:         statement.Effect.String(),
+			ActionValue:    actionValue,
+			ExpirationTime: util.ExpirationToUnix(statement.ExpirationTime),
 		}
 		if statement.LimitSize != nil {
 			s.LimitSize = statement.LimitSize.Value

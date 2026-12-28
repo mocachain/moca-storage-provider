@@ -2,6 +2,7 @@ package util
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -19,4 +20,16 @@ func Test_GetTagString(t *testing.T) {
 	var emptyTags storagetypes.ResourceTags
 	tagStr = GetTagJson(&emptyTags)
 	assert.Equal(t, "", string(tagStr))
+}
+
+func TestExpirationToUnix(t *testing.T) {
+	at := func(seconds int64) *time.Time {
+		v := time.Unix(seconds, 0)
+		return &v
+	}
+	assert.Equal(t, int64(0), ExpirationToUnix(nil))
+	assert.Equal(t, int64(1), ExpirationToUnix(at(0)))
+	assert.Equal(t, int64(1), ExpirationToUnix(at(-5)))
+	assert.Equal(t, int64(1), ExpirationToUnix(&time.Time{}))
+	assert.Equal(t, int64(1700000000), ExpirationToUnix(at(1700000000)))
 }
