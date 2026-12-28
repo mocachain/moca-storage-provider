@@ -168,6 +168,27 @@ func TestSpDBImpl_GetUploadStateFailure(t *testing.T) {
 	assert.Equal(t, "failed to query upload table", result2)
 }
 
+func TestSpDBImpl_GetUploadMetasToRejectUnsealByRangeTSReadsTheSealFields(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `upload_object_progress` WHERE create_timestamp_second > ? and create_timestamp_second <= ? ORDER BY create_timestamp_second ASC LIMIT 2").
+		WithArgs(int64(1), int64(5)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"object_id", "global_virtual_group_id", "secondary_endpoints", "secondary_signatures",
+			"create_timestamp_second", "is_agent_upload",
+		}).
+			AddRow(10, 7, "sp2,sp4", "0a,0b", 2, true).
+			AddRow(11, 0, "", "not hex", 3, false))
+
+	result, err := s.GetUploadMetasToRejectUnsealByRangeTS(2, 1, 5)
+	assert.NoError(t, err)
+	assert.Len(t, result, 2)
+	assert.Equal(t, &corespdb.UploadObjectMeta{
+		ObjectID: 10, GlobalVirtualGroupID: 7, SecondaryEndpoints: []string{"sp2", "sp4"},
+		SecondarySignatures: [][]byte{{0x0a}, {0x0b}}, CreateTimeStampSecond: 2, IsAgentUpload: true,
+	}, result[0])
+	assert.Equal(t, uint64(11), result[1].ObjectID)
+}
+
 func TestSpDBImpl_GetUploadMetasToReplicateSuccess1(t *testing.T) {
 	t.Log("Success case description: not expired")
 	var (

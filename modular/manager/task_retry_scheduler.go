@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	"gorm.io/gorm"
 )
 
 const (
@@ -39,7 +42,8 @@ const (
 	maxLengthOfNextExecutionBackOffMap = 100000
 )
 
-const maxRetryBackoffDuration = time.Duration(1<<63 - 1)
+// maxRetryBackoffDuration is the longest a failed task waits before its next retry.
+const maxRetryBackoffDuration = time.Hour
 
 func retryBackoffDuration(triedTimes int64) time.Duration {
 	if triedTimes < 0 {
@@ -56,16 +60,16 @@ func retryBackoffDuration(triedTimes int64) time.Duration {
 	return time.Duration(multiplier * interval)
 }
 
-type RetryTaskType int32
+type RetryTaskType string
 
 const (
-	retryReplicate    RetryTaskType = 0
-	retrySeal         RetryTaskType = 1
-	retryRejectUnseal RetryTaskType = 2
+	retryReplicate    RetryTaskType = "replicate"
+	retrySeal         RetryTaskType = "seal"
+	retryRejectUnseal RetryTaskType = "reject unseal"
 )
 
+// TaskRetryInfo is the backoff of an upload whose last retry failed.
 type TaskRetryInfo struct {
-	TaskKey           string
 	TriedTimes        int64
 	NextExecutionTime time.Time
 }
@@ -74,9 +78,6 @@ type TaskRetryInfo struct {
 type TaskRetryScheduler struct {
 	manager                     *ManageModular
 	rejectUnsealThresholdSecond int64
-	replicateTaskBackOffMap     map[string]*TaskRetryInfo
-	sealTaskBackOffMap          map[string]*TaskRetryInfo
-	rejectUnsealTaskBackOffMap  map[string]*TaskRetryInfo
 }
 
 // NewTaskRetryScheduler returns a task retry scheduler instance.
@@ -88,198 +89,51 @@ func NewTaskRetryScheduler(m *ManageModular) *TaskRetryScheduler {
 	return &TaskRetryScheduler{
 		manager:                     m,
 		rejectUnsealThresholdSecond: rejectUnsealThresholdSecond,
-		replicateTaskBackOffMap:     make(map[string]*TaskRetryInfo),
-		sealTaskBackOffMap:          make(map[string]*TaskRetryInfo),
-		rejectUnsealTaskBackOffMap:  make(map[string]*TaskRetryInfo),
 	}
 }
 
 // Start is used to start the task retry scheduler.
 func (s *TaskRetryScheduler) Start() {
-	go s.startReplicateTaskRetry()
-	go s.startSealTaskRetry()
-	go s.startRejectUnsealTaskRetry()
+	go s.startTaskRetry(retryReplicate, s.retryReplicateTask)
+	go s.startTaskRetry(retrySeal, s.retrySealTask)
+	go s.startTaskRetry(retryRejectUnseal, s.retryRejectUnsealTask)
 	log.Info("task retry scheduler startup")
 }
 
-func (s *TaskRetryScheduler) resetReplicateTaskBackoffMap() {
-	if len(s.replicateTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.replicateTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-func (s *TaskRetryScheduler) resetSealTaskBackoffMap() {
-	if len(s.sealTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.sealTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-func (s *TaskRetryScheduler) resetRejectUnsealTaskBackoffMap() {
-	if len(s.rejectUnsealTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.rejectUnsealTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-
-func (s *TaskRetryScheduler) startReplicateTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
+// startTaskRetry runs a retry pass over the uploads of taskType, pauses, and starts over.
+func (s *TaskRetryScheduler) startTaskRetry(taskType RetryTaskType, retry func(*spdb.UploadObjectMeta) error) {
+	backoffs := make(map[uint64]TaskRetryInfo)
+	for loopNumber := uint64(0); ; loopNumber++ {
 		time.Sleep(retryIntervalSecond * 100)
-		s.resetReplicateTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retryReplicate, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry replicate", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retryReplicate, iter.Value().ObjectID)
-			if _, existed := s.replicateTaskBackOffMap[taskKey]; !existed {
-				s.replicateTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.replicateTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry replicate task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.replicateTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retryReplicateTask(iter.Value())
-			s.replicateTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.replicateTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.replicateTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry replicate task",
-					"task", iter.Value(), "TaskRetryInfo", s.replicateTaskBackOffMap[taskKey])
-			} else {
-				delete(s.replicateTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry replicate task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+		if len(backoffs) > maxLengthOfNextExecutionBackOffMap {
+			clear(backoffs)
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
+		iter := NewTaskIterator(s.manager.baseApp.GfSpDB(), taskType, s.rejectUnsealThresholdSecond)
+		log.Infow("start a new loop to retry tasks", "task_type", taskType, "iterator", iter, "loop_number", loopNumber)
+		retryPass(iter, backoffs, retry)
 	}
 }
 
-func (s *TaskRetryScheduler) startSealTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
-		time.Sleep(retryIntervalSecond * 100)
-		s.resetSealTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retrySeal, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry seal", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retrySeal, iter.Value().ObjectID)
-			if _, existed := s.sealTaskBackOffMap[taskKey]; !existed {
-				s.sealTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.sealTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry seal task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.sealTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retrySealTask(iter.Value())
-			s.sealTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.sealTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.sealTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry seal task",
-					"task", iter.Value(), "TaskRetryInfo", s.sealTaskBackOffMap[taskKey])
-			} else {
-				delete(s.sealTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry seal task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+// retryPass walks iter once and calls retry on each upload whose backoff is over. backoffs holds
+// the uploads whose last retry failed, by object id.
+func retryPass(iter *TaskIterator, backoffs map[uint64]TaskRetryInfo, retry func(*spdb.UploadObjectMeta) error) {
+	for ; iter.Valid(); iter.Next() {
+		task := iter.Value()
+		info := backoffs[task.ObjectID]
+		if info.NextExecutionTime.After(time.Now()) {
+			log.Infow("skip retry task in backoff", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info)
+			continue
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
-	}
-}
-
-func (s *TaskRetryScheduler) startRejectUnsealTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
-		time.Sleep(retryIntervalSecond * 100)
-		s.resetRejectUnsealTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retryRejectUnseal, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry reject unseal task", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retryRejectUnseal, iter.Value().ObjectID)
-			if _, existed := s.rejectUnsealTaskBackOffMap[taskKey]; !existed {
-				s.rejectUnsealTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.rejectUnsealTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry reject unseal task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.rejectUnsealTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retryRejectUnsealTask(iter.Value())
-			s.rejectUnsealTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.rejectUnsealTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.rejectUnsealTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry reject unseal task",
-					"task", iter.Value(), "TaskRetryInfo", s.rejectUnsealTaskBackOffMap[taskKey])
-			} else {
-				delete(s.rejectUnsealTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry reject unseal task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+		time.Sleep(retryIntervalSecond)
+		err := retry(task)
+		info.TriedTimes++
+		if err != nil {
+			info.NextExecutionTime = time.Now().Add(retryBackoffDuration(info.TriedTimes))
+			backoffs[task.ObjectID] = info
+		} else {
+			delete(backoffs, task.ObjectID)
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
+		log.Infow("retry task", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info, "error", err)
 	}
 }
 
@@ -428,38 +282,115 @@ func (s *TaskRetryScheduler) retrySealTask(meta *spdb.UploadObjectMeta) error {
 	}
 }
 
-// retryRejectTask is used to send reject unseal tx to chain.
+// retryRejectUnsealTask finishes an upload that missed the seal window: it seals the upload if the
+// chain still accepts the stored secondary signatures, and sends a reject unseal tx otherwise.
+// The progress of an upload that this SP can no longer seal or reject is deleted.
 // This task is very lightweight and therefore executed directly inside the scheduler.
 func (s *TaskRetryScheduler) retryRejectUnsealTask(meta *spdb.UploadObjectMeta) error {
-	var (
-		err             error
-		objectInfo      *storagetypes.ObjectInfo
-		rejectUnsealMsg *storagetypes.MsgRejectSealObject
-	)
-
-	objectInfo, err = s.manager.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(meta.ObjectID))
+	ctx := context.Background()
+	chain := s.manager.baseApp.Consensus()
+	objectInfo, err := chain.QueryObjectInfoByID(ctx, util.Uint64ToString(meta.ObjectID))
 	if err != nil {
 		log.Errorw("failed to query object info", "object_id", meta.ObjectID, "error", err)
-		if !isNotFound(err) { // the object maybe deleted.
-			time.Sleep(backoffIntervalSecond)
+		if isNotFound(err) {
+			return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 		}
+		time.Sleep(backoffIntervalSecond)
 		return err
 	}
 	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_CREATED && !objectInfo.GetIsUpdating() {
 		log.Infow("object is not in create status nor being updated", "object_info", objectInfo)
-		return fmt.Errorf("object is not in create status nor being updated")
+		return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 	}
 
-	rejectUnsealMsg = &storagetypes.MsgRejectSealObject{
+	if objectInfo.GetIsUpdating() {
+		if err = s.assignShadowObjectInfo(objectInfo); err != nil {
+			log.Errorw("failed to query shadow object info", "object_id", meta.ObjectID, "error", err)
+			return err
+		}
+		if objectInfo.GetUpdatedAt() > sqldb.GetCurrentUnixTime()-s.rejectUnsealThresholdSecond {
+			log.Infow("the update began in the seal window", "object_id", meta.ObjectID, "updated_at", objectInfo.GetUpdatedAt())
+			return nil
+		}
+	}
+	bucketInfo, err := chain.QueryBucketInfo(ctx, objectInfo.GetBucketName())
+	if err != nil {
+		log.Errorw("failed to query bucket info", "bucket", objectInfo.GetBucketName(), "error", err)
+		return err
+	}
+	family, err := chain.QueryVirtualGroupFamily(ctx, bucketInfo.GetGlobalVirtualGroupFamilyId())
+	if err != nil {
+		log.Errorw("failed to query virtual group family", "bucket_info", bucketInfo, "error", err)
+		return err
+	}
+	selfSPID, err := s.manager.getSPID()
+	if err != nil {
+		log.Errorw("failed to get self sp id", "error", err)
+		return err
+	}
+	if family.GetPrimarySpId() != selfSPID {
+		log.Infow("another sp serves the bucket now", "object_id", meta.ObjectID, "family", family)
+		return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
+	}
+
+	sealable, err := s.isSealable(ctx, meta, objectInfo, family)
+	if err != nil {
+		log.Errorw("failed to check the secondary signatures", "object_id", meta.ObjectID, "error", err)
+		return err
+	}
+	if sealable {
+		return s.retrySealTask(meta)
+	}
+	err = sendAndConfirmRejectUnsealObjectTx(s.manager.baseApp, &storagetypes.MsgRejectSealObject{
 		Operator:   s.manager.baseApp.OperatorAddress(),
 		BucketName: objectInfo.GetBucketName(),
 		ObjectName: objectInfo.GetObjectName(),
-	}
-	err = sendAndConfirmRejectUnsealObjectTx(s.manager.baseApp, rejectUnsealMsg)
+	})
 	if err == nil {
-		_ = s.manager.baseApp.GfSpDB().DeleteUploadProgress(objectInfo.Id.Uint64())
+		_ = s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 	}
 	return err
+}
+
+// isSealable reports whether the chain accepts a seal with the gvg and secondary signatures in
+// meta: the gvg is in the bucket's family, and each signature verifies for its secondary SP.
+func (s *TaskRetryScheduler) isSealable(ctx context.Context, meta *spdb.UploadObjectMeta,
+	objectInfo *storagetypes.ObjectInfo, family *virtualgrouptypes.GlobalVirtualGroupFamily,
+) (bool, error) {
+	chain := s.manager.baseApp.Consensus()
+	if len(meta.SecondarySignatures) == 0 || !slices.Contains(family.GetGlobalVirtualGroupIds(), meta.GlobalVirtualGroupID) {
+		return false, nil
+	}
+	gvg, err := chain.QueryGlobalVirtualGroup(ctx, meta.GlobalVirtualGroupID)
+	if err != nil {
+		return false, err
+	}
+	if len(gvg.GetSecondarySpIds()) != len(meta.SecondarySignatures) {
+		return false, nil
+	}
+
+	checksums := objectInfo.GetChecksums()
+	if meta.IsAgentUpload {
+		checksums, err = s.makeCheckSumsForAgentUpload(ctx, objectInfo, meta.SecondaryEndpoints)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	signHash := storagetypes.NewSecondarySpSealObjectSignDoc(s.manager.baseApp.ChainID(), gvg.GetId(),
+		objectInfo.Id, storagetypes.GenerateHash(checksums)).GetBlsSignHash()
+	for i, spID := range gvg.GetSecondarySpIds() {
+		sp, queryErr := chain.QuerySPByID(ctx, spID)
+		if queryErr != nil {
+			return false, queryErr
+		}
+		if verifySecondarySpBlsSignature(sp.GetBlsKey(), meta.SecondarySignatures[i], signHash[:], spID) != nil {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func sendAndConfirmSealObjectTx(baseApp *gfspapp.GfSpBaseApp, msg *storagetypes.MsgSealObject) error {
@@ -533,7 +464,6 @@ func NewTaskIterator(db spdb.SPDB, taskType RetryTaskType, rejectUnsealThreshold
 	case retrySeal:
 		startTS = sqldb.GetCurrentUnixTime() - rejectUnsealThresholdSecond
 	case retryRejectUnseal:
-		startTS = sqldb.GetCurrentUnixTime() - 2*rejectUnsealThresholdSecond
 		endTS = sqldb.GetCurrentUnixTime() - rejectUnsealThresholdSecond
 	}
 	prefetchFunc = func(iter *TaskIterator) ([]*spdb.UploadObjectMeta, error) {
@@ -606,9 +536,9 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 	}
 	expectChecksums := make([][]byte, 0)
 	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
-	params, err := s.manager.baseApp.Consensus().QueryStorageParams(ctx)
+	params, err := s.manager.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, objectInfo.GetLatestUpdatedTime())
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to QueryStorageParams",
+		log.CtxErrorw(ctx, "failed to query storage params by timestamp",
 			"objectID", objectInfo.Id.Uint64(), "error", err)
 		return nil, err
 	}
