@@ -16,6 +16,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
@@ -127,6 +128,48 @@ func TestExecuteModular_HandleSealObjectTask(t *testing.T) {
 			tt.fn().HandleSealObjectTask(context.TODO(), tt.task)
 		})
 	}
+}
+
+func TestExecuteModular_HandleSealObjectTask_SendsTheChecksumsOfAllPieces(t *testing.T) {
+	e := setup(t)
+	e.maxListenSealRetry = 1
+	ctrl := gomock.NewController(t)
+	pieceChecksums := func(redundancyIdx int32) [][]byte {
+		return [][]byte{hash.GenerateChecksum([]byte{byte(redundancyIdx)})}
+	}
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).Return(
+		&corespdb.IntegrityMeta{PieceChecksumList: pieceChecksums(piecestore.PrimarySPRedundancyIndex)}, nil)
+	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), uint32(1)).DoAndReturn(
+		func(_ uint64, redundancyIdx int32, _ uint32) ([][]byte, error) {
+			return pieceChecksums(redundancyIdx), nil
+		}).AnyTimes()
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	con := consensus.NewMockConsensus(ctrl)
+	con.EXPECT().ListenObjectSeal(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+	e.baseApp.SetConsensus(con)
+	var sent [][]byte
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().SealObjectV2(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, msg *storagetypes.MsgSealObjectV2) (string, error) {
+			sent = msg.GetExpectChecksums()
+			return "hash", nil
+		})
+	e.baseApp.SetGfSpClient(client)
+
+	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}
+	task := &gfsptask.GfSpSealObjectTask{}
+	task.InitSealObjectTask(1, &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 8}, params, 0,
+		[]string{"sp0", "sp1", "sp2"}, mustMarshalBLSSignatures(t, 3), 0, 0, true)
+	e.HandleSealObjectTask(context.Background(), task)
+
+	assert.NoError(t, task.Error())
+	var want [][]byte
+	for redundancyIdx := int32(piecestore.PrimarySPRedundancyIndex); redundancyIdx < 3; redundancyIdx++ {
+		want = append(want, hash.GenerateIntegrityHash(pieceChecksums(redundancyIdx)))
+	}
+	assert.Equal(t, want, sent)
 }
 
 func TestExecuteModular_sealObject(t *testing.T) {
