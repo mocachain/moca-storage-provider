@@ -40,9 +40,17 @@ func (db *DB) SaveGVGToSQL(ctx context.Context, gvg *models.GlobalVirtualGroup) 
 	return stat.SQL.String(), stat.Vars
 }
 
+// UpdateGVGToSQL updates a gvg and keeps the stored SP ids that the given gvg doesn't have.
 func (db *DB) UpdateGVGToSQL(ctx context.Context, gvg *models.GlobalVirtualGroup) (string, []interface{}) {
+	columns := []string{"stored_size", "total_deposit", "update_at", "update_tx_hash", "update_time"}
+	if gvg.PrimarySpId != 0 {
+		columns = append(columns, "primary_sp_id")
+	}
+	if len(gvg.SecondarySpIds) != 0 {
+		columns = append(columns, "secondary_sp_ids")
+	}
 	stat := db.Db.Session(&gorm.Session{DryRun: true}).Model(&models.GlobalVirtualGroup{}).
-		Select("primary_sp_id", "secondary_sp_ids", "stored_size", "total_deposit", "update_at", "update_tx_hash", "update_time").
+		Select(columns).
 		Where("global_virtual_group_id = ?", gvg.GlobalVirtualGroupId).
 		Updates(gvg).Statement
 	return stat.SQL.String(), stat.Vars
