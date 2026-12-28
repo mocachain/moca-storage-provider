@@ -3,10 +3,12 @@ package group
 import (
 	"context"
 	"errors"
+	"strings"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/cosmos/gogoproto/proto"
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
@@ -218,7 +220,9 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 		}
 		accountIDs := make([]common.Address, 0, len(membersToDelete))
 		for _, memberToDelete := range membersToDelete {
-			accountIDs = append(accountIDs, common.HexToAddress(memberToDelete))
+			if accountID := memberAddress(memberToDelete); accountID != (common.Address{}) {
+				accountIDs = append(accountIDs, accountID)
+			}
 		}
 		k, v := m.db.BatchDeleteGroupMemberToSQL(ctx, groupItem, common.BigToHash(updateGroupMember.GroupId.BigInt()), accountIDs)
 		res[k] = v
@@ -254,18 +258,31 @@ func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.Res
 	return map[string][]interface{}{k: v}
 }
 
-// memberRows returns a copy of the group for each member.
+// memberRows returns a copy of the group for each member. The row of the zero address is the group itself.
 func memberRows(block *tmctypes.ResultBlock, group models.Group, members []*storagetypes.EventGroupMemberDetail) []*models.Group {
 	group.CreateAt, group.CreateTime = block.Block.Height, block.Block.Time.UTC().Unix()
 	group.UpdateAt, group.UpdateTime = group.CreateAt, group.CreateTime
 	rows := make([]*models.Group, 0, len(members))
 	for _, member := range members {
 		row := group
-		row.AccountID = common.HexToAddress(member.Member)
+		row.AccountID = memberAddress(member.Member)
+		if row.AccountID == (common.Address{}) {
+			continue
+		}
 		row.ExpirationTime = util.ExpirationToUnix(member.ExpirationTime)
 		rows = append(rows, &row)
 	}
 	return rows
+}
+
+// memberAddress reads the address of a member like the chain, which takes hex and bech32.
+func memberAddress(member string) common.Address {
+	if strings.HasPrefix(member, "mc") {
+		if _, address, err := bech32.DecodeAndConvert(member); err == nil {
+			return common.BytesToAddress(address)
+		}
+	}
+	return common.HexToAddress(member)
 }
 
 func (m *Module) handleUpdateGroupExtra(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGroupExtra *storagetypes.EventUpdateGroupExtra) map[string][]interface{} {
