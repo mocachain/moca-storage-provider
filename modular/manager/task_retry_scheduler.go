@@ -56,16 +56,16 @@ func retryBackoffDuration(triedTimes int64) time.Duration {
 	return time.Duration(multiplier * interval)
 }
 
-type RetryTaskType int32
+type RetryTaskType string
 
 const (
-	retryReplicate    RetryTaskType = 0
-	retrySeal         RetryTaskType = 1
-	retryRejectUnseal RetryTaskType = 2
+	retryReplicate    RetryTaskType = "replicate"
+	retrySeal         RetryTaskType = "seal"
+	retryRejectUnseal RetryTaskType = "reject unseal"
 )
 
+// TaskRetryInfo is the backoff of an upload whose last retry failed.
 type TaskRetryInfo struct {
-	TaskKey           string
 	TriedTimes        int64
 	NextExecutionTime time.Time
 }
@@ -74,9 +74,6 @@ type TaskRetryInfo struct {
 type TaskRetryScheduler struct {
 	manager                     *ManageModular
 	rejectUnsealThresholdSecond int64
-	replicateTaskBackOffMap     map[string]*TaskRetryInfo
-	sealTaskBackOffMap          map[string]*TaskRetryInfo
-	rejectUnsealTaskBackOffMap  map[string]*TaskRetryInfo
 }
 
 // NewTaskRetryScheduler returns a task retry scheduler instance.
@@ -88,198 +85,52 @@ func NewTaskRetryScheduler(m *ManageModular) *TaskRetryScheduler {
 	return &TaskRetryScheduler{
 		manager:                     m,
 		rejectUnsealThresholdSecond: rejectUnsealThresholdSecond,
-		replicateTaskBackOffMap:     make(map[string]*TaskRetryInfo),
-		sealTaskBackOffMap:          make(map[string]*TaskRetryInfo),
-		rejectUnsealTaskBackOffMap:  make(map[string]*TaskRetryInfo),
 	}
 }
 
 // Start is used to start the task retry scheduler.
 func (s *TaskRetryScheduler) Start() {
-	go s.startReplicateTaskRetry()
-	go s.startSealTaskRetry()
-	go s.startRejectUnsealTaskRetry()
+	go s.startTaskRetry(retryReplicate, s.retryReplicateTask)
+	go s.startTaskRetry(retrySeal, s.retrySealTask)
+	go s.startTaskRetry(retryRejectUnseal, s.retryRejectUnsealTask)
 	log.Info("task retry scheduler startup")
 }
 
-func (s *TaskRetryScheduler) resetReplicateTaskBackoffMap() {
-	if len(s.replicateTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.replicateTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-func (s *TaskRetryScheduler) resetSealTaskBackoffMap() {
-	if len(s.sealTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.sealTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-func (s *TaskRetryScheduler) resetRejectUnsealTaskBackoffMap() {
-	if len(s.rejectUnsealTaskBackOffMap) > maxLengthOfNextExecutionBackOffMap {
-		s.rejectUnsealTaskBackOffMap = make(map[string]*TaskRetryInfo)
-	}
-}
-
-func (s *TaskRetryScheduler) startReplicateTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
+// startTaskRetry runs a retry pass over the uploads of taskType, pauses, and starts over.
+func (s *TaskRetryScheduler) startTaskRetry(taskType RetryTaskType, retry func(*spdb.UploadObjectMeta) error) {
+	backoffs := make(map[uint64]TaskRetryInfo)
+	for loopNumber := uint64(0); ; loopNumber++ {
 		time.Sleep(retryIntervalSecond * 100)
-		s.resetReplicateTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retryReplicate, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry replicate", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retryReplicate, iter.Value().ObjectID)
-			if _, existed := s.replicateTaskBackOffMap[taskKey]; !existed {
-				s.replicateTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.replicateTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry replicate task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.replicateTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retryReplicateTask(iter.Value())
-			s.replicateTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.replicateTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.replicateTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry replicate task",
-					"task", iter.Value(), "TaskRetryInfo", s.replicateTaskBackOffMap[taskKey])
-			} else {
-				delete(s.replicateTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry replicate task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+		if len(backoffs) > maxLengthOfNextExecutionBackOffMap {
+			clear(backoffs)
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
+		iter := NewTaskIterator(s.manager.baseApp.GfSpDB(), taskType, s.rejectUnsealThresholdSecond)
+		log.Infow("start a new loop to retry tasks", "task_type", taskType, "iterator", iter, "loop_number", loopNumber)
+		retryPass(iter, backoffs, retry)
 	}
 }
 
-func (s *TaskRetryScheduler) startSealTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
-		time.Sleep(retryIntervalSecond * 100)
-		s.resetSealTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retrySeal, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry seal", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retrySeal, iter.Value().ObjectID)
-			if _, existed := s.sealTaskBackOffMap[taskKey]; !existed {
-				s.sealTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.sealTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry seal task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.sealTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retrySealTask(iter.Value())
-			s.sealTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.sealTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.sealTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry seal task",
-					"task", iter.Value(), "TaskRetryInfo", s.sealTaskBackOffMap[taskKey])
-			} else {
-				delete(s.sealTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry seal task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+// retryPass walks iter once and calls retry on each upload whose backoff is over. backoffs holds
+// the uploads whose last retry failed, by object id.
+func retryPass(iter *TaskIterator, backoffs map[uint64]TaskRetryInfo, retry func(*spdb.UploadObjectMeta) error) {
+	for iter.Valid() {
+		time.Sleep(retryIntervalSecond)
+		task := iter.Value()
+		info := backoffs[task.ObjectID]
+		if info.NextExecutionTime.After(time.Now()) {
+			log.Infow("skip retry task in backoff", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info)
+			continue
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
-	}
-}
-
-func (s *TaskRetryScheduler) startRejectUnsealTaskRetry() {
-	var (
-		iter                   *TaskIterator
-		err                    error
-		loopNumber             uint64
-		currentLoopRetryNumber uint64
-		totalRetryNumber       uint64
-	)
-
-	for {
-		time.Sleep(retryIntervalSecond * 100)
-		s.resetRejectUnsealTaskBackoffMap()
-		iter = NewTaskIterator(s.manager.baseApp.GfSpDB(), retryRejectUnseal, s.rejectUnsealThresholdSecond)
-		log.Infow("start a new loop to retry reject unseal task", "iterator", iter,
-			"loop_number", loopNumber, "total_retry_number", totalRetryNumber)
-
-		for iter.Valid() {
-			time.Sleep(retryIntervalSecond)
-			taskKey := fmt.Sprintf("%d_%d", retryRejectUnseal, iter.Value().ObjectID)
-			if _, existed := s.rejectUnsealTaskBackOffMap[taskKey]; !existed {
-				s.rejectUnsealTaskBackOffMap[taskKey] = &TaskRetryInfo{
-					TaskKey:           taskKey,
-					TriedTimes:        0,
-					NextExecutionTime: time.Now(),
-				}
-			}
-			if s.rejectUnsealTaskBackOffMap[taskKey].NextExecutionTime.After(time.Now()) { // skip this task as it can only be executed after the "nextExecutionTime" stored in the map
-				log.Infow("skip for retry reject unseal task, as the nextExecutionTime is in the future",
-					"task", iter.Value(), "TaskRetryInfo", s.rejectUnsealTaskBackOffMap[taskKey])
-				continue
-			}
-			// ignore retry error, this task can be retried in next loop.
-			err = s.retryRejectUnsealTask(iter.Value())
-			s.rejectUnsealTaskBackOffMap[taskKey].TriedTimes += 1
-			if err != nil {
-				s.rejectUnsealTaskBackOffMap[taskKey].NextExecutionTime = time.Now().Add(retryBackoffDuration(s.rejectUnsealTaskBackOffMap[taskKey].TriedTimes))
-				log.Infow("reset backoff execution time for retry reject unseal task",
-					"task", iter.Value(), "TaskRetryInfo", s.rejectUnsealTaskBackOffMap[taskKey])
-			} else {
-				delete(s.rejectUnsealTaskBackOffMap, taskKey)
-			}
-			currentLoopRetryNumber++
-			totalRetryNumber++
-			log.Infow("retry reject unseal task",
-				"task", iter.Value(), "loop_number", loopNumber,
-				"current_loop_retry_number", currentLoopRetryNumber,
-				"total_retry_number", totalRetryNumber,
-				"error", err)
-			iter.Next()
+		err := retry(task)
+		info.TriedTimes++
+		if err != nil {
+			info.NextExecutionTime = time.Now().Add(retryBackoffDuration(info.TriedTimes))
+			backoffs[task.ObjectID] = info
+		} else {
+			delete(backoffs, task.ObjectID)
 		}
-		loopNumber++
-		currentLoopRetryNumber = 0
+		log.Infow("retry task", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info, "error", err)
+		iter.Next()
 	}
 }
 
