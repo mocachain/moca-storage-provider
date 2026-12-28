@@ -6,6 +6,7 @@ import (
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsplimit"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
@@ -166,8 +167,11 @@ func (m *GfSpRecoverPieceTask) SetError(err error) {
 }
 
 func (m *GfSpRecoverPieceTask) EstimateLimit() corercmgr.Limit {
-	// the pieces of one segment and the segment that is rebuilt from them
-	l := &gfsplimit.GfSpLimit{Memory: 2 * largestSegment(m.GetObjectInfo(), m.GetStorageParams())}
+	// the pieces of one segment that arrive, and the segment that is rebuilt from them with its parity
+	params := m.GetStorageParams()
+	dataChunkNum := max(params.GetRedundantDataChunkNum(), 1)
+	pieceSize := (&gfsppieceop.GfSpPieceOp{}).ECPieceSize(m.GetObjectInfo().GetPayloadSize(), 0, params.GetMaxSegmentSize(), dataChunkNum)
+	l := &gfsplimit.GfSpLimit{Memory: 2 * int64(dataChunkNum+params.GetRedundantParityChunkNum()) * pieceSize}
 	l.Add(LimitEstimateByPriority(m.GetPriority()))
 	return l
 }

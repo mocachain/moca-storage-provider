@@ -29,9 +29,6 @@ func TestEstimateLimit_PerSegment(t *testing.T) {
 		"resumable upload": {2, func(o *storagetypes.ObjectInfo) coretask.Task {
 			return &GfSpResumableUploadObjectTask{Task: &GfSpTask{}, ObjectInfo: o, StorageParams: params}
 		}},
-		"recovery": {2, func(o *storagetypes.ObjectInfo) coretask.Task {
-			return &GfSpRecoverPieceTask{Task: &GfSpTask{}, ObjectInfo: o, StorageParams: params}
-		}},
 		"replication of whole copies": {1, func(o *storagetypes.ObjectInfo) coretask.Task {
 			o.RedundancyType = storagetypes.REDUNDANCY_REPLICA_TYPE
 			return &GfSpReplicatePieceTask{Task: &GfSpTask{}, ObjectInfo: o, StorageParams: params}
@@ -49,6 +46,36 @@ func TestEstimateLimit_PerSegment(t *testing.T) {
 				task := tc.task(&storagetypes.ObjectInfo{PayloadSize: payloadSize})
 				assert.Equal(t, tc.factor*held, task.EstimateLimit().GetMemoryLimit(), "object of %d bytes", payloadSize)
 			}
+		})
+	}
+}
+
+// TestGfSpRecoverPieceTask_EstimateLimit checks that a recovery counts all pieces of one
+// segment twice: as they arrive, and as the rebuilt segment with its parity.
+func TestGfSpRecoverPieceTask_EstimateLimit(t *testing.T) {
+	const segment = 16 << 20
+	cases := []struct {
+		name                     string
+		payloadSize              uint64
+		dataChunks, parityChunks uint32
+		want                     int64
+	}{
+		{"small object", 10, 4, 2, 2 * 6 * 3},
+		{"one segment", segment, 4, 2, 3 * segment},
+		{"large object", 64 << 30, 4, 2, 3 * segment},
+		{"one data and one parity chunk", 64 << 30, 1, 1, 4 * segment},
+		{"no redundancy params", 10, 0, 0, 2 * 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &GfSpRecoverPieceTask{
+				Task:       &GfSpTask{},
+				ObjectInfo: &storagetypes.ObjectInfo{PayloadSize: tc.payloadSize},
+				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{
+					MaxSegmentSize: segment, RedundantDataChunkNum: tc.dataChunks, RedundantParityChunkNum: tc.parityChunks,
+				}},
+			}
+			assert.Equal(t, tc.want, task.EstimateLimit().GetMemoryLimit())
 		})
 	}
 }
