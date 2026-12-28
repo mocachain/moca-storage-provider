@@ -156,7 +156,7 @@ func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroup(vgfID uint32, filt
 	return vgfm.vgfIDToVgf[vgfID].GVGMap[globalVirtualGroupID], nil
 }
 
-func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroupForBucketMigrate(vgfFilter vgmgr.VGFPickFilter, gvgFilter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
+func (vgfm *virtualGroupFamilyManager) pickGlobalVirtualGroupForBucketMigrate(vgfFilter *vgmgr.PickVGFFilter, gvgFilter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
 	var (
 		picker               FreeStorageSizeWeightPicker
 		globalVirtualGroupID uint32
@@ -458,12 +458,12 @@ func (vgm *virtualGroupManager) PickGlobalVirtualGroup(vgfID uint32, excludeGVGs
 // PickGlobalVirtualGroupForBucketMigrate picks a global virtual group(If failed to pick,
 // new GVG will be created by primary SP) in migrate bucket workflow.
 func (vgm *virtualGroupManager) PickGlobalVirtualGroupForBucketMigrate(filter vgmgr.GVGPickFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
-	vgm.mutex.RLock()
-	defer vgm.mutex.RUnlock()
 	vgfFilter, err := vgm.genVgfFilter()
 	if err != nil {
 		return nil, err
 	}
+	vgm.mutex.RLock()
+	defer vgm.mutex.RUnlock()
 	return vgm.vgfManager.pickGlobalVirtualGroupForBucketMigrate(vgfFilter, filter)
 }
 
@@ -511,6 +511,8 @@ func (vgm *virtualGroupManager) QuerySPByID(spID uint32) (*sptypes.StorageProvid
 	return vgm.chainClient.QuerySPByID(context.Background(), spID)
 }
 
+// genVgfFilter returns the families that the chain reports as available, or nil to allow every
+// family if that query fails. It takes the lock itself, so the caller must not hold it.
 func (vgm *virtualGroupManager) genVgfFilter() (*vgmgr.PickVGFFilter, error) {
 	vgm.mutex.RLock()
 	vgfIDs := make([]uint32, len(vgm.vgfManager.vgfIDToVgf))

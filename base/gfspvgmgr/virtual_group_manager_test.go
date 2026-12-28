@@ -1,6 +1,7 @@
 package gfspvgmgr
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -320,4 +321,45 @@ func TestVirtualGroupManager_FailedFirstRefresh(t *testing.T) {
 	sp, err := vgm.QuerySPByID(2)
 	assert.NoError(t, err)
 	assert.Equal(t, uint32(2), sp.GetId())
+}
+
+type anyGVGFilter struct{}
+
+func (anyGVGFilter) CheckFamily(uint32) bool                         { return true }
+func (anyGVGFilter) CheckGVG(*corevgmgr.GlobalVirtualGroupMeta) bool { return true }
+
+func TestVirtualGroupManager_PickForBucketMigrate(t *testing.T) {
+	cases := []struct {
+		name      string
+		available []uint32
+		queryErr  error
+		wantErr   error
+	}{
+		{"family available", []uint32{5}, nil, nil},
+		{"family not available", nil, nil, ErrFailedPickGVG},
+		{"failed query allows every family", nil, errors.New("node is down"), nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := consensus.NewMockConsensus(gomock.NewController(t))
+			vgm := &virtualGroupManager{
+				chainClient: chain,
+				vgfManager: &virtualGroupFamilyManager{vgfIDToVgf: map[uint32]*corevgmgr.VirtualGroupFamilyMeta{
+					5: {ID: 5, GVGMap: map[uint32]*corevgmgr.GlobalVirtualGroupMeta{10: {ID: 10, FamilyID: 5, StakingStorageSize: 100}}},
+				}},
+			}
+			chain.EXPECT().AvailableGlobalVirtualGroupFamilies(gomock.Any(), []uint32{5}).DoAndReturn(
+				func(context.Context, []uint32) ([]uint32, error) {
+					if assert.True(t, vgm.mutex.TryLock(), "the lock is held during the chain query") {
+						vgm.mutex.Unlock()
+					}
+					return tc.available, tc.queryErr
+				})
+			gvg, err := vgm.PickGlobalVirtualGroupForBucketMigrate(anyGVGFilter{})
+			assert.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == nil {
+				assert.Equal(t, uint32(10), gvg.ID)
+			}
+		})
+	}
 }
