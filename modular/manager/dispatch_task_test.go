@@ -65,6 +65,7 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 		failed   = "failed"
 		silent   = "no report"
 		slow     = "reports progress after its timeout"
+		older    = "finishes after the run before it failed late"
 
 		doingState    = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING)
 		finishedState = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)
@@ -79,6 +80,8 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 		{name: "first run stops", runs: []string{silent, finished}, wantState: finishedState},
 		{name: "first run is slow", runs: []string{slow, finished}, wantState: finishedState},
 		{name: "all runs fail", runs: []string{failed, failed, failed}, wantState: doingState},
+		{name: "all runs stop", runs: []string{silent, silent, silent}},
+		{name: "second run fails during the last one", runs: []string{silent, silent, older}, wantState: finishedState},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -136,6 +139,13 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 					report.SetError(mockErr)
 				case slow:
 					passTimeout()
+				case older:
+					before := *task.Task
+					before.Retry--
+					late := &gfsptask.GfSpGCBucketMigrationTask{Task: &before, BucketId: task.BucketId}
+					late.SetError(mockErr)
+					assert.Equal(t, ErrCanceledTask, m.HandleGCBucketMigrationTask(ctx, late))
+					report.SetFinished(true)
 				}
 				if run != silent {
 					err := m.HandleGCBucketMigrationTask(ctx, report)
@@ -144,6 +154,7 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 				assert.Nil(t, handOut(), "handed out again before the timeout")
 				passTimeout()
 			}
+			assert.Nil(t, handOut(), "handed out after its last run")
 			assert.Equal(t, tt.wantState, state)
 			assert.NoError(t, create(6), "the queue is free for the cleanup of another bucket")
 		})
