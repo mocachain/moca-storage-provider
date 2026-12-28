@@ -421,10 +421,9 @@ type ManagerConfig struct {
 	// EnableTaskRetryScheduler is used to enable task retry scheduler.
 	EnableTaskRetryScheduler bool `comment:"optional"`
 
-	// RejectUnsealThresholdSecond is as the following meanings:
-	// retry replicate and seal task when the task's create_timestamp + RejectUnsealThresholdSecond > now.time();
-	// retry reject unseal when the task's create_timestamp + RejectUnsealThresholdSecond <= now.time() &&
-	// create_timestamp + 2*RejectUnsealThresholdSecond > now.time().
+	// RejectUnsealThresholdSecond splits the uploads of the task retry scheduler by the age of their create_timestamp:
+	// a younger upload is replicated and sealed again;
+	// an older one is sealed if its secondary signatures are still valid, and rejected otherwise.
 	RejectUnsealThresholdSecond uint64 `comment:"optional"`
 
 	// EnableBucketMigrateCache is used to enable bucket migrate's bucket cache.

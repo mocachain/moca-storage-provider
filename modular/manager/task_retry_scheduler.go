@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	"gorm.io/gorm"
 )
 
 const (
@@ -39,7 +42,8 @@ const (
 	maxLengthOfNextExecutionBackOffMap = 100000
 )
 
-const maxRetryBackoffDuration = time.Duration(1<<63 - 1)
+// maxRetryBackoffDuration is the longest a failed task waits before its next retry.
+const maxRetryBackoffDuration = time.Hour
 
 func retryBackoffDuration(triedTimes int64) time.Duration {
 	if triedTimes < 0 {
@@ -113,14 +117,14 @@ func (s *TaskRetryScheduler) startTaskRetry(taskType RetryTaskType, retry func(*
 // retryPass walks iter once and calls retry on each upload whose backoff is over. backoffs holds
 // the uploads whose last retry failed, by object id.
 func retryPass(iter *TaskIterator, backoffs map[uint64]TaskRetryInfo, retry func(*spdb.UploadObjectMeta) error) {
-	for iter.Valid() {
-		time.Sleep(retryIntervalSecond)
+	for ; iter.Valid(); iter.Next() {
 		task := iter.Value()
 		info := backoffs[task.ObjectID]
 		if info.NextExecutionTime.After(time.Now()) {
 			log.Infow("skip retry task in backoff", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info)
 			continue
 		}
+		time.Sleep(retryIntervalSecond)
 		err := retry(task)
 		info.TriedTimes++
 		if err != nil {
@@ -130,7 +134,6 @@ func retryPass(iter *TaskIterator, backoffs map[uint64]TaskRetryInfo, retry func
 			delete(backoffs, task.ObjectID)
 		}
 		log.Infow("retry task", "task_type", iter.taskType, "task", task, "TaskRetryInfo", info, "error", err)
-		iter.Next()
 	}
 }
 
@@ -279,38 +282,110 @@ func (s *TaskRetryScheduler) retrySealTask(meta *spdb.UploadObjectMeta) error {
 	}
 }
 
-// retryRejectTask is used to send reject unseal tx to chain.
+// retryRejectUnsealTask finishes an upload that missed the seal window: it seals the upload if the
+// chain still accepts the stored secondary signatures, and sends a reject unseal tx otherwise.
+// The progress of an upload that this SP can no longer seal or reject is deleted.
 // This task is very lightweight and therefore executed directly inside the scheduler.
 func (s *TaskRetryScheduler) retryRejectUnsealTask(meta *spdb.UploadObjectMeta) error {
-	var (
-		err             error
-		objectInfo      *storagetypes.ObjectInfo
-		rejectUnsealMsg *storagetypes.MsgRejectSealObject
-	)
-
-	objectInfo, err = s.manager.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(meta.ObjectID))
+	ctx := context.Background()
+	chain := s.manager.baseApp.Consensus()
+	objectInfo, err := chain.QueryObjectInfoByID(ctx, util.Uint64ToString(meta.ObjectID))
 	if err != nil {
 		log.Errorw("failed to query object info", "object_id", meta.ObjectID, "error", err)
-		if !isNotFound(err) { // the object maybe deleted.
-			time.Sleep(backoffIntervalSecond)
+		if isNotFound(err) {
+			return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 		}
+		time.Sleep(backoffIntervalSecond)
 		return err
 	}
 	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_CREATED && !objectInfo.GetIsUpdating() {
 		log.Infow("object is not in create status nor being updated", "object_info", objectInfo)
-		return fmt.Errorf("object is not in create status nor being updated")
+		return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 	}
 
-	rejectUnsealMsg = &storagetypes.MsgRejectSealObject{
+	bucketInfo, err := chain.QueryBucketInfo(ctx, objectInfo.GetBucketName())
+	if err != nil {
+		log.Errorw("failed to query bucket info", "bucket", objectInfo.GetBucketName(), "error", err)
+		return err
+	}
+	family, err := chain.QueryVirtualGroupFamily(ctx, bucketInfo.GetGlobalVirtualGroupFamilyId())
+	if err != nil {
+		log.Errorw("failed to query virtual group family", "bucket_info", bucketInfo, "error", err)
+		return err
+	}
+	selfSPID, err := s.manager.getSPID()
+	if err != nil {
+		log.Errorw("failed to get self sp id", "error", err)
+		return err
+	}
+	if family.GetPrimarySpId() != selfSPID {
+		log.Infow("another sp serves the bucket now", "object_id", meta.ObjectID, "family", family)
+		return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
+	}
+
+	sealable, err := s.isSealable(ctx, meta, objectInfo, family)
+	if err != nil {
+		log.Errorw("failed to check the secondary signatures", "object_id", meta.ObjectID, "error", err)
+		return err
+	}
+	if sealable {
+		return s.retrySealTask(meta)
+	}
+	err = sendAndConfirmRejectUnsealObjectTx(s.manager.baseApp, &storagetypes.MsgRejectSealObject{
 		Operator:   s.manager.baseApp.OperatorAddress(),
 		BucketName: objectInfo.GetBucketName(),
 		ObjectName: objectInfo.GetObjectName(),
-	}
-	err = sendAndConfirmRejectUnsealObjectTx(s.manager.baseApp, rejectUnsealMsg)
+	})
 	if err == nil {
-		_ = s.manager.baseApp.GfSpDB().DeleteUploadProgress(objectInfo.Id.Uint64())
+		_ = s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
 	}
 	return err
+}
+
+// isSealable reports whether the chain accepts a seal with the gvg and secondary signatures in
+// meta: the gvg is in the bucket's family, and each signature verifies for its secondary SP.
+func (s *TaskRetryScheduler) isSealable(ctx context.Context, meta *spdb.UploadObjectMeta,
+	objectInfo *storagetypes.ObjectInfo, family *virtualgrouptypes.GlobalVirtualGroupFamily,
+) (bool, error) {
+	chain := s.manager.baseApp.Consensus()
+	if len(meta.SecondarySignatures) == 0 || !slices.Contains(family.GetGlobalVirtualGroupIds(), meta.GlobalVirtualGroupID) {
+		return false, nil
+	}
+	gvg, err := chain.QueryGlobalVirtualGroup(ctx, meta.GlobalVirtualGroupID)
+	if err != nil {
+		return false, err
+	}
+	if len(gvg.GetSecondarySpIds()) != len(meta.SecondarySignatures) {
+		return false, nil
+	}
+
+	if objectInfo.GetIsUpdating() {
+		if err = s.assignShadowObjectInfo(objectInfo); err != nil {
+			return false, err
+		}
+	}
+	checksums := objectInfo.GetChecksums()
+	if meta.IsAgentUpload {
+		checksums, err = s.makeCheckSumsForAgentUpload(ctx, objectInfo, meta.SecondaryEndpoints)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	signHash := storagetypes.NewSecondarySpSealObjectSignDoc(s.manager.baseApp.ChainID(), gvg.GetId(),
+		objectInfo.Id, storagetypes.GenerateHash(checksums)).GetBlsSignHash()
+	for i, spID := range gvg.GetSecondarySpIds() {
+		sp, queryErr := chain.QuerySPByID(ctx, spID)
+		if queryErr != nil {
+			return false, queryErr
+		}
+		if verifySecondarySpBlsSignature(sp.GetBlsKey(), meta.SecondarySignatures[i], signHash[:], spID) != nil {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func sendAndConfirmSealObjectTx(baseApp *gfspapp.GfSpBaseApp, msg *storagetypes.MsgSealObject) error {
@@ -384,7 +459,6 @@ func NewTaskIterator(db spdb.SPDB, taskType RetryTaskType, rejectUnsealThreshold
 	case retrySeal:
 		startTS = sqldb.GetCurrentUnixTime() - rejectUnsealThresholdSecond
 	case retryRejectUnseal:
-		startTS = sqldb.GetCurrentUnixTime() - 2*rejectUnsealThresholdSecond
 		endTS = sqldb.GetCurrentUnixTime() - rejectUnsealThresholdSecond
 	}
 	prefetchFunc = func(iter *TaskIterator) ([]*spdb.UploadObjectMeta, error) {
