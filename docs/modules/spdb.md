@@ -127,7 +127,8 @@ type SignatureDB interface {
     // SetObjectIntegrity sets(maybe overwrite) integrity hash info to db.
     SetObjectIntegrity(integrity *IntegrityMeta) error
     // SetSealedIntegrity makes the integrity meta info of the sealed version the one of the object, and records those
-    // of earlier versions that it replaces as old versions. If the SP has the one of a later version, it does nothing.
+    // of earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays,
+    // and the given version is recorded as an old version.
     SetSealedIntegrity(integrity *IntegrityMeta) error
     // DeleteObjectIntegrity deletes the integrity hash.
     DeleteObjectIntegrity(objectID uint64, redundancyIndex int32) error

@@ -23,6 +23,8 @@ const (
 	mockReplaceIntegrity = "INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`,`version`) VALUES (?,?,?,?,?,?) " +
 		"ON DUPLICATE KEY UPDATE `integrity_checksum`=IF(version > VALUES(version), integrity_checksum, VALUES(integrity_checksum)),`object_size`=IF(version > VALUES(version), object_size, VALUES(object_size))," +
 		"`piece_checksum_list`=IF(version > VALUES(version), piece_checksum_list, VALUES(piece_checksum_list)),`version`=IF(version > VALUES(version), version, VALUES(version))"
+	mockLockShadowIntegrity   = "SELECT * FROM `shadow_integrity_meta` WHERE object_id = ? and redundancy_index = ? LIMIT 1 FOR UPDATE"
+	mockInsertOldVersion      = "INSERT INTO `old_version` (`object_id`,`redundancy_index`,`version`,`piece_count`,`replaced_at`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `id`=`id`"
 	mockInsertShadowIntegrity = "INSERT INTO `shadow_integrity_meta` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`version`,`object_size`) VALUES (?,?,?,?,?,?) " +
 		"ON DUPLICATE KEY UPDATE `integrity_checksum`=VALUES(`integrity_checksum`),`piece_checksum_list`=VALUES(`piece_checksum_list`),`version`=VALUES(`version`),`object_size`=VALUES(`object_size`)"
 )
@@ -42,10 +44,12 @@ func expectPromoteShadowIntegrity(mock sqlmock.Sqlmock, replacedList string, int
 		WillReturnRows(sqlmock.NewRows(mockIntegrityColumns).AddRow(10, 2, integrityChecksum, pieceChecksumList, 2, objectSize))
 	mock.ExpectQuery("SELECT * FROM `integrity_meta_00` WHERE object_id = ? FOR UPDATE").WithArgs(10).WillReturnRows(replaced)
 	if replacedList != "" {
-		mock.ExpectExec("INSERT INTO `old_version` (`object_id`,`redundancy_index`,`version`,`piece_count`,`replaced_at`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `id`=`id`").
+		mock.ExpectExec(mockInsertOldVersion).
 			WithArgs(10, 2, 1, len(util.SplitByComma(replacedList)), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
 	}
 	mock.ExpectExec(mockReplaceIntegrity).WithArgs(10, 2, integrityChecksum, pieceChecksumList, objectSize, 2).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectQuery("SELECT `version` FROM `integrity_meta_00` WHERE object_id = ? and redundancy_index = ? LIMIT 1").WithArgs(10, 2).
+		WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow(2))
 	mock.ExpectExec("DELETE FROM `shadow_integrity_meta` WHERE (`shadow_integrity_meta`.`object_id`,`shadow_integrity_meta`.`redundancy_index`) IN ((?,?))").
 		WithArgs(10, 2).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -70,25 +74,37 @@ func TestSpDBImpl_SetPendingIntegrityOfUpdate(t *testing.T) {
 	cases := []struct {
 		name          string
 		shadowVersion int64
-		keepsSealed   bool
 	}{
-		{"no shadow row", 0, false},
-		{"replaces the row of the same version", 3, false},
-		{"keeps the row of the sealed version as the row of the object", 2, true},
-		{"replaces the row of a version before the sealed one", 1, false},
+		{"no shadow row", 0},
+		{"replaces the row of the same version", 3},
+		{"keeps the row of the sealed version as the row of the object", 2},
+		{"records the row of a version before the sealed one as an old version", 1},
+		{"leaves the row of a later version", 4},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, mock := setupDB(t)
-			rows := sqlmock.NewRows(mockIntegrityColumns)
+			rows, lockedRows := sqlmock.NewRows(mockIntegrityColumns), sqlmock.NewRows(mockIntegrityColumns)
 			if tc.shadowVersion != 0 {
 				rows.AddRow(10, 2, "6f", "6f6c64", tc.shadowVersion, 7)
 			}
 			mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(rows)
-			if tc.keepsSealed {
+			if tc.shadowVersion == 2 {
 				expectPromoteShadowIntegrity(mock, "61,62", "6f", "6f6c64", 7)
+			} else if tc.shadowVersion != 0 {
+				lockedRows.AddRow(10, 2, "6f", "6f6c64", tc.shadowVersion, 7)
 			}
 			mock.ExpectBegin()
+			mock.ExpectQuery(mockLockShadowIntegrity).WithArgs(10, 2).WillReturnRows(lockedRows)
+			if tc.shadowVersion == 4 {
+				mock.ExpectRollback()
+				assert.ErrorIs(t, s.SetPendingIntegrity(mockPendingObject(true), meta), errLaterUpdate)
+				assert.NoError(t, mock.ExpectationsWereMet())
+				return
+			}
+			if tc.shadowVersion == 1 {
+				mock.ExpectExec(mockInsertOldVersion).WithArgs(10, 2, 1, 1, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
+			}
 			// MySQL reports two affected rows when the insert replaces a row.
 			mock.ExpectExec(mockInsertShadowIntegrity).WithArgs(10, 2, "", "61", 3, 1).WillReturnResult(sqlmock.NewResult(0, 2))
 			mock.ExpectCommit()
@@ -142,10 +158,14 @@ func TestSpDBImpl_AppendPendingPieceChecksumOfUpdate(t *testing.T) {
 			for range 2 {
 				mock.ExpectQuery(mockSelectShadowIntegrity).WillReturnRows(sqlmock.NewRows(mockIntegrityColumns).AddRow(10, 2, "", "61", tc.shadowVersion, 1))
 			}
+			lockedRows := sqlmock.NewRows(mockIntegrityColumns)
 			if tc.shadowVersion == 2 {
 				expectPromoteShadowIntegrity(mock, "", "", "61", 1)
+			} else {
+				lockedRows.AddRow(10, 2, "", "61", tc.shadowVersion, 1)
 			}
 			mock.ExpectBegin()
+			mock.ExpectQuery(mockLockShadowIntegrity).WithArgs(10, 2).WillReturnRows(lockedRows)
 			mock.ExpectExec(mockInsertShadowIntegrity).WithArgs(10, 2, "", tc.wantList, 3, tc.wantSize).WillReturnResult(sqlmock.NewResult(0, 2))
 			mock.ExpectCommit()
 			assert.NoError(t, s.AppendPendingPieceChecksum(mockPendingObject(true), 2, []byte("b"), 2))

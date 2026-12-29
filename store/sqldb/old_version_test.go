@@ -276,6 +276,35 @@ func TestOldVersionOfLatePromotion(t *testing.T) {
 	})
 }
 
+// The shadow row of an update that never became the row of the object is recorded as an old version when the shadow row
+// of a later update replaces it. The one of a later update stays.
+func TestOldVersionOfReplacedShadow(t *testing.T) {
+	store := oldVersionTestStore(t)
+	setOldVersionTestIntegrity(t, store, 4, 2, 3)
+	setOldVersionTestShadow(t, store, 2, 1, 2)
+	pending := func(version int64) error {
+		object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(oldVersionTestObjectID), Version: version, IsUpdating: true}
+		return store.SetPendingIntegrity(object, &corespdb.IntegrityMeta{
+			ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, PieceChecksumList: oldVersionTestChecksums(version, 1), ObjectSize: 1,
+		})
+	}
+	want := []corespdb.OldVersion{{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 1, PieceCount: 2}}
+
+	// the second call is a repeated upload of the same update
+	for range 2 {
+		require.NoError(t, pending(3))
+		require.Equal(t, want, oldVersionTestRecords(t, store))
+	}
+	require.ErrorIs(t, pending(2), errLaterUpdate)
+
+	require.Equal(t, want, oldVersionTestRecords(t, store))
+	requireOldVersionTestIntegrity(t, store, 4, 2, 3)
+	shadow, err := store.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), shadow.Version)
+	require.Equal(t, oldVersionTestChecksums(3, 1), shadow.PieceChecksumList)
+}
+
 // The old version gets the version of the row that is replaced: the SP might not store every version. All rows of
 // earlier versions become old versions.
 func TestOldVersionsOfSkippedVersions(t *testing.T) {
@@ -326,7 +355,7 @@ func TestOldVersionOfRowWithoutVersion(t *testing.T) {
 
 // The checksums that the SP makes for the sealed version, from its pieces, in a recovery or in a migration, replace the
 // ones of an earlier version like an update does. They leave a row for another redundancy index that has the same
-// version or none, and they don't replace a later version.
+// version or none. They don't replace a later version: then their own version is an old one.
 func TestSetSealedIntegrity(t *testing.T) {
 	sealed := func(redundancyIndex int32, version int64, pieces int) *corespdb.IntegrityMeta {
 		return &corespdb.IntegrityMeta{
@@ -340,6 +369,7 @@ func TestSetSealedIntegrity(t *testing.T) {
 	replaced := func(redundancyIndex int32, version int64) []corespdb.OldVersion {
 		return []corespdb.OldVersion{{ObjectID: oldVersionTestObjectID, RedundancyIndex: redundancyIndex, Version: version, PieceCount: 3}}
 	}
+	refused := []corespdb.OldVersion{{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 3, PieceCount: 2}}
 	cases := []struct {
 		name       string
 		index      int32
@@ -354,8 +384,8 @@ func TestSetSealedIntegrity(t *testing.T) {
 		{"no version for another redundancy index", 4, corespdb.UnknownVersion, []corespdb.OldVersion{}, true, false},
 		{"the same version", 2, 3, []corespdb.OldVersion{}, false, false},
 		{"the same version for another redundancy index", 4, 3, []corespdb.OldVersion{}, true, false},
-		{"a later version", 2, 4, []corespdb.OldVersion{}, true, true},
-		{"a later version for another redundancy index", 4, 4, []corespdb.OldVersion{}, true, true},
+		{"a later version", 2, 4, refused, true, true},
+		{"a later version for another redundancy index", 4, 4, refused, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -434,8 +464,10 @@ func TestLaterVersionStays(t *testing.T) {
 		_, err := store.GetObjectIntegrity(oldVersionTestObjectID, 2)
 		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 		_, err = store.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
-		require.NoError(t, err)
-		require.Empty(t, oldVersionTestRecords(t, store))
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		require.Equal(t, []corespdb.OldVersion{
+			{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 1, PieceCount: 1},
+		}, oldVersionTestRecords(t, store))
 	})
 	t.Run("a later row that is inserted after the read", func(t *testing.T) {
 		store := oldVersionTestStore(t)
@@ -449,6 +481,9 @@ func TestLaterVersionStays(t *testing.T) {
 		meta, err := store.GetObjectIntegrity(oldVersionTestObjectID, 2)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), meta.Version)
+		require.Equal(t, []corespdb.OldVersion{
+			{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 1, PieceCount: 1},
+		}, oldVersionTestRecords(t, store))
 	})
 	t.Run("the shadow row of the next update", func(t *testing.T) {
 		store := oldVersionTestStore(t)

@@ -127,7 +127,8 @@ type SignatureDB interface {
 	ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error)
 	// PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of
 	// the object, and records the version before it as an old version. Without a shadow integrity meta info of the
-	// version, or if the SP has the integrity meta info of a later version, it does nothing.
+	// version it does nothing. If the SP has the integrity meta info of a later version, that one stays, and the
+	// version of the shadow integrity meta info is recorded as an old version.
 	PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
 
 	/*
@@ -145,7 +146,9 @@ type SignatureDB interface {
 	  Pending integrity is the integrity of an upload that is not sealed yet. It is the ShadowObjectIntegrity for an
 	  object that is being updated, and the object integrity otherwise.
 	*/
-	// SetPendingIntegrity sets the integrity meta info of the upload of the object.
+	// SetPendingIntegrity sets the integrity meta info of the upload of the object. For an update, the one of an
+	// earlier update that it replaces is recorded as an old version, and the one of a later update stays, with an
+	// error.
 	SetPendingIntegrity(object *storagetypes.ObjectInfo, integrity *IntegrityMeta) error
 	// GetPendingIntegrity gets the integrity meta info of the upload of the object by redundancy index.
 	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
@@ -156,7 +159,8 @@ type SignatureDB interface {
 	// does, it becomes the one of the object.
 	GetSealedIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
 	// SetSealedIntegrity makes the integrity meta info of the sealed version the one of the object, and records those
-	// of earlier versions that it replaces as old versions. If the SP has the one of a later version, it does nothing.
+	// of earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays,
+	// and the given version is recorded as an old version.
 	SetSealedIntegrity(integrity *IntegrityMeta) error
 	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
 	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error

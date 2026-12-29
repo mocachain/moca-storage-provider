@@ -15,7 +15,10 @@ import (
 	"github.com/mocachain/moca-storage-provider/util"
 )
 
-// SetPendingIntegrity sets the integrity meta info of the upload of the object.
+var errLaterUpdate = errors.New("the SP has the integrity meta info of a later update of the object")
+
+// SetPendingIntegrity sets the integrity meta info of the upload of the object. For an update, the one of an earlier
+// update that it replaces is recorded as an old version, and the one of a later update stays, with an error.
 func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *corespdb.IntegrityMeta) error {
 	if !object.GetIsUpdating() {
 		integrity := *meta
@@ -26,14 +29,30 @@ func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *co
 	if err := s.PromoteShadowObjectIntegrity(object.Id.Uint64(), meta.RedundancyIndex, object.GetVersion()-1); err != nil {
 		return err
 	}
-	return s.SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
-		ObjectID:          meta.ObjectID,
-		RedundancyIndex:   meta.RedundancyIndex,
-		IntegrityChecksum: meta.IntegrityChecksum,
-		PieceChecksumList: meta.PieceChecksumList,
-		Version:           object.GetVersion(),
-		ObjectSize:        meta.ObjectSize,
-	})
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		row := &ShadowIntegrityMetaTable{}
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("object_id = ? and redundancy_index = ?", object.Id.Uint64(), meta.RedundancyIndex).Take(row).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil && row.Version > object.GetVersion() {
+			return errLaterUpdate
+		}
+		if err == nil && row.Version < object.GetVersion() {
+			if err = recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, row.Version, row.PieceChecksumList); err != nil {
+				return err
+			}
+		}
+		return (&SpDBImpl{db: tx}).SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
+			ObjectID:          meta.ObjectID,
+			RedundancyIndex:   meta.RedundancyIndex,
+			IntegrityChecksum: meta.IntegrityChecksum,
+			PieceChecksumList: meta.PieceChecksumList,
+			Version:           object.GetVersion(),
+			ObjectSize:        meta.ObjectSize,
+		})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 // GetPendingIntegrity gets the integrity meta info of the upload of the object by redundancy index.
@@ -119,17 +138,18 @@ func (s *SpDBImpl) getIntegrityOfChecksum(objectID uint64, redundancyIndex int32
 }
 
 // SetSealedIntegrity makes the integrity meta info of the sealed version the one of the object, and records those of
-// earlier versions that it replaces as old versions. If the SP has the one of a later version, it does nothing.
+// earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays, and the
+// given version is recorded as an old version.
 func (s *SpDBImpl) SetSealedIntegrity(meta *corespdb.IntegrityMeta) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		_, err := replaceIntegrity(tx, newIntegrityMetaTable(meta), false)
-		return err
+		return replaceIntegrity(tx, newIntegrityMetaTable(meta), false)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 // PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of the
-// object, and records the version before it as an old version. Without a shadow integrity meta info of the
-// version, or if the SP has the integrity meta info of a later version, it does nothing.
+// object, and records the version before it as an old version. Without a shadow integrity meta info of the version it
+// does nothing. If the SP has the integrity meta info of a later version, that one stays, and the version of the shadow
+// integrity meta info is recorded as an old version.
 func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	shadow, err := s.GetShadowObjectIntegrity(objectID, redundancyIndex)
 	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && shadow.Version != version) {
@@ -149,7 +169,7 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 		if err != nil {
 			return err
 		}
-		replaced, err := replaceIntegrity(tx, &IntegrityMetaTable{
+		err = replaceIntegrity(tx, &IntegrityMetaTable{
 			ObjectID:          row.ObjectID,
 			RedundancyIndex:   row.RedundancyIndex,
 			IntegrityChecksum: row.IntegrityChecksum,
@@ -157,7 +177,7 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 			ObjectSize:        row.ObjectSize,
 			Version:           &row.Version,
 		}, true)
-		if err != nil || !replaced {
+		if err != nil {
 			return err
 		}
 		return tx.Delete(row).Error
@@ -165,18 +185,19 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 }
 
 // replaceIntegrity makes the row the integrity meta info of the object, and records those of earlier versions as old
-// versions. If the SP has the one of a later version, it changes nothing and returns false. isUpdate tells that the
-// version of the row is an update that is sealed now: then all rows without a version are of the version before.
-func replaceIntegrity(tx *gorm.DB, row *IntegrityMetaTable, isUpdate bool) (bool, error) {
+// versions. If the SP has the one of a later version, that one stays, and the version of the row is recorded as an old
+// version. isUpdate tells that the version of the row is an update that is sealed now: then all rows without a version are
+// of the version before.
+func replaceIntegrity(tx *gorm.DB, row *IntegrityMetaTable, isUpdate bool) error {
 	tableName := GetIntegrityMetasTableName(row.ObjectID)
 	var stored []*IntegrityMetaTable
 	err := tx.Table(tableName).Clauses(clause.Locking{Strength: "UPDATE"}).Where("object_id = ?", row.ObjectID).Find(&stored).Error
 	if err != nil {
-		return false, err
+		return err
 	}
 	for _, other := range stored {
 		if other.Version != nil && *other.Version > *row.Version {
-			return false, nil
+			return recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, *row.Version, row.PieceChecksumList)
 		}
 	}
 	for _, other := range stored {
@@ -191,28 +212,41 @@ func replaceIntegrity(tx *gorm.DB, row *IntegrityMetaTable, isUpdate bool) (bool
 		if version < 0 || version == *row.Version {
 			continue
 		}
-		// an old version that is recorded already keeps its piece count and its time
-		err = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&OldVersionTable{
-			ObjectID:        other.ObjectID,
-			RedundancyIndex: other.RedundancyIndex,
-			Version:         version,
-			PieceCount:      uint32(len(util.SplitByComma(other.PieceChecksumList))),
-			ReplacedAt:      GetCurrentUnixTime(),
-		}).Error
+		err = recordOldVersion(tx, other.ObjectID, other.RedundancyIndex, version, other.PieceChecksumList)
 		if err == nil && isMoved {
 			err = tx.Table(tableName).Delete(other).Error
 		}
 		if err != nil {
-			return false, err
+			return err
 		}
 	}
-	// a row of a later version that was inserted after the read stays. MySQL sets the columns in the order of their
-	// names, so that the version is the last one
+	// a row of a later version that was inserted after the read stays. MySQL sets the columns in the order in which gorm
+	// writes them, by their names, so that the version is the last one
 	set := make(map[string]interface{})
 	for _, column := range []string{"integrity_checksum", "object_size", "piece_checksum_list", "version"} {
 		set[column] = gorm.Expr(fmt.Sprintf("IF(version > VALUES(version), %[1]s, VALUES(%[1]s))", column))
 	}
-	return true, tx.Table(tableName).Clauses(clause.OnConflict{DoUpdates: clause.Assignments(set)}).Create(row).Error
+	if err = tx.Table(tableName).Clauses(clause.OnConflict{DoUpdates: clause.Assignments(set)}).Create(row).Error; err != nil {
+		return err
+	}
+	after := &IntegrityMetaTable{}
+	err = tx.Table(tableName).Select("version").Where("object_id = ? and redundancy_index = ?", row.ObjectID, row.RedundancyIndex).Take(after).Error
+	if err != nil || after.Version == nil || *after.Version <= *row.Version {
+		return err
+	}
+	return recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, *row.Version, row.PieceChecksumList)
+}
+
+// recordOldVersion records a version whose pieces are deleted after the keep time. A version that is recorded already
+// keeps its piece count and its time.
+func recordOldVersion(tx *gorm.DB, objectID uint64, redundancyIndex int32, version int64, pieceChecksumList string) error {
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&OldVersionTable{
+		ObjectID:        objectID,
+		RedundancyIndex: redundancyIndex,
+		Version:         version,
+		PieceCount:      uint32(len(util.SplitByComma(pieceChecksumList))),
+		ReplacedAt:      GetCurrentUnixTime(),
+	}).Error
 }
 
 // SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
