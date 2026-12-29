@@ -17,7 +17,7 @@ func TestWaitForTransactionReceipt_Success(t *testing.T) {
 	defer func() { waitForEvmTxFn = orig }()
 
 	called := false
-	waitForEvmTxFn = func(ctx context.Context, evmClient *ethclient.Client, gnfdCli *client.MocaClient, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
+	waitForEvmTxFn = func(ctx context.Context, evmClient *ethclient.Client, interval time.Duration, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
 		called = true
 		return &ethtypes.Receipt{Status: ethtypes.ReceiptStatusSuccessful}, nil
 	}
@@ -46,7 +46,7 @@ func TestWaitForTransactionReceipt_Timeout(t *testing.T) {
 	defer func() { waitForEvmTxFn = orig }()
 
 	// Block until context is done to simulate a long wait.
-	waitForEvmTxFn = func(ctx context.Context, evmClient *ethclient.Client, gnfdCli *client.MocaClient, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
+	waitForEvmTxFn = func(ctx context.Context, evmClient *ethclient.Client, interval time.Duration, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}

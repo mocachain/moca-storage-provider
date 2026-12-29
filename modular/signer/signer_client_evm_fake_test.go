@@ -426,7 +426,7 @@ func installFakeEvmSeams(t *testing.T, node *fakeEvmNode) {
 		waitForEvmTxFn, transactionReceiptFn, getNonceOnChainFn, getCosmosNonceFn =
 			originalWait, originalReceipt, originalNonce, originalCosmosNonce
 	})
-	waitForEvmTxFn = func(ctx context.Context, _ *ethclient.Client, _ *client.MocaClient, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
+	waitForEvmTxFn = func(ctx context.Context, _ *ethclient.Client, _ time.Duration, hash ethcmn.Hash) (*ethtypes.Receipt, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

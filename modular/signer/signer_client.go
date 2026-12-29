@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca/v2/precompiles/storage"
 	"github.com/mocachain/moca/v2/precompiles/virtualgroup"
@@ -39,7 +40,7 @@ import (
 
 // test seams for chain interactions
 var (
-	waitForEvmTxFn      = client.WaitForEvmTx
+	waitForEvmTxFn      = waitForEvmReceipt
 	getCosmosNonceFn    = (*client.MocaClient).GetNonce
 	broadcastCosmosTxFn = (*client.MocaClient).BroadcastTx
 	getNonceOnChainFn   = waitNextBlockAndGetNonce
@@ -153,13 +154,15 @@ type MocaChainSignClient struct {
 	maxEvmGasPrice *big.Int
 	// evmGasMarginPercent is added to every EVM transaction's gas estimate.
 	evmGasMarginPercent uint64
-	mocaClients         map[SignType]*client.MocaClient
-	evmPrivateKeys      map[SignType]*ecdsa.PrivateKey
-	evmClient           *ethclient.Client
-	operatorAccNonce    uint64
-	sealAccNonce        uint64
-	gcAccNonce          uint64
-	blsKm               keys.KeyManager
+	// evmReceiptPollInterval is the time between two queries for the receipt of a sent EVM transaction.
+	evmReceiptPollInterval time.Duration
+	mocaClients            map[SignType]*client.MocaClient
+	evmPrivateKeys         map[SignType]*ecdsa.PrivateKey
+	evmClient              *ethclient.Client
+	operatorAccNonce       uint64
+	sealAccNonce           uint64
+	gcAccNonce             uint64
+	blsKm                  keys.KeyManager
 	// evm is the persisted EVM submission state; nil refuses every EVM
 	// transaction.
 	evm       *evmState
@@ -2707,13 +2710,10 @@ func (client *MocaChainSignClient) broadcastTxOnce(ctx context.Context, gnfdClie
 }
 
 func (svc *MocaChainSignClient) waitForTransactionReceipt(ctx context.Context, txHash ethcmn.Hash) (*types.Receipt, error) {
-	// Keep original 5-minute upper bound while switching to block-driven waiting.
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	// Use any connected client to wait for next block; operator is sufficient and non-intrusive.
-	gnfdCli := svc.mocaClients[SignOperator]
-	receipt, err := waitForEvmTxFn(waitCtx, svc.evmClient, gnfdCli, txHash)
+	receipt, err := waitForEvmTxFn(waitCtx, svc.evmClient, svc.evmReceiptPollInterval, txHash)
 	if err != nil {
 		// Preserve prior error semantics/messages as much as possible.
 		if waitCtx.Err() == context.DeadlineExceeded {
@@ -2722,6 +2722,33 @@ func (svc *MocaChainSignClient) waitForTransactionReceipt(ctx context.Context, t
 		return nil, fmt.Errorf("failed to get transaction receipt: %w", err)
 	}
 	return receipt, nil
+}
+
+// waitForEvmReceipt queries the receipt of txHash every interval until the transaction is in a block. A transaction
+// that failed in its block is an error.
+func waitForEvmReceipt(ctx context.Context, evmClient *ethclient.Client, interval time.Duration, txHash ethcmn.Hash) (*types.Receipt, error) {
+	if interval <= 0 {
+		interval = time.Duration(gfspconfig.DefaultEvmReceiptPollIntervalMs) * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+		receipt, err := transactionReceiptFn(ctx, evmClient, txHash)
+		if err != nil && !strings.Contains(err.Error(), "not found") {
+			return nil, fmt.Errorf("fetching tx '%s': %w", txHash, err)
+		}
+		if err == nil && receipt != nil {
+			if receipt.Status != types.ReceiptStatusSuccessful {
+				return nil, fmt.Errorf("txn: %s has failed with response code: %+v", txHash, receipt)
+			}
+			return receipt, nil
+		}
+	}
 }
 
 func evmOperationFingerprint(msg sdk.Msg) (ethcmn.Hash, error) {

@@ -3,6 +3,7 @@ package signer
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -91,6 +92,9 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 	}
 	if cfg.Chain.EvmGasMarginPercent == 0 {
 		cfg.Chain.EvmGasMarginPercent = gfspconfig.DefaultEvmGasMarginPercent
+	}
+	if cfg.Chain.EvmReceiptPollIntervalMs == 0 {
+		cfg.Chain.EvmReceiptPollIntervalMs = gfspconfig.DefaultEvmReceiptPollIntervalMs
 	}
 	if cfg.Chain.EvmGasMarginPercent > gfspconfig.MaxEvmGasMarginPercent {
 		return fmt.Errorf("EvmGasMarginPercent %d is above %d", cfg.Chain.EvmGasMarginPercent, gfspconfig.MaxEvmGasMarginPercent)
@@ -308,6 +312,7 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 		return err
 	}
 	client.evmGasMarginPercent = cfg.Chain.EvmGasMarginPercent
+	client.evmReceiptPollInterval = time.Duration(cfg.Chain.EvmReceiptPollIntervalMs) * time.Millisecond
 	if err = attachSignerEvmStore(client, cfg); err != nil {
 		return err
 	}
