@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,4 +121,24 @@ func TestDeleteObjectsByPrefix(t *testing.T) {
 			assert.Equal(t, map[string]bool{"s10_s0": true, "s1_s0": true}, bucket.keys)
 		})
 	}
+}
+
+func TestDeleteObjectsByPrefix_DiskStore(t *testing.T) {
+	root := t.TempDir()
+	store := &diskFileStore{root: root}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "s1_s0"), []byte("piece"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "s10_s0"), []byte("piece"), 0o600))
+	// a directory that is not empty can't be removed
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "s1_s1", "file"), 0o700))
+
+	size, err := store.DeleteObjectsByPrefix(context.Background(), "s1_")
+	assert.ErrorContains(t, err, "s1_s1")
+	assert.Equal(t, uint64(5), size)
+	assert.NoFileExists(t, filepath.Join(root, "s1_s0"))
+	assert.FileExists(t, filepath.Join(root, "s10_s0"))
+
+	require.NoError(t, os.RemoveAll(filepath.Join(root, "s1_s1")))
+	size, err = store.DeleteObjectsByPrefix(context.Background(), "s1_")
+	assert.NoError(t, err)
+	assert.Zero(t, size)
 }

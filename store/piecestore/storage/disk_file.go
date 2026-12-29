@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -168,6 +169,7 @@ func (d *diskFileStore) DeleteObjectsByPrefix(ctx context.Context, key string) (
 	var (
 		size      uint64
 		entryInfo fs.FileInfo
+		deleteErr error
 	)
 
 	for _, dirEntry := range dirEntries {
@@ -185,6 +187,7 @@ func (d *diskFileStore) DeleteObjectsByPrefix(ctx context.Context, key string) (
 			err = d.DeleteObject(ctx, entryName)
 			if err != nil {
 				log.Errorw("remove single file by prefix error", "error", err)
+				deleteErr = errors.Join(deleteErr, err)
 			} else {
 				if entryInfo != nil {
 					size += uint64(curInfoSize)
@@ -193,7 +196,7 @@ func (d *diskFileStore) DeleteObjectsByPrefix(ctx context.Context, key string) (
 		}
 	}
 
-	return size, nil
+	return size, deleteErr
 }
 
 func (d *diskFileStore) HeadBucket(ctx context.Context) error {
