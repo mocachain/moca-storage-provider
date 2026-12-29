@@ -552,6 +552,44 @@ func TestExecuteModular_HandleReceivePieceTask(t *testing.T) {
 	}
 }
 
+func TestExecuteModular_HandleReceivePieceTask_MismatchOfAnUpdateKeepsTheSealedIntegrity(t *testing.T) {
+	e := setup(t)
+	e.spID = 1
+	ctrl := gomock.NewController(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().GetObjectByID(gomock.Any(), uint64(1)).Return(&storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, Version: 3,
+	}, nil)
+	client.EXPECT().GetBucketByBucketName(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}}, nil)
+	client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 1}}, nil)
+	e.baseApp.SetGfSpClient(client)
+	upload := &storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 3,
+	}
+	// DeleteObjectIntegrity has no expectation: a call of it fails the test
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().DropPendingIntegrity(upload, int32(0)).Return(nil)
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	store := piecestore.NewMockPieceStore(ctrl)
+	store.EXPECT().DeletePiece(gomock.Any(), "e1_s0_p0_v3").Return(nil)
+	store.EXPECT().DeletePiece(gomock.Any(), "e1_s1_p0_v3").Return(nil)
+	e.baseApp.SetPieceStore(store)
+
+	task := &gfsptask.GfSpReceivePieceTask{
+		Task:       &gfsptask.GfSpTask{},
+		ObjectInfo: upload,
+		StorageParams: &storagetypes.Params{
+			VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},
+			MaxPayloadSize:  1 << 20,
+		},
+	}
+	e.HandleReceivePieceTask(context.Background(), task)
+	assert.Equal(t, ErrSecondaryMismatch, task.Error())
+}
+
 func TestExecuteModular_HandleReceivePieceTask_DeletesEveryPieceOfAMismatch(t *testing.T) {
 	ecPieces, segments := []string{"e1_s0_p0", "e1_s1_p0", "e1_s2_p0"}, []string{"s1_s0", "s1_s1", "s1_s2"}
 	const ec, replica = storagetypes.REDUNDANCY_EC_TYPE, storagetypes.REDUNDANCY_REPLICA_TYPE

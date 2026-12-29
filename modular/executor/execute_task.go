@@ -262,7 +262,11 @@ func (e *ExecuteModular) HandleReceivePieceTask(ctx context.Context, task coreta
 		log.CtxErrorw(ctx, "failed to confirm receive task, secondary sp mismatch", "expect",
 			gvg.GetSecondarySpIds()[int(task.GetRedundancyIdx())], "current", e.baseApp.OperatorAddress())
 		task.SetError(ErrSecondaryMismatch)
-		err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetRedundancyIdx())
+		if task.GetObjectInfo().GetIsUpdating() {
+			err = e.baseApp.GfSpDB().DropPendingIntegrity(task.GetObjectInfo(), task.GetRedundancyIdx())
+		} else {
+			err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetRedundancyIdx())
+		}
 		if err != nil {
 			log.CtxError(ctx, "failed to delete integrity")
 		}

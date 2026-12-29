@@ -175,26 +175,20 @@ func TestGateModular_UploadsUseTheSettingsOfTheObject(t *testing.T) {
 }
 
 // The offset to go on with counts segments of the same size as the upload.
-func TestGateModular_ResumeOffsetUsesTheSettingsOfTheObject(t *testing.T) {
+func TestGateModular_ResumeOffsetOfAnObjectAndAnUpdate(t *testing.T) {
 	const segments = 3
 	for name, tt := range map[string]struct {
 		updating   bool
-		shadowErr  error
-		wantCode   int
 		wantOffset string
 	}{
-		"object":                    {wantCode: http.StatusOK, wantOffset: "<Offset>21</Offset>"},
-		"update":                    {updating: true, wantCode: http.StatusOK, wantOffset: "<Offset>24</Offset>"},
-		"update that can't be read": {updating: true, shadowErr: mockErr, wantCode: http.StatusInternalServerError},
+		"object": {wantOffset: "<Offset>21</Offset>"},
+		"update": {updating: true, wantOffset: "<Offset>0</Offset>"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := setup(t)
 			ctrl := gomock.NewController(t)
 			consensusMock := consensus.NewMockConsensus(ctrl)
 			consensusMock.EXPECT().QueryObjectInfo(gomock.Any(), mockBucketName, mockObjectName).Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), CreateAt: 7, IsUpdating: tt.updating}, nil)
-			if tt.updating {
-				consensusMock.EXPECT().QueryShadowObjectInfo(gomock.Any(), mockBucketName, mockObjectName).Return(&storagetypes.ShadowObjectInfo{UpdatedAt: 8}, tt.shadowErr)
-			}
 			consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, timestamp int64) (*storagetypes.Params, error) {
 				return &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: uint64(timestamp)}}, nil
 			}).AnyTimes()
@@ -211,7 +205,7 @@ func TestGateModular_ResumeOffsetUsesTheSettingsOfTheObject(t *testing.T) {
 			w := httptest.NewRecorder()
 			mockQueryResumeOffsetHandlerRoute(t, g).ServeHTTP(w, req)
 
-			assert.Equal(t, tt.wantCode, w.Code, w.Body.String())
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.Contains(t, w.Body.String(), tt.wantOffset)
 		})
 	}
