@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"gorm.io/gorm"
-
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -56,16 +54,6 @@ const (
 	// OffChainStatusSpAsDelegatedAgentDisabled has the value of 2 (binary: 00000010)
 	OffChainStatusSpAsDelegatedAgentDisabled // 1 << 1
 )
-
-// AddStatus updates the current status by adding the specified status to it.
-func AddStatus(currentStatus int, statusToAdd int) int {
-	return currentStatus | statusToAdd
-}
-
-// RemoveStatus removes the specified status from the current status.
-func RemoveStatus(currentStatus int, statusToRemove int) int {
-	return currentStatus &^ statusToRemove
-}
 
 // IsStatusSet checks if the specified status is set in the current status.
 func IsStatusSet(currentStatus int, statusToCheck int) bool {
@@ -297,14 +285,6 @@ func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmcty
 }
 
 func (m *Module) handleToggleSPAsDelegatedAgent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, toggleSPAsDelegatedAgent *storagetypes.EventToggleSPAsDelegatedAgent) database.SQLStatements {
-	_, err := m.db.GetBucketByBucketName(ctx, toggleSPAsDelegatedAgent.BucketName)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		log.Errorw("failed to get bucket for delegated-agent status update", "bucket_name", toggleSPAsDelegatedAgent.BucketName, "error", err)
-		return nil
-	}
 	return database.OneStatement(m.db.UpdateBucketOffChainStatusBit(ctx, toggleSPAsDelegatedAgent.BucketName,
 		int(OffChainStatusSpAsDelegatedAgentDisabled), toggleSPAsDelegatedAgent.SpAsDelegatedAgentDisabled,
 		block.Block.Height, txHash, block.Block.Time.UTC().Unix()))

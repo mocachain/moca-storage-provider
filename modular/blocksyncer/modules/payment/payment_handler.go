@@ -12,7 +12,6 @@ import (
 	bucketmodule "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/bucket"
 	paymenttypes "github.com/mocachain/moca/v2/x/payment/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
-	"gorm.io/gorm"
 
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
@@ -97,28 +96,7 @@ func (m *Module) handleEventStreamRecordUpdate(ctx context.Context, streamRecord
 }
 
 func (m *Module) handleEventBucketFlowRateLimitStatus(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, bucketFlowRateLimitStatus *storagetypes.EventBucketFlowRateLimitStatus) database.SQLStatements {
-	bucket, err := m.db.GetBucketByBucketName(ctx, bucketFlowRateLimitStatus.BucketName)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		log.Errorw("failed to get bucket for flow rate limit update", "bucket_name", bucketFlowRateLimitStatus.BucketName, "error", err)
-		return nil
-	}
-	var offChainStatus int
-	if bucketFlowRateLimitStatus.IsLimited {
-		offChainStatus = bucketmodule.AddStatus(bucket.OffChainStatus, int(bucketmodule.OffChainStatusIsLimited))
-	} else {
-		offChainStatus = bucketmodule.RemoveStatus(bucket.OffChainStatus, int(bucketmodule.OffChainStatusIsLimited))
-	}
-	bucketStatus := &models.Bucket{
-		BucketName:     bucketFlowRateLimitStatus.BucketName,
-		OffChainStatus: offChainStatus,
-
-		UpdateAt:     block.Block.Height,
-		UpdateTxHash: txHash,
-		UpdateTime:   block.Block.Time.UTC().Unix(),
-	}
-
-	return database.OneStatement(m.db.UpdateBucketOffChainStatus(ctx, bucketStatus))
+	return database.OneStatement(m.db.UpdateBucketOffChainStatusBit(ctx, bucketFlowRateLimitStatus.BucketName,
+		int(bucketmodule.OffChainStatusIsLimited), bucketFlowRateLimitStatus.IsLimited,
+		block.Block.Height, txHash, block.Block.Time.UTC().Unix()))
 }

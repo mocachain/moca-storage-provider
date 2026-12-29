@@ -40,14 +40,6 @@ func (db *DB) UpdateBucketByNameToSQL(ctx context.Context, bucket *models.Bucket
 	return stat.SQL.String(), stat.Vars
 }
 
-func (db *DB) UpdateBucketOffChainStatus(ctx context.Context, bucket *models.Bucket) (string, []interface{}) {
-	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table((&models.Bucket{}).TableName()).
-		Where("bucket_name = ?", bucket.BucketName).
-		Select("off_chain_status", "update_at", "update_tx_hash", "update_time").
-		Updates(bucket).Statement
-	return stat.SQL.String(), stat.Vars
-}
-
 func (db *DB) UpdateBucketOffChainStatusBit(ctx context.Context, bucketName string, status int, enabled bool, updateAt int64, txHash common.Hash, updateTime int64) (string, []interface{}) {
 	expression := "off_chain_status & ?"
 	value := ^status
@@ -107,18 +99,4 @@ func (db *DB) UpdateChargeSizeToSQL(ctx context.Context, objectID common.Hash, b
 	vars := []interface{}{objectID, objectID, bucketName}
 	finalSql := fmt.Sprintf(sql, operation, tableName, tableName)
 	return finalSql, vars
-}
-
-// GetBucketByBucketName get bucket by bucket name
-func (db *DB) GetBucketByBucketName(ctx context.Context, bucketName string) (*models.Bucket, error) {
-	var (
-		bucket *models.Bucket
-		err    error
-	)
-	err = db.Db.WithContext(ctx).Table((&models.Bucket{}).TableName()).
-		Where("bucket_name = ? AND removed = ?", bucketName, false).Take(&bucket).Error
-	if err != nil {
-		return nil, err
-	}
-	return bucket, nil
 }
