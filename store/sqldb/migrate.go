@@ -197,12 +197,21 @@ func (s *SpDBImpl) UpdateBucketMigrateGCSubscribeProgress(blockHeight uint64) er
 }
 
 func (s *SpDBImpl) QueryBucketMigrateSubscribeProgress() (uint64, error) {
+	return s.querySubscribeProgress(BucketMigrateProgressKey)
+}
+
+func (s *SpDBImpl) QueryBucketMigrateGCSubscribeProgress() (uint64, error) {
+	return s.querySubscribeProgress(BucketMigrateGCProgressKey)
+}
+
+// querySubscribeProgress returns the saved block height of the event, or 0 if none is saved.
+func (s *SpDBImpl) querySubscribeProgress(eventName string) (uint64, error) {
 	var (
 		result      *gorm.DB
 		queryReturn *MigrateSubscribeProgressTable
 	)
 	queryReturn = &MigrateSubscribeProgressTable{}
-	result = s.db.First(queryReturn, "event_name = ?", BucketMigrateProgressKey)
+	result = s.db.First(queryReturn, "event_name = ?", eventName)
 	if result.Error != nil && errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		return 0, nil
 	}

@@ -166,7 +166,11 @@ func (r *MetadataModular) GfSpListMigrateBucketEvents(ctx context.Context, req *
 		return nil, ErrExceedBlockHeight
 	}
 	log.Debugw("GfSpListMigrateBucketEvents", "sp-id", req.SpId, "block-id", req.BlockId)
-	filters = append(filters, model.CreateAtFilter(int64(req.BlockId)))
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	filters = append(filters, model.CreateAtFilter(int64(lastBlock)))
 	events, completeEvents, cancelEvents, rejectEvents, err = r.baseApp.GfBsDB().ListMigrateBucketEvents(req.SpId, filters...)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list migrate bucket events", "error", err)
@@ -239,7 +243,7 @@ func (r *MetadataModular) GfSpListMigrateBucketEvents(ctx context.Context, req *
 		}
 	}
 
-	resp = &types.GfSpListMigrateBucketEventsResponse{Events: res}
+	resp = &types.GfSpListMigrateBucketEventsResponse{Events: res, LastBlockId: lastBlock}
 	log.CtxInfow(ctx, "succeed to list migrate bucket events", "request", req, "response", resp)
 	return resp, nil
 }
@@ -265,7 +269,11 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 		return nil, ErrExceedBlockHeight
 	}
 	log.Debugw("GfSpListCompleteMigrationBucketEvents", "src_sp_id", req.SrcSpId, "block_id", req.BlockId)
-	filters = append(filters, model.CreateAtEqualFilter(int64(req.BlockId)))
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	filters = append(filters, model.CreateAtRangeFilter(int64(req.BlockId), int64(lastBlock)))
 	if completeEvents, err = r.baseApp.GfBsDB().ListCompleteMigrationBucket(req.SrcSpId, filters...); err != nil {
 		log.CtxErrorw(ctx, "failed to list complete migrate bucket events", "error", err)
 		return nil, err
@@ -288,7 +296,7 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 		res = append(res, spCompleteEvent)
 	}
 
-	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res}
+	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res, LastBlockId: lastBlock}
 	log.CtxInfow(ctx, "succeed to list complete migrate bucket events", "request", req, "response", resp)
 	return resp, nil
 }

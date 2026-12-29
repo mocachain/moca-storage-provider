@@ -941,9 +941,18 @@ func (m *ManageModular) HandleGCMetaTask(ctx context.Context, gcMetaTask task.GC
 	return nil
 }
 
+// GenerateGCBucketMigrationTask pushes the gc task of the bucket to the queue. It waits while the queue is full.
 func (m *ManageModular) GenerateGCBucketMigrationTask(ctx context.Context, bucketID uint64) {
-	// src sp should wait meta data
-	<-time.After(bucketMigrationGCWaitTime)
+	for {
+		// src sp should wait meta data
+		<-time.After(bucketMigrationGCWaitTime)
+		if err := m.pushGCBucketMigrationTask(ctx, bucketID); !errors.Is(err, gfsptqueue.ErrTaskQueueExceed) {
+			return
+		}
+	}
+}
+
+func (m *ManageModular) pushGCBucketMigrationTask(ctx context.Context, bucketID uint64) error {
 	var (
 		bucketSize uint64
 		err        error
@@ -951,7 +960,7 @@ func (m *ManageModular) GenerateGCBucketMigrationTask(ctx context.Context, bucke
 	// get bucket quota and check, lock quota
 	if bucketSize, err = m.getBucketTotalSize(ctx, bucketID); err != nil {
 		log.Errorw("failed to get bucket total size", "bucket_id", bucketID)
-		return
+		return err
 	}
 
 	// success generate gc task, gc for bucket migration src sp
@@ -960,8 +969,10 @@ func (m *ManageModular) GenerateGCBucketMigrationTask(ctx context.Context, bucke
 		m.baseApp.TaskTimeout(gcBucketMigrationTask, bucketSize), m.baseApp.TaskMaxRetry(gcBucketMigrationTask))
 	if err = m.HandleCreateGCBucketMigrationTask(ctx, gcBucketMigrationTask); err != nil {
 		log.CtxErrorw(ctx, "failed to begin gc bucket migration task", "info", gcBucketMigrationTask.Info(), "error", err)
+		return err
 	}
 	log.CtxInfow(ctx, "succeed to generate bucket migration gc task and push to queue", "bucket_id", bucketID, "gcBucketMigrationTask", gcBucketMigrationTask)
+	return nil
 }
 
 func (m *ManageModular) HandleCreateGCBucketMigrationTask(ctx context.Context, task task.GCBucketMigrationTask) error {

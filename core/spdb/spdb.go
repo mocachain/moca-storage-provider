@@ -263,6 +263,8 @@ type MigrateDB interface {
 	UpdateBucketMigrateGCSubscribeProgress(blockHeight uint64) error
 	// QueryBucketMigrateSubscribeProgress returns blockHeight which is called at startup.
 	QueryBucketMigrateSubscribeProgress() (uint64, error)
+	// QueryBucketMigrateGCSubscribeProgress returns blockHeight which is called at startup.
+	QueryBucketMigrateGCSubscribeProgress() (uint64, error)
 
 	// InsertSwapOutUnit is used to insert a swap out unit.
 	InsertSwapOutUnit(meta *SwapOutMeta) error

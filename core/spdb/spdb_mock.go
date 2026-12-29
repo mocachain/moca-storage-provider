@@ -1265,6 +1265,21 @@ func (mr *MockSPDBMockRecorder) PromoteShadowObjectIntegrity(objectID, redundanc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PromoteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).PromoteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
+// QueryBucketMigrateGCSubscribeProgress mocks base method.
+func (m *MockSPDB) QueryBucketMigrateGCSubscribeProgress() (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QueryBucketMigrateGCSubscribeProgress")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QueryBucketMigrateGCSubscribeProgress indicates an expected call of QueryBucketMigrateGCSubscribeProgress.
+func (mr *MockSPDBMockRecorder) QueryBucketMigrateGCSubscribeProgress() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryBucketMigrateGCSubscribeProgress", reflect.TypeOf((*MockSPDB)(nil).QueryBucketMigrateGCSubscribeProgress))
+}
+
 // QueryBucketMigrateSubscribeProgress mocks base method.
 func (m *MockSPDB) QueryBucketMigrateSubscribeProgress() (uint64, error) {
 	m.ctrl.T.Helper()
@@ -3275,6 +3290,21 @@ func (m *MockMigrateDB) ListMigrateGVGUnitsByBucketID(bucketID uint64) ([]*Migra
 func (mr *MockMigrateDBMockRecorder) ListMigrateGVGUnitsByBucketID(bucketID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateGVGUnitsByBucketID", reflect.TypeOf((*MockMigrateDB)(nil).ListMigrateGVGUnitsByBucketID), bucketID)
+}
+
+// QueryBucketMigrateGCSubscribeProgress mocks base method.
+func (m *MockMigrateDB) QueryBucketMigrateGCSubscribeProgress() (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QueryBucketMigrateGCSubscribeProgress")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QueryBucketMigrateGCSubscribeProgress indicates an expected call of QueryBucketMigrateGCSubscribeProgress.
+func (mr *MockMigrateDBMockRecorder) QueryBucketMigrateGCSubscribeProgress() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryBucketMigrateGCSubscribeProgress", reflect.TypeOf((*MockMigrateDB)(nil).QueryBucketMigrateGCSubscribeProgress))
 }
 
 // QueryBucketMigrateSubscribeProgress mocks base method.

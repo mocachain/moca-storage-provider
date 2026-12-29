@@ -184,8 +184,8 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 	groups.EXPECT().PickVirtualGroupFamily(gomock.Any()).Return(&vgmgr.VirtualGroupFamilyMeta{ID: 9}, nil).AnyTimes()
 
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
-	client.EXPECT().ListMigrateBucketEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-		[]*metadatatypes.ListMigrateBucketEvents{w.openEvent()}, nil).AnyTimes()
+	client.EXPECT().ListMigrateBucketEventsUntilLatest(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		[]*metadatatypes.ListMigrateBucketEvents{w.openEvent()}, uint64(1), nil).AnyTimes()
 	client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), migrateTestBucket).DoAndReturn(
 		func(context.Context, uint64, ...any) ([]*virtualgrouptypes.GlobalVirtualGroup, error) {
 			w.mu.Lock()

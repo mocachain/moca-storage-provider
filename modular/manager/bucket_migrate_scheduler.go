@@ -582,6 +582,10 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 		log.Errorw("failed to init bucket migrate Scheduler due to init subscribe migrate bucket progress", "error", err)
 		return err
 	}
+	if s.lastSubscribedBlockHeightGC, err = s.manager.baseApp.GfSpDB().QueryBucketMigrateGCSubscribeProgress(); err != nil {
+		log.Errorw("failed to init bucket migrate scheduler due to the saved progress of the gc", "error", err)
+		return err
+	}
 	s.executePlanIDMap = make(map[uint64]*BucketMigrateExecutePlan)
 	s.settleRounds = make(map[uint64]int)
 
@@ -595,6 +599,7 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 
 	log.Infow("succeed to init bucket migrate scheduler", "self_sp", s.selfSP,
 		"last_subscribed_block_height", s.lastSubscribedBlockHeight,
+		"last_subscribed_block_height_gc", s.lastSubscribedBlockHeightGC,
 		"execute_plans", s.executePlanIDMap)
 
 	return nil
@@ -881,103 +886,71 @@ func (s *BucketMigrateScheduler) confirmCompleted(listed []*types.ListMigrateBuc
 }
 
 func (s *BucketMigrateScheduler) subscribeEvents() {
-	go func() {
+	follow := func(name string, handle func(context.Context) error, block *uint64) {
 		logNumber := uint64(0)
-
-		UpdateBucketMigrateSubscribeProgressFunc := func(num uint64) {
-			updateErr := s.manager.baseApp.GfSpDB().UpdateBucketMigrateSubscribeProgress(s.lastSubscribedBlockHeight + 1)
-			if updateErr != nil {
-				log.Errorw("failed to update bucket migrate progress", "error", updateErr)
-			}
-			s.lastSubscribedBlockHeight++
-			if (num % printLogPerN) == 0 {
-				log.Infow("bucket migrate subscribe progress", "last_subscribed_block_height", s.lastSubscribedBlockHeight)
-			}
-		}
 		subscribeBucketMigrateEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeBucketMigrateEventInterval) * time.Millisecond)
 		defer subscribeBucketMigrateEventsTicker.Stop()
 
 		for range subscribeBucketMigrateEventsTicker.C {
-			// 1. subscribe migrate bucket events
-			migrationBucketEvents, subscribeError := s.manager.baseApp.GfSpClient().ListMigrateBucketEvents(context.Background(), s.lastSubscribedBlockHeight+1, s.selfSP.GetId())
-			if subscribeError != nil {
+			err := handle(context.Background())
+			if err != nil {
 				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to list migrate bucket events", "block_id", s.lastSubscribedBlockHeight+1,
-						"error", subscribeError)
-				}
+			}
+			if (logNumber % printLogPerN) != 0 {
 				continue
 			}
-
-			// 2. make plan, start plan
-			for _, migrateBucketEvents := range migrationBucketEvents {
-				log.Infow("loop subscribe bucket migrate event", "migration_bucket_events", migrationBucketEvents, "block_id", s.lastSubscribedBlockHeight+1, "sp_address", s.manager.baseApp.OperatorAddress())
-				if err := s.processEvents(migrateBucketEvents); err != nil {
-					log.Errorw("bucket migrate process error", "migration_bucket_events", migrateBucketEvents, "error", err)
-				}
-			}
-
-			// 3. end what the chain has completed
-			if err := s.confirmCompleted(migrationBucketEvents); err != nil {
-				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to list migrate bucket events to confirm", "block_id", s.lastSubscribedBlockHeight+1, "error", err)
-				}
-			}
-
-			// 4.update subscribe progress to db
-			UpdateBucketMigrateSubscribeProgressFunc(logNumber)
-		}
-	}()
-	// src sp subscribe complete migrationBucketEvents for gc
-	go func() {
-		logNumber := uint64(0)
-
-		UpdateBucketMigrateGCSubscribeProgressFunc := func(num uint64) {
-			if updateErr := s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(s.lastSubscribedBlockHeightGC + 1); updateErr != nil {
-				log.Errorw("failed to update bucket migrate src sp gc progress", "error", updateErr)
-			}
-			s.lastSubscribedBlockHeightGC++
-			if (num % printLogPerN) == 0 {
-				log.Infow("src sp gc bucket migrate subscribe progress", "last_subscribed_block_height", s.lastSubscribedBlockHeightGC)
+			if err != nil {
+				log.Errorw("failed to handle bucket migrate events", "subscriber", name, "last_subscribed_block_height", *block, "error", err)
+			} else {
+				log.Infow("bucket migrate subscribe progress", "subscriber", name, "last_subscribed_block_height", *block)
 			}
 		}
-		subscribeBucketMigrateEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeBucketMigrateEventInterval) * time.Millisecond)
-		defer subscribeBucketMigrateEventsTicker.Stop()
-		var (
-			completeMigrationBucketEvents []*storagetypes.EventCompleteMigrationBucket
-			subscribeError                error
-		)
+	}
+	go follow("dest sp", s.followMigrations, &s.lastSubscribedBlockHeight)
+	go follow("src sp gc", s.gcCompletedMigrations, &s.lastSubscribedBlockHeightGC)
+}
 
-		for range subscribeBucketMigrateEventsTicker.C {
-			// 1. subscribe migrate bucket events
-			if completeMigrationBucketEvents, subscribeError = s.manager.baseApp.GfSpClient().ListCompleteMigrationBucketEvents(
-				context.Background(), s.lastSubscribedBlockHeightGC+1, s.selfSP.GetId()); subscribeError != nil {
-				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to list migrate completed bucket events", "block_id", s.lastSubscribedBlockHeightGC+1,
-						"error", subscribeError)
-				}
-				continue
-			}
-
-			// 2. src confirm complete migration bucket event and update progress
-			for _, migrateBucketEvents := range completeMigrationBucketEvents {
-				log.Infow("loop subscribe completed bucket migrate event", "complete_migration_bucket_events", completeMigrationBucketEvents, "block_id", s.lastSubscribedBlockHeight+1, "sp_address", s.manager.baseApp.OperatorAddress())
-				bucketID := migrateBucketEvents.BucketId.Uint64()
-				ctx := context.Background()
-
-				if err := UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING); err != nil {
-					return
-				}
-
-				go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
-			}
-
-			// 3.update subscribe progress to db
-			UpdateBucketMigrateGCSubscribeProgressFunc(logNumber)
+// followMigrations handles the events of the migrations to this SP, up to the latest block in the index.
+func (s *BucketMigrateScheduler) followMigrations(ctx context.Context) error {
+	events, lastBlock, err := s.manager.baseApp.GfSpClient().ListMigrateBucketEventsUntilLatest(ctx, s.lastSubscribedBlockHeight+1, s.selfSP.GetId())
+	if err != nil {
+		return err
+	}
+	// make plan, start plan
+	for _, event := range events {
+		log.CtxInfow(ctx, "loop subscribe bucket migrate event", "migration_bucket_event", event, "last_block", lastBlock, "sp_address", s.manager.baseApp.OperatorAddress())
+		if err = s.processEvents(event); err != nil {
+			log.CtxErrorw(ctx, "bucket migrate process error", "migration_bucket_event", event, "error", err)
 		}
-	}()
+	}
+	// end what the chain has completed
+	confirmErr := s.confirmCompleted(events)
+	s.lastSubscribedBlockHeight = lastBlock
+	return errors.Join(confirmErr, s.manager.baseApp.GfSpDB().UpdateBucketMigrateSubscribeProgress(lastBlock))
+}
+
+// gcCompletedMigrations starts the gc of the buckets that have moved away from this SP since the last call. After an
+// error the next call starts at the same block.
+func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) error {
+	events, lastBlock, err := s.manager.baseApp.GfSpClient().ListCompleteMigrationBucketEvents(ctx, s.lastSubscribedBlockHeightGC+1, s.selfSP.GetId())
+	if err != nil {
+		return err
+	}
+	// a bucket in this state is also picked up after a restart
+	for _, event := range events {
+		if err = UpdateBucketMigrationProgress(s.manager.baseApp, event.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING); err != nil {
+			return err
+		}
+	}
+	if err = s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(lastBlock); err != nil {
+		return err
+	}
+	s.lastSubscribedBlockHeightGC = lastBlock
+	for _, event := range events {
+		log.CtxInfow(ctx, "gc the bucket that has moved away", "complete_migration_bucket_event", event, "last_block", lastBlock)
+		go s.manager.GenerateGCBucketMigrationTask(ctx, event.BucketId.Uint64())
+	}
+	return nil
 }
 
 // pickGlobalVirtualGroupForBucketMigrate is used to pick a suitable gvg for replicating object.

@@ -736,40 +736,48 @@ func (s *GfSpClient) ListGlobalVirtualGroupsBySecondarySP(ctx context.Context, s
 }
 
 func (s *GfSpClient) ListMigrateBucketEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListMigrateBucketEvents, error) {
+	events, _, err := s.listMigrateBucketEvents(ctx, &types.GfSpListMigrateBucketEventsRequest{BlockId: blockID, SpId: spID}, opts...)
+	return events, err
+}
+
+func (s *GfSpClient) ListMigrateBucketEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListMigrateBucketEvents, uint64, error) {
+	return s.listMigrateBucketEvents(ctx, &types.GfSpListMigrateBucketEventsRequest{BlockId: blockID, SpId: spID, UntilLatest: true}, opts...)
+}
+
+func (s *GfSpClient) listMigrateBucketEvents(ctx context.Context, req *types.GfSpListMigrateBucketEventsRequest, opts ...grpc.DialOption) ([]*types.ListMigrateBucketEvents, uint64, error) {
 	conn, connErr := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect metadata", "error", connErr)
-		return nil, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
+		return nil, 0, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
 	}
 	defer conn.Close()
-	req := &types.GfSpListMigrateBucketEventsRequest{
-		BlockId: blockID,
-		SpId:    spID,
-	}
 	resp, err := types.NewGfSpMetadataServiceClient(conn).GfSpListMigrateBucketEvents(ctx, req)
 	if err != nil {
 		// log.CtxErrorw(ctx, "client failed to list migrate bucket events", "error", err)
-		return nil, ErrRPCUnknownWithDetail("client failed to list migrate bucket events, error: ", err)
+		return nil, 0, ErrRPCUnknownWithDetail("client failed to list migrate bucket events, error: ", err)
 	}
-	return resp.Events, nil
+	// a metadata service without last_block_id lists the events of the requested block only
+	return resp.Events, max(resp.LastBlockId, req.BlockId), nil
 }
 
-func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpId uint32, opts ...grpc.DialOption) ([]*storage_types.EventCompleteMigrationBucket, error) {
+func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpId uint32, opts ...grpc.DialOption) ([]*storage_types.EventCompleteMigrationBucket, uint64, error) {
 	conn, connErr := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect metadata", "error", connErr)
-		return nil, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
+		return nil, 0, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
 	}
 	defer conn.Close()
 	req := &types.GfSpListCompleteMigrationBucketEventsRequest{
-		BlockId: blockID,
-		SrcSpId: srcSpId,
+		BlockId:     blockID,
+		SrcSpId:     srcSpId,
+		UntilLatest: true,
 	}
 	resp, err := types.NewGfSpMetadataServiceClient(conn).GfSpListCompleteMigrationBucketEvents(ctx, req)
 	if err != nil {
-		return nil, ErrRPCUnknownWithDetail("client failed to list complete migrate bucket events, error: ", err)
+		return nil, 0, ErrRPCUnknownWithDetail("client failed to list complete migrate bucket events, error: ", err)
 	}
-	return resp.CompleteEvents, nil
+	// a metadata service without last_block_id lists the events of the requested block only
+	return resp.CompleteEvents, max(resp.LastBlockId, blockID), nil
 }
 
 func (s *GfSpClient) ListSwapOutEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {

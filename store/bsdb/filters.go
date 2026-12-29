@@ -96,9 +96,10 @@ func CreateAtFilter(createAt int64) func(db *gorm.DB) *gorm.DB {
 	}
 }
 
-func CreateAtEqualFilter(createAt int64) func(db *gorm.DB) *gorm.DB {
+// CreateAtRangeFilter selects the rows created from block first to block last, both included.
+func CreateAtRangeFilter(first, last int64) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
-		return db.Where("create_at = ?", createAt)
+		return db.Where("create_at >= ? and create_at <= ?", first, last)
 	}
 }
 

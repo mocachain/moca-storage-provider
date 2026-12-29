@@ -2,12 +2,15 @@ package metadata
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"testing"
 
 	"github.com/forbole/juno/v4/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
@@ -888,4 +891,40 @@ func TestMetadataModularGfSpListCompleteMigrationBucketEvents_Fail(t *testing.T)
 		SrcSpId: 1,
 	})
 	assert.NotNil(t, err)
+}
+
+// The migration events are listed for the requested block, or up to the latest block in the index.
+func TestMetadataModularMigrationEventsUntilLatest(t *testing.T) {
+	const requested, latest = uint64(999), uint64(100000)
+	for untilLatest, last := range map[bool]uint64{false: requested, true: latest} {
+		t.Run(fmt.Sprintf("until latest %v", untilLatest), func(t *testing.T) {
+			a := setup(t)
+			m := bsdb.NewMockBSDB(gomock.NewController(t))
+			a.baseApp.SetGfBsDB(m)
+			m.EXPECT().GetLatestBlockNumber().Return(latest, nil).Times(2)
+			blocks := func(filters []func(*gorm.DB) *gorm.DB) []any {
+				db, err := gorm.Open(mysql.New(mysql.Config{DSN: "root@/db", SkipInitializeWithVersion: true}),
+					&gorm.Config{DryRun: true, DisableAutomaticPing: true})
+				require.NoError(t, err)
+				return db.Table("events").Scopes(filters...).Find(&[]map[string]any{}).Statement.Vars
+			}
+			m.EXPECT().ListMigrateBucketEvents(uint32(3), gomock.Any()).DoAndReturn(
+				func(_ uint32, filters ...func(*gorm.DB) *gorm.DB) ([]*bsdb.EventMigrationBucket, []*bsdb.EventCompleteMigrationBucket, []*bsdb.EventCancelMigrationBucket, []*bsdb.EventRejectMigrateBucket, error) {
+					assert.Equal(t, []any{int64(last)}, blocks(filters))
+					return nil, nil, nil, nil, nil
+				})
+			m.EXPECT().ListCompleteMigrationBucket(uint32(3), gomock.Any()).DoAndReturn(
+				func(_ uint32, filters ...func(*gorm.DB) *gorm.DB) ([]*bsdb.EventCompleteMigrationBucket, error) {
+					assert.Equal(t, []any{int64(requested), int64(last)}, blocks(filters))
+					return nil, nil
+				})
+
+			events, err := a.GfSpListMigrateBucketEvents(t.Context(), &types.GfSpListMigrateBucketEventsRequest{BlockId: requested, SpId: 3, UntilLatest: untilLatest})
+			require.NoError(t, err)
+			assert.Equal(t, last, events.LastBlockId)
+			completed, err := a.GfSpListCompleteMigrationBucketEvents(t.Context(), &types.GfSpListCompleteMigrationBucketEventsRequest{BlockId: requested, SrcSpId: 3, UntilLatest: untilLatest})
+			require.NoError(t, err)
+			assert.Equal(t, last, completed.LastBlockId)
+		})
+	}
 }
