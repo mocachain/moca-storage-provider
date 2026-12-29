@@ -49,9 +49,9 @@ func (s *SpDBImpl) GetShadowObjectIntegrity(objectID uint64, redundancyIndex int
 	return meta, nil
 }
 
-// SetShadowObjectIntegrity puts(overwrites) integrity hash info to db
-func (s *SpDBImpl) SetShadowObjectIntegrity(meta *corespdb.ShadowIntegrityMeta) (err error) {
-	insertIntegrityMetaRecord := &ShadowIntegrityMetaTable{
+// newShadowIntegrityMetaTable returns the row of the shadow integrity meta info
+func newShadowIntegrityMetaTable(meta *corespdb.ShadowIntegrityMeta) *ShadowIntegrityMetaTable {
+	return &ShadowIntegrityMetaTable{
 		ObjectID:          meta.ObjectID,
 		RedundancyIndex:   meta.RedundancyIndex,
 		PieceChecksumList: util.BytesSliceToString(meta.PieceChecksumList),
@@ -59,6 +59,23 @@ func (s *SpDBImpl) SetShadowObjectIntegrity(meta *corespdb.ShadowIntegrityMeta) 
 		Version:           meta.Version,
 		ObjectSize:        meta.ObjectSize,
 	}
+}
+
+// toIntegrityMetaTable returns the row as the integrity meta info of the object
+func (row *ShadowIntegrityMetaTable) toIntegrityMetaTable() *IntegrityMetaTable {
+	return &IntegrityMetaTable{
+		ObjectID:          row.ObjectID,
+		RedundancyIndex:   row.RedundancyIndex,
+		IntegrityChecksum: row.IntegrityChecksum,
+		PieceChecksumList: row.PieceChecksumList,
+		ObjectSize:        row.ObjectSize,
+		Version:           &row.Version,
+	}
+}
+
+// SetShadowObjectIntegrity puts(overwrites) integrity hash info to db
+func (s *SpDBImpl) SetShadowObjectIntegrity(meta *corespdb.ShadowIntegrityMeta) (err error) {
+	insertIntegrityMetaRecord := newShadowIntegrityMetaTable(meta)
 	result := s.db.Table(ShadowIntegrityMetaTableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(insertIntegrityMetaRecord)
 	if result.Error != nil {
 		err = fmt.Errorf("failed to insert integrity meta record: %s", result.Error)
@@ -67,8 +84,10 @@ func (s *SpDBImpl) SetShadowObjectIntegrity(meta *corespdb.ShadowIntegrityMeta) 
 	return nil
 }
 
+// UpdateShadowIntegrityChecksum updates the integrity checksum of the shadow integrity hash info if it is of the version
 func (s *SpDBImpl) UpdateShadowIntegrityChecksum(meta *corespdb.ShadowIntegrityMeta) (err error) {
-	result := s.db.Table(ShadowIntegrityMetaTableName).Where("object_id = ? and redundancy_index = ?", meta.ObjectID, meta.RedundancyIndex).
+	result := s.db.Table(ShadowIntegrityMetaTableName).
+		Where("object_id = ? and redundancy_index = ? and version = ?", meta.ObjectID, meta.RedundancyIndex, meta.Version).
 		Updates(&ShadowIntegrityMetaTable{
 			IntegrityChecksum: hex.EncodeToString(meta.IntegrityChecksum),
 		})

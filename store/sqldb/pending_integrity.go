@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
-	"fmt"
 
 	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -25,33 +24,39 @@ func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *co
 		integrity.Version = object.GetVersion()
 		return s.SetObjectIntegrity(&integrity)
 	}
-	// a shadow integrity meta info of the version before is the one of the sealed version
-	if err := s.PromoteShadowObjectIntegrity(object.Id.Uint64(), meta.RedundancyIndex, object.GetVersion()-1); err != nil {
-		return err
-	}
+	pending := newShadowIntegrityMetaTable(&corespdb.ShadowIntegrityMeta{
+		ObjectID:          object.Id.Uint64(),
+		RedundancyIndex:   meta.RedundancyIndex,
+		IntegrityChecksum: meta.IntegrityChecksum,
+		PieceChecksumList: meta.PieceChecksumList,
+		Version:           object.GetVersion(),
+		ObjectSize:        meta.ObjectSize,
+	})
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		row := &ShadowIntegrityMetaTable{}
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("object_id = ? and redundancy_index = ?", object.Id.Uint64(), meta.RedundancyIndex).Take(row).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		// with the row in place, the lock on it makes concurrent calls run one after the other, the first ones too
+		err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(pending).Error
+		if err != nil {
 			return err
 		}
-		if err == nil && row.Version > object.GetVersion() {
+		stored := &ShadowIntegrityMetaTable{}
+		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("object_id = ? and redundancy_index = ?", pending.ObjectID, pending.RedundancyIndex).Take(stored).Error
+		if err != nil {
+			return err
+		}
+		switch {
+		case stored.Version > pending.Version:
 			return errLaterUpdate
+		case stored.Version == pending.Version-1:
+			// the version before an update is the sealed one
+			err = replaceIntegrity(tx, stored.toIntegrityMetaTable(), true)
+		case stored.Version < pending.Version:
+			err = recordOldVersion(tx, stored.ObjectID, stored.RedundancyIndex, stored.Version, stored.PieceChecksumList)
 		}
-		if err == nil && row.Version < object.GetVersion() {
-			if err = recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, row.Version, row.PieceChecksumList); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
-		return (&SpDBImpl{db: tx}).SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
-			ObjectID:          meta.ObjectID,
-			RedundancyIndex:   meta.RedundancyIndex,
-			IntegrityChecksum: meta.IntegrityChecksum,
-			PieceChecksumList: meta.PieceChecksumList,
-			Version:           object.GetVersion(),
-			ObjectSize:        meta.ObjectSize,
-		})
+		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(pending).Error
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
@@ -169,14 +174,7 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 		if err != nil {
 			return err
 		}
-		err = replaceIntegrity(tx, &IntegrityMetaTable{
-			ObjectID:          row.ObjectID,
-			RedundancyIndex:   row.RedundancyIndex,
-			IntegrityChecksum: row.IntegrityChecksum,
-			PieceChecksumList: row.PieceChecksumList,
-			ObjectSize:        row.ObjectSize,
-			Version:           &row.Version,
-		}, true)
+		err = replaceIntegrity(tx, row.toIntegrityMetaTable(), true)
 		if err != nil {
 			return err
 		}
@@ -189,14 +187,17 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 // version. isUpdate tells that the version of the row is an update that is sealed now: then all rows without a version are
 // of the version before.
 func replaceIntegrity(tx *gorm.DB, row *IntegrityMetaTable, isUpdate bool) error {
-	tableName := GetIntegrityMetasTableName(row.ObjectID)
-	var stored []*IntegrityMetaTable
-	err := tx.Table(tableName).Clauses(clause.Locking{Strength: "UPDATE"}).Where("object_id = ?", row.ObjectID).Find(&stored).Error
+	stored, err := lockIntegrity(tx, row)
 	if err != nil {
 		return err
 	}
+	tableName := GetIntegrityMetasTableName(row.ObjectID)
 	for _, other := range stored {
 		if other.Version != nil && *other.Version > *row.Version {
+			err = tx.Table(tableName).Where("version = ?", *row.Version).Delete(row).Error
+			if err != nil {
+				return err
+			}
 			return recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, *row.Version, row.PieceChecksumList)
 		}
 	}
@@ -220,21 +221,28 @@ func replaceIntegrity(tx *gorm.DB, row *IntegrityMetaTable, isUpdate bool) error
 			return err
 		}
 	}
-	// a row of a later version that was inserted after the read stays. MySQL sets the columns in the order in which gorm
-	// writes them, by their names, so that the version is the last one
-	set := make(map[string]interface{})
-	for _, column := range []string{"integrity_checksum", "object_size", "piece_checksum_list", "version"} {
-		set[column] = gorm.Expr(fmt.Sprintf("IF(version > VALUES(version), %[1]s, VALUES(%[1]s))", column))
+	return tx.Table(tableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(row).Error
+}
+
+// lockIntegrity locks the integrity meta infos of the object and returns them. If there is none for the redundancy index
+// of the row, it inserts the row first: with the lock on it, concurrent calls run one after the other.
+func lockIntegrity(tx *gorm.DB, row *IntegrityMetaTable) ([]*IntegrityMetaTable, error) {
+	tableName := GetIntegrityMetasTableName(row.ObjectID)
+	for {
+		var stored []*IntegrityMetaTable
+		err := tx.Table(tableName).Clauses(clause.Locking{Strength: "UPDATE"}).Where("object_id = ?", row.ObjectID).Find(&stored).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, other := range stored {
+			if other.RedundancyIndex == row.RedundancyIndex {
+				return stored, nil
+			}
+		}
+		if err = tx.Table(tableName).Clauses(clause.OnConflict{DoNothing: true}).Create(row).Error; err != nil {
+			return nil, err
+		}
 	}
-	if err = tx.Table(tableName).Clauses(clause.OnConflict{DoUpdates: clause.Assignments(set)}).Create(row).Error; err != nil {
-		return err
-	}
-	after := &IntegrityMetaTable{}
-	err = tx.Table(tableName).Select("version").Where("object_id = ? and redundancy_index = ?", row.ObjectID, row.RedundancyIndex).Take(after).Error
-	if err != nil || after.Version == nil || *after.Version <= *row.Version {
-		return err
-	}
-	return recordOldVersion(tx, row.ObjectID, row.RedundancyIndex, *row.Version, row.PieceChecksumList)
 }
 
 // recordOldVersion records a version whose pieces are deleted after the keep time. A version that is recorded already
@@ -261,6 +269,7 @@ func (s *SpDBImpl) SetPendingIntegrityChecksum(object *storagetypes.ObjectInfo, 
 	return s.UpdateShadowIntegrityChecksum(&corespdb.ShadowIntegrityMeta{
 		ObjectID:          object.Id.Uint64(),
 		RedundancyIndex:   redundancyIndex,
+		Version:           object.GetVersion(),
 		IntegrityChecksum: integrityChecksum,
 	})
 }
