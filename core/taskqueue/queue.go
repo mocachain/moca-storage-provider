@@ -53,6 +53,11 @@ type TQueueWithLimit interface {
 	TopByLimit(rcmgr.Limit) task.Task
 	// PopByLimit pops and returns the top task that the LimitEstimate less than the param in the queue.
 	PopByLimit(rcmgr.Limit) task.Task
+	// MarkByLimit calls the func on the task that PopByLimit would pop and returns it. The task stays in the queue.
+	MarkByLimit(rcmgr.Limit, func(task.Task)) task.Task
+	// MarkByKey calls the func on the task with the key and returns it, or nil if there is none. The task stays in the
+	// queue.
+	MarkByKey(task.TKey, func(task.Task)) task.Task
 	// PopByKey pops the task by the task key, if the task does not exist , returns nil.
 	PopByKey(task.TKey) task.Task
 	// Has returns an indicator whether the task in queue.
@@ -79,6 +84,9 @@ type TQueueOnStrategy interface {
 type TQueueOnStrategyWithLimit interface {
 	TQueueWithLimit
 	TQueueStrategy
+	// SetAccountStrategy sets the callback func that returns the account of a task. The top task is then one of the
+	// account that has the fewest tasks in the queue which the filter holds back.
+	SetAccountStrategy(func(task.Task) string)
 }
 
 // TQueueStrategy is the interface to queue customize strategies, it supports filter task for popping and
@@ -123,16 +131,19 @@ var (
 
 type NilQueue struct{}
 
-func (*NilQueue) Top() task.Task                             { return nil }
-func (*NilQueue) Pop() task.Task                             { return nil }
-func (*NilQueue) PopByKey(task.TKey) task.Task               { return nil }
-func (*NilQueue) PopTask(task.Task) bool                     { return false }
-func (*NilQueue) Has(task.TKey) bool                         { return false }
-func (*NilQueue) Push(task.Task) error                       { return nil }
-func (*NilQueue) Len() int                                   { return 0 }
-func (*NilQueue) Cap() int                                   { return 0 }
-func (*NilQueue) ScanTask(func(task.Task))                   {}
-func (*NilQueue) TopByLimit(rcmgr.Limit) task.Task           { return nil }
-func (*NilQueue) PopByLimit(rcmgr.Limit) task.Task           { return nil }
-func (*NilQueue) SetFilterTaskStrategy(func(task.Task) bool) {}
-func (*NilQueue) SetRetireTaskStrategy(func(task.Task) bool) {}
+func (*NilQueue) Top() task.Task                                     { return nil }
+func (*NilQueue) Pop() task.Task                                     { return nil }
+func (*NilQueue) PopByKey(task.TKey) task.Task                       { return nil }
+func (*NilQueue) PopTask(task.Task) bool                             { return false }
+func (*NilQueue) Has(task.TKey) bool                                 { return false }
+func (*NilQueue) Push(task.Task) error                               { return nil }
+func (*NilQueue) Len() int                                           { return 0 }
+func (*NilQueue) Cap() int                                           { return 0 }
+func (*NilQueue) ScanTask(func(task.Task))                           {}
+func (*NilQueue) TopByLimit(rcmgr.Limit) task.Task                   { return nil }
+func (*NilQueue) PopByLimit(rcmgr.Limit) task.Task                   { return nil }
+func (*NilQueue) MarkByLimit(rcmgr.Limit, func(task.Task)) task.Task { return nil }
+func (*NilQueue) MarkByKey(task.TKey, func(task.Task)) task.Task     { return nil }
+func (*NilQueue) SetAccountStrategy(func(task.Task) string)          {}
+func (*NilQueue) SetFilterTaskStrategy(func(task.Task) bool)         {}
+func (*NilQueue) SetRetireTaskStrategy(func(task.Task) bool)         {}

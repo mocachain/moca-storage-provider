@@ -350,7 +350,7 @@ func (s *RecoverGVGScheduler) Start() {
 
 			log.Infow("starting to recover object", "object_id", objectID, "segment_count", segmentCount)
 
-			curRecoveryTaskNum := s.manager.recoveryQueueLen()
+			curRecoveryTaskNum := s.manager.recoveryQueue.Len()
 			if int(segmentCount) >= recoveryCompacity {
 				o := &spdb.RecoverFailedObject{
 					ObjectID:        objectID,
@@ -408,7 +408,7 @@ func (s *RecoverGVGScheduler) queueRecoveryObject(objectInfo *types.ObjectInfo, 
 		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, s.redundancyIndex, maxSegmentSize, MaxRecoveryTime, maxRecoveryRetry)
 		task.SetBySuccessorSP(true)
 		task.SetGVGID(s.gvgID)
-		if err := s.manager.recoveryQueuePush(task); err != nil {
+		if err := s.manager.recoveryQueue.Push(task); err != nil {
 			log.Errorw("failed to push to recovery queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
 			if errors.Is(err, gfsptqueue.ErrTaskRepeated) {
 				continue
@@ -737,13 +737,13 @@ func (s *RecoverFailedObjectScheduler) recovered() bool {
 	return true
 }
 
-// retryFailedObject starts the next try of a previously failed object once no segment of its last try is in the queue
-// or handed out. The checksum records are read after that, so that they include those of the last try.
+// retryFailedObject starts the next try of a previously failed object once no segment of its last try is in the queue.
+// The checksum records are read after that, so that they include those of the last try.
 // A try that ended without a new checksum record counts as a retry, and the last retry is not followed by another try.
 // After an error the object is tried again on the next pass.
 func (s *RecoverFailedObjectScheduler) retryFailedObject(objectInfo *types.ObjectInfo, storageParams *types.Params, o *spdb.RecoverFailedObject, segmentCount uint32) error {
 	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
-		if s.manager.recoveryQueueHas(gfsptask.GfSpRecoverPieceTaskKey(objectInfo.GetBucketName(), objectInfo.GetObjectName(),
+		if s.manager.recoveryQueue.Has(gfsptask.GfSpRecoverPieceTaskKey(objectInfo.GetBucketName(), objectInfo.GetObjectName(),
 			objectInfo.Id.String(), segmentIdx, o.RedundancyIndex)) {
 			log.Debugw("the last try of the object is still running", "object_id", o.ObjectID, "segment_idx", segmentIdx)
 			return nil
@@ -776,7 +776,7 @@ func (s *RecoverFailedObjectScheduler) retryFailedObject(objectInfo *types.Objec
 	}
 
 	for i, task := range tasks {
-		if err = s.manager.recoveryQueuePush(task); err != nil {
+		if err = s.manager.recoveryQueue.Push(task); err != nil {
 			if i == 0 {
 				return err
 			}

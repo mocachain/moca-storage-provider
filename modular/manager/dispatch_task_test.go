@@ -48,15 +48,17 @@ func TestManageModular_DispatchTask_OffersARefusedTaskLater(t *testing.T) {
 		return got
 	}
 	m := setup(t)
-	m.taskCh = make(chan coretask.Task, 2)
+	m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 2)
+	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
 	large, small := &countingTask{GfSpRecoverPieceTask: newTask(1, segment)}, newTask(2, 10)
-	m.taskCh <- large
-	m.taskCh <- small
+	assert.NoError(t, m.recoveryQueue.Push(large))
+	assert.NoError(t, m.recoveryQueue.Push(small))
 
 	assert.Equal(t, coretask.Task(small), ask(m, segment, time.Second), "the task behind the refused one")
-	assert.Nil(t, ask(m, segment, refusedTaskWaitTime/2))
-	assert.LessOrEqual(t, large.reads.Load(), int64(2), "refused once: one comparison and one log line")
-	assert.Equal(t, coretask.Task(large), ask(m, 2*segment, 10*refusedTaskWaitTime), "an executor with more room")
+	before := large.reads.Load()
+	assert.Nil(t, ask(m, segment, dispatchInterval/2))
+	assert.LessOrEqual(t, large.reads.Load()-before, int64(1), "looked at once while waiting")
+	assert.Equal(t, coretask.Task(large), ask(m, 2*segment, time.Second), "an executor with more room")
 }
 
 func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
@@ -88,7 +90,6 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 			ctx := context.Background()
 			ctrl := gomock.NewController(t)
 			m := setup(t)
-			m.taskCh = make(chan coretask.Task, 1)
 			m.gcBucketMigrationQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), DefaultGlobalGCBucketMigrationParallel)
 			m.bucketMigrateScheduler = &BucketMigrateScheduler{manager: m}
 			resources := rcmgr.NewMockResourceManager(ctrl)
@@ -109,13 +110,10 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 				return m.HandleCreateGCBucketMigrationTask(ctx, task)
 			}
 			handOut := func() *gfsptask.GfSpGCBucketMigrationTask {
-				m.backUpTask()
-				if len(m.taskCh) == 0 {
-					return nil
+				if task := m.nextTask(&rcmgr.Unlimited{}, "executor"); task != nil {
+					return task.(*gfsptask.GfSpGCBucketMigrationTask)
 				}
-				task, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
-				assert.NoError(t, err)
-				return task.(*gfsptask.GfSpGCBucketMigrationTask)
+				return nil
 			}
 			passTimeout := func() {
 				m.gcBucketMigrationQueue.ScanTask(func(task coretask.Task) {

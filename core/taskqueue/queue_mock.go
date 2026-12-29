@@ -231,6 +231,34 @@ func (mr *MockTQueueWithLimitMockRecorder) Len() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Len", reflect.TypeOf((*MockTQueueWithLimit)(nil).Len))
 }
 
+// MarkByKey mocks base method.
+func (m *MockTQueueWithLimit) MarkByKey(arg0 task.TKey, arg1 func(task.Task)) task.Task {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkByKey", arg0, arg1)
+	ret0, _ := ret[0].(task.Task)
+	return ret0
+}
+
+// MarkByKey indicates an expected call of MarkByKey.
+func (mr *MockTQueueWithLimitMockRecorder) MarkByKey(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkByKey", reflect.TypeOf((*MockTQueueWithLimit)(nil).MarkByKey), arg0, arg1)
+}
+
+// MarkByLimit mocks base method.
+func (m *MockTQueueWithLimit) MarkByLimit(arg0 rcmgr.Limit, arg1 func(task.Task)) task.Task {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkByLimit", arg0, arg1)
+	ret0, _ := ret[0].(task.Task)
+	return ret0
+}
+
+// MarkByLimit indicates an expected call of MarkByLimit.
+func (mr *MockTQueueWithLimitMockRecorder) MarkByLimit(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkByLimit", reflect.TypeOf((*MockTQueueWithLimit)(nil).MarkByLimit), arg0, arg1)
+}
+
 // PopByKey mocks base method.
 func (m *MockTQueueWithLimit) PopByKey(arg0 task.TKey) task.Task {
 	m.ctrl.T.Helper()
@@ -537,6 +565,34 @@ func (mr *MockTQueueOnStrategyWithLimitMockRecorder) Len() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Len", reflect.TypeOf((*MockTQueueOnStrategyWithLimit)(nil).Len))
 }
 
+// MarkByKey mocks base method.
+func (m *MockTQueueOnStrategyWithLimit) MarkByKey(arg0 task.TKey, arg1 func(task.Task)) task.Task {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkByKey", arg0, arg1)
+	ret0, _ := ret[0].(task.Task)
+	return ret0
+}
+
+// MarkByKey indicates an expected call of MarkByKey.
+func (mr *MockTQueueOnStrategyWithLimitMockRecorder) MarkByKey(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkByKey", reflect.TypeOf((*MockTQueueOnStrategyWithLimit)(nil).MarkByKey), arg0, arg1)
+}
+
+// MarkByLimit mocks base method.
+func (m *MockTQueueOnStrategyWithLimit) MarkByLimit(arg0 rcmgr.Limit, arg1 func(task.Task)) task.Task {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkByLimit", arg0, arg1)
+	ret0, _ := ret[0].(task.Task)
+	return ret0
+}
+
+// MarkByLimit indicates an expected call of MarkByLimit.
+func (mr *MockTQueueOnStrategyWithLimitMockRecorder) MarkByLimit(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkByLimit", reflect.TypeOf((*MockTQueueOnStrategyWithLimit)(nil).MarkByLimit), arg0, arg1)
+}
+
 // PopByKey mocks base method.
 func (m *MockTQueueOnStrategyWithLimit) PopByKey(arg0 task.TKey) task.Task {
 	m.ctrl.T.Helper()
@@ -589,6 +645,18 @@ func (m *MockTQueueOnStrategyWithLimit) ScanTask(arg0 func(task.Task)) {
 func (mr *MockTQueueOnStrategyWithLimitMockRecorder) ScanTask(arg0 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScanTask", reflect.TypeOf((*MockTQueueOnStrategyWithLimit)(nil).ScanTask), arg0)
+}
+
+// SetAccountStrategy mocks base method.
+func (m *MockTQueueOnStrategyWithLimit) SetAccountStrategy(arg0 func(task.Task) string) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetAccountStrategy", arg0)
+}
+
+// SetAccountStrategy indicates an expected call of SetAccountStrategy.
+func (mr *MockTQueueOnStrategyWithLimitMockRecorder) SetAccountStrategy(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAccountStrategy", reflect.TypeOf((*MockTQueueOnStrategyWithLimit)(nil).SetAccountStrategy), arg0)
 }
 
 // SetFilterTaskStrategy mocks base method.

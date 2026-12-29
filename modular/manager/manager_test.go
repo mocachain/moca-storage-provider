@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"math"
 	"testing"
 	"time"
 
@@ -28,6 +28,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
+	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 )
 
 var mockErr = errors.New("mock error")
@@ -35,6 +36,7 @@ var mockErr = errors.New("mock error")
 func setup(t *testing.T) *ManageModular {
 	t.Helper()
 	manager := &ManageModular{
+		movingUploads:                         make(map[task.TKey]movingUpload),
 		baseApp:                               &gfspapp.GfSpBaseApp{},
 		uploadQueue:                           &gfsptqueue.GfSpTQueue{},
 		resumableUploadQueue:                  &gfsptqueue.GfSpTQueue{},
@@ -59,7 +61,7 @@ func setup(t *testing.T) *ManageModular {
 		statisticsOutputInterval:              6,
 		discontinueBucketTimeInterval:         7,
 		gcSafeBlockDistance:                   1,
-		backupTaskMux:                         sync.Mutex{},
+		maxUploadObjectNumberPerAccount:       math.MaxInt,
 		spID:                                  1,
 		gcExpiredOffChainAuthKeysEnabled:      true,
 		gcExpiredOffChainAuthKeysTimeInterval: 300,
@@ -256,8 +258,11 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 			GlobalVirtualGroupFamilyId: 1,
 		}}, nil).AnyTimes()
 
-	m1.EXPECT().UpdateUploadProgress(gomock.Any()).Return(
-		nil).AnyTimes()
+	for _, objectID := range []uint64{1, 2} {
+		m1.EXPECT().UpdateUploadProgress(&spdb.UploadObjectMeta{
+			ObjectID: objectID, TaskState: storetypes.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
+		}).Return(nil)
+	}
 
 	vgm := vgmgr.NewMockVirtualGroupManager(ctrl)
 	manage.virtualGroupManager = vgm
