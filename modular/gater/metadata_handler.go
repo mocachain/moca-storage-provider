@@ -2895,7 +2895,7 @@ func (g *GateModular) verifyMigrateGVGPermissionHandler(w http.ResponseWriter, r
 		return
 	}
 
-	effect, err = g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketID, gvgID, spID)
+	effect, err = g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketID, gvgID, spID, false)
 	if err != nil {
 		log.Errorf("failed to verify the destination sp id of bucket migration & swap out", "error", err)
 		return

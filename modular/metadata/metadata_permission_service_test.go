@@ -7,11 +7,14 @@ import (
 
 	"github.com/forbole/juno/v4/common"
 	permission_types "github.com/mocachain/moca/v2/x/permission/types"
+	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"gorm.io/gorm"
 
+	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 )
@@ -1825,56 +1828,117 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Suc
 	assert.Equal(t, "EFFECT_ALLOW", effect.Effect.String())
 }
 
-func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_Success(t *testing.T) {
-	a := setup(t)
-	ctrl := gomock.NewController(t)
-	m := bsdb.NewMockBSDB(ctrl)
-	a.baseApp.SetGfBsDB(m)
-	m.EXPECT().GetEventSwapOutByGvgID(gomock.Any()).DoAndReturn(
-		func(uint32) (*bsdb.EventSwapOut, error) {
-			return &bsdb.EventSwapOut{
-				ID:                         1,
-				StorageProviderId:          1,
-				GlobalVirtualGroupFamilyId: 1,
-				GlobalVirtualGroupIds:      []uint32{1},
-				SuccessorSpId:              1,
-				CreateAt:                   0,
-				CreateTxHash:               common.HexToHash("1"),
-				CreateTime:                 0,
-			}, nil
+// TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut asks sp 2 whether sp 1 may read gvg 10 of family 3.
+func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut(t *testing.T) {
+	const (
+		self, dst, other = uint32(2), uint32(1), uint32(5)
+		familyID, gvgID  = uint32(3), uint32(10)
+	)
+	family := func(successor uint32, at int64) *bsdb.EventSwapOut {
+		return &bsdb.EventSwapOut{GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: successor, CreateAt: at}
+	}
+	gvgs := func(successor uint32, at int64, ids ...uint32) *bsdb.EventSwapOut {
+		return &bsdb.EventSwapOut{GlobalVirtualGroupIds: ids, SuccessorSpId: successor, CreateAt: at}
+	}
+	asPrimary := &virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, FamilyId: familyID, PrimarySpId: self, SecondarySpIds: []uint32{6, 7}}
+	asSecondary := &virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, FamilyId: familyID, PrimarySpId: 6, SecondarySpIds: []uint32{7, self}}
+	asBoth := &virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, FamilyId: familyID, PrimarySpId: self, SecondarySpIds: []uint32{7, self}}
+
+	cases := []struct {
+		name      string
+		gvg       *virtualgrouptypes.GlobalVirtualGroup
+		swapOuts  []*bsdb.EventSwapOut
+		completed []*bsdb.EventCompleteSwapOut
+		cancelled []*bsdb.EventCancelSwapOut
+		// want is the answer for any slot that sp 2 holds, wantPrimary the one for the primary slot
+		want, wantPrimary permission_types.Effect
+	}{
+		{name: "no swap out", gvg: asPrimary, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY},
+		{name: "family", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 1)}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW},
+		{name: "family, as its secondary", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{family(dst, 1)}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY},
+		{name: "family, to another sp", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(other, 1)}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY},
+		{name: "gvg", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, 9, gvgID)}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_DENY},
+		{name: "gvg, as its primary", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, gvgID)}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY},
+		{name: "another gvg", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, 9)}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY},
+		{
+			name: "family, by an sp with two slots", gvg: asBoth, swapOuts: []*bsdb.EventSwapOut{family(dst, 1), gvgs(other, 2, gvgID)},
+			want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW,
 		},
-	).Times(1)
-	effect, err := a.GfSpVerifyMigrateGVGPermission(context.Background(), &types.GfSpVerifyMigrateGVGPermissionRequest{
-		BucketId: 0,
-		GvgId:    1,
-		DstSpId:  1,
-	})
-	assert.Nil(t, err)
-	assert.Equal(t, "EFFECT_ALLOW", effect.Effect.String())
+		{
+			name: "one swap out for each slot, the newer one to another sp", gvg: asBoth,
+			swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, gvgID), family(other, 2)}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_DENY,
+		},
+		{
+			name: "cancelled", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 1)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY,
+		},
+		{
+			name: "cancelled and sent again", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 1), family(dst, 3)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW,
+		},
+		{
+			name: "cancelled for this gvg only", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, 9, gvgID)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupIds: []uint32{gvgID}, CreateAt: 2}}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY,
+		},
+		{
+			name: "cancelled for the other gvg only", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, 9, gvgID)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupIds: []uint32{9}, CreateAt: 2}}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_DENY,
+		},
+		{
+			name: "completed, and the slot came back later", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 1)},
+			completed: []*bsdb.EventCompleteSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := setup(t)
+			ctrl := gomock.NewController(t)
+			db := bsdb.NewMockBSDB(ctrl)
+			a.baseApp.SetGfBsDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			a.baseApp.SetConsensus(chain)
+			chain.EXPECT().QuerySP(gomock.Any(), a.baseApp.OperatorAddress()).Return(&sptypes.StorageProvider{Id: self}, nil)
+			chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gvgID).Return(tc.gvg, nil).Times(2)
+			db.EXPECT().ListSwapOutEvents(gomock.Any(), self).Return(tc.swapOuts, tc.completed, tc.cancelled, nil).Times(2)
+
+			for primarySlot, want := range map[bool]permission_types.Effect{false: tc.want, true: tc.wantPrimary} {
+				resp, err := a.GfSpVerifyMigrateGVGPermission(context.Background(),
+					&types.GfSpVerifyMigrateGVGPermissionRequest{GvgId: gvgID, DstSpId: dst, PrimarySlot: primarySlot})
+
+				assert.NoError(t, err)
+				assert.Equal(t, want, resp.GetEffect(), "primary slot: %v", primarySlot)
+			}
+		})
+	}
 }
 
-// TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_NilEvent covers
-// GetEventSwapOutByGvgID's not-found contract: GetGlobalVirtualGroupByGvgID
-// returning (nil, nil) for an unrecognized gvg id propagates as (nil, nil) here
-// too, so verifySwapOut must treat a nil event as not-found rather than reading
-// its fields.
-func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_NilEvent(t *testing.T) {
-	a := setup(t)
-	ctrl := gomock.NewController(t)
-	m := bsdb.NewMockBSDB(ctrl)
-	a.baseApp.SetGfBsDB(m)
-	m.EXPECT().GetEventSwapOutByGvgID(gomock.Any()).DoAndReturn(
-		func(uint32) (*bsdb.EventSwapOut, error) {
-			return nil, nil
-		},
-	).Times(1)
-	effect, err := a.GfSpVerifyMigrateGVGPermission(context.Background(), &types.GfSpVerifyMigrateGVGPermissionRequest{
-		BucketId: 0,
-		GvgId:    1,
-		DstSpId:  1,
-	})
-	assert.Nil(t, err)
-	assert.Equal(t, "EFFECT_DENY", effect.Effect.String())
+// A failed lookup is an error, not a refusal.
+func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_Failed(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		spErr, dbErr, gvgErr error
+	}{
+		{name: "sp", spErr: ErrExceedRequest},
+		{name: "events", dbErr: ErrExceedRequest},
+		{name: "gvg", gvgErr: ErrExceedRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := setup(t)
+			ctrl := gomock.NewController(t)
+			db := bsdb.NewMockBSDB(ctrl)
+			a.baseApp.SetGfBsDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			a.baseApp.SetConsensus(chain)
+			chain.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 2}, tc.spErr)
+			db.EXPECT().ListSwapOutEvents(gomock.Any(), uint32(2)).Return(nil, nil, nil, tc.dbErr).AnyTimes()
+			chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(10)).Return(nil, tc.gvgErr).AnyTimes()
+
+			_, err := a.GfSpVerifyMigrateGVGPermission(context.Background(),
+				&types.GfSpVerifyMigrateGVGPermissionRequest{GvgId: 10, DstSpId: 1})
+
+			assert.ErrorIs(t, err, ErrExceedRequest)
+		})
+	}
 }
 
 func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Failed(t *testing.T) {
@@ -1891,24 +1955,6 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Fai
 		BucketId: 1,
 		GvgId:    0,
 		DstSpId:  0,
-	})
-	assert.NotNil(t, err)
-}
-
-func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_Failed(t *testing.T) {
-	a := setup(t)
-	ctrl := gomock.NewController(t)
-	m := bsdb.NewMockBSDB(ctrl)
-	a.baseApp.SetGfBsDB(m)
-	m.EXPECT().GetEventSwapOutByGvgID(gomock.Any()).DoAndReturn(
-		func(uint32) (*bsdb.EventSwapOut, error) {
-			return nil, ErrExceedRequest
-		},
-	).Times(1)
-	_, err := a.GfSpVerifyMigrateGVGPermission(context.Background(), &types.GfSpVerifyMigrateGVGPermissionRequest{
-		BucketId: 0,
-		GvgId:    1,
-		DstSpId:  1,
 	})
 	assert.NotNil(t, err)
 }
@@ -1936,34 +1982,6 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_DEN
 		BucketId: 1,
 		GvgId:    0,
 		DstSpId:  1,
-	})
-	assert.Nil(t, err)
-	assert.Equal(t, "EFFECT_DENY", effect.Effect.String())
-}
-
-func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut_DENY(t *testing.T) {
-	a := setup(t)
-	ctrl := gomock.NewController(t)
-	m := bsdb.NewMockBSDB(ctrl)
-	a.baseApp.SetGfBsDB(m)
-	m.EXPECT().GetEventSwapOutByGvgID(gomock.Any()).DoAndReturn(
-		func(uint32) (*bsdb.EventSwapOut, error) {
-			return &bsdb.EventSwapOut{
-				ID:                         1,
-				StorageProviderId:          1,
-				GlobalVirtualGroupFamilyId: 1,
-				GlobalVirtualGroupIds:      []uint32{1},
-				SuccessorSpId:              1,
-				CreateAt:                   0,
-				CreateTxHash:               common.HexToHash("1"),
-				CreateTime:                 0,
-			}, nil
-		},
-	).Times(1)
-	effect, err := a.GfSpVerifyMigrateGVGPermission(context.Background(), &types.GfSpVerifyMigrateGVGPermissionRequest{
-		BucketId: 0,
-		GvgId:    1,
-		DstSpId:  11,
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, "EFFECT_DENY", effect.Effect.String())

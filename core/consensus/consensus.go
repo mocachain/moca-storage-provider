@@ -64,6 +64,9 @@ type Consensus interface {
 	QueryBucketInfoById(ctx context.Context, bucketId uint64) (bucketInfo *storagetypes.BucketInfo, err error)
 	// QueryObjectInfo returns the object info by bucket and object name.
 	QueryObjectInfo(ctx context.Context, bucket, object string) (*storagetypes.ObjectInfo, error)
+	// QueryObjectInfoAndGVG returns the object info by bucket and object name and, for a sealed object, its global
+	// virtual group.
+	QueryObjectInfoAndGVG(ctx context.Context, bucket, object string) (*storagetypes.ObjectInfo, *virtualgrouptypes.GlobalVirtualGroup, error)
 	// QueryObjectInfoByID returns the object info by object ID.
 	QueryObjectInfoByID(ctx context.Context, objectID string) (*storagetypes.ObjectInfo, error)
 	// QueryBucketInfoAndObjectInfo returns the bucket and object info by bucket and object name.
@@ -159,6 +162,9 @@ func (*NullConsensus) QueryBucketInfoById(context.Context, uint64) (*storagetype
 }
 func (*NullConsensus) QueryObjectInfo(context.Context, string, string) (*storagetypes.ObjectInfo, error) {
 	return nil, nil
+}
+func (*NullConsensus) QueryObjectInfoAndGVG(context.Context, string, string) (*storagetypes.ObjectInfo, *virtualgrouptypes.GlobalVirtualGroup, error) {
+	return nil, nil, nil
 }
 func (*NullConsensus) QueryObjectInfoByID(context.Context, string) (*storagetypes.ObjectInfo, error) {
 	return nil, nil

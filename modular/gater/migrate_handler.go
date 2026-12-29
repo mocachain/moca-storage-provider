@@ -17,8 +17,6 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
-	"github.com/mocachain/moca-storage-provider/core/piecestore"
-	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	modelgateway "github.com/mocachain/moca-storage-provider/model/gateway"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca/v2/types/common"
@@ -71,7 +69,11 @@ func (g *GateModular) notifyMigrateSwapOutHandler(w http.ResponseWriter, r *http
 	}
 }
 
-func (g *GateModular) checkMigratePieceAuth(reqCtx *RequestContext, migrateGVGHeader string) (bool, error) {
+// parseMigrateGVGTask decodes the gvg task of a migrate piece request, checks its expiry and its signature and returns
+// it with the sp that signed it.
+func (g *GateModular) parseMigrateGVGTask(reqCtx *RequestContext, migrateGVGHeader string) (*gfsptask.GfSpMigrateGVGTask,
+	*sptypes.StorageProvider, error,
+) {
 	var (
 		err           error
 		migrateGVGMsg []byte
@@ -79,38 +81,29 @@ func (g *GateModular) checkMigratePieceAuth(reqCtx *RequestContext, migrateGVGHe
 	migrateGVGMsg, err = hex.DecodeString(migrateGVGHeader)
 	if err != nil {
 		log.Errorw("failed to parse migrate gvg header", "migrate_gvg_header", migrateGVGHeader, "error", err)
-		return false, ErrDecodeMsg
+		return nil, nil, ErrDecodeMsg
 	}
 	migrateGVG := gfsptask.GfSpMigrateGVGTask{}
 	err = json.Unmarshal(migrateGVGMsg, &migrateGVG)
 	if err != nil {
 		log.Errorw("failed to unmarshal migrate gvg msg", "error", err)
-		return false, ErrDecodeMsg
+		return nil, nil, ErrDecodeMsg
 	}
 	if migrateGVG.GetExpireTime() < time.Now().Unix() {
 		log.Errorw("failed to check migrate gvg expire time", "gvg_task", migrateGVG)
-		return false, ErrNoPermission
+		return nil, nil, ErrNoPermission
 	}
 	destSPAddr, err := reqCtx.verifyTaskSignature(migrateGVG.GetSignBytes(), migrateGVG.GetSignature())
 	if err != nil {
 		log.Errorw("failed to verify task signature", "gvg_task", migrateGVG, "error", err)
-		return false, err
+		return nil, nil, err
 	}
 	sp, err := g.spCachePool.QuerySPByAddress(destSPAddr.String())
 	if err != nil {
 		log.Errorw("failed to query sp", "gvg_task", migrateGVG, "dest_sp_addr", destSPAddr.String(), "error", err)
-		return false, err
+		return nil, nil, err
 	}
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), migrateGVG.GetBucketID(), migrateGVG.GetSrcGvg().GetId(), sp.GetId())
-	if effect == nil || err != nil {
-		log.Errorw("failed to verify migrate gvg permission", "gvg_bucket_id", migrateGVG.GetBucketID(),
-			"src_gvg_id", migrateGVG.GetSrcGvg().GetId(), "dest_sp", sp.GetId(), "effect", effect, "error", err)
-		return false, err
-	}
-	if *effect == permissiontypes.EFFECT_ALLOW {
-		return true, nil
-	}
-	return false, nil
+	return &migrateGVG, sp, nil
 }
 
 // checkMigrateBucketQuotaAuth parse migrateBucketMsgHeader to GfSpBucketMigrationInfo and check if request has permission
@@ -121,7 +114,7 @@ func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrat
 		return allow, bucketMigrationInfo, err
 	}
 
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId())
+	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId(), false)
 	if effect == nil {
 		if err != nil && strings.Contains(err.Error(), "the bucket is not in migration status") {
 			// metadata service support cancel & completion migrate bucket
@@ -174,11 +167,8 @@ func (g *GateModular) verifySignatureAndSP(reqCtx *RequestContext, migrateBucket
 func (g *GateModular) migratePieceHandler(w http.ResponseWriter, r *http.Request) {
 	var (
 		err             error
-		allowMigrate    bool
 		reqCtx          *RequestContext
 		migratePieceMsg []byte
-		pieceKey        string
-		pieceSize       int64
 		pieceData       []byte
 	)
 	defer func() {
@@ -210,56 +200,14 @@ func (g *GateModular) migratePieceHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if allowMigrate, err = g.checkMigratePieceAuth(reqCtx, r.Header.Get(GnfdMigrateGVGMsgHeader)); err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to check migrate piece auth", "migrate_piece", migratePiece, "error", err)
-		return
-	}
-	if !allowMigrate {
-		log.CtxErrorw(reqCtx.Context(), "no permission to migrate piece", "migrate_piece", migratePiece)
-		err = ErrNoPermission
-		return
-	}
-
-	objectInfo := migratePiece.GetObjectInfo()
-	if objectInfo == nil {
-		log.CtxError(reqCtx.Context(), "failed to get migrate piece object info due to has no object info")
-		err = ErrInvalidHeader
-		return
-	}
-	chainObjectInfo, bucketInfo, params, err := g.getObjectChainMeta(reqCtx.Context(), objectInfo.GetObjectName(), objectInfo.GetBucketName())
+	migrateGVG, destSP, err := g.parseMigrateGVGTask(reqCtx, r.Header.Get(GnfdMigrateGVGMsgHeader))
 	if err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to get object on chain meta", "error", err)
-		err = ErrInvalidHeader
+		log.CtxErrorw(reqCtx.Context(), "failed to check migrate gvg task", "migrate_piece", migratePiece, "error", err)
 		return
 	}
-
-	redundancyNumber := int32(migratePiece.GetStorageParams().GetRedundantDataChunkNum()+migratePiece.GetStorageParams().GetRedundantParityChunkNum()) - 1
-	objectID := migratePiece.GetObjectInfo().Id.Uint64()
-	objectVersion := migratePiece.GetObjectInfo().GetVersion()
-
-	segmentIdx := migratePiece.GetSegmentIdx()
-	redundancyIdx := migratePiece.GetRedundancyIdx()
-	if redundancyIdx < piecestore.PrimarySPRedundancyIndex || redundancyIdx > redundancyNumber {
-		err = ErrInvalidRedundancyIndex
-		return
-	}
-	if redundancyIdx == piecestore.PrimarySPRedundancyIndex {
-		pieceKey = g.baseApp.PieceOp().SegmentPieceKey(objectID, segmentIdx, objectVersion)
-		pieceSize = g.baseApp.PieceOp().SegmentPieceSize(migratePiece.ObjectInfo.GetPayloadSize(),
-			segmentIdx, migratePiece.GetStorageParams().GetMaxSegmentSize())
-	} else {
-		pieceKey = g.baseApp.PieceOp().ECPieceKey(objectID, segmentIdx, uint32(redundancyIdx), objectVersion)
-		pieceSize = g.baseApp.PieceOp().ECPieceSize(migratePiece.ObjectInfo.GetPayloadSize(), segmentIdx,
-			migratePiece.GetStorageParams().GetMaxSegmentSize(), migratePiece.GetStorageParams().GetRedundantDataChunkNum())
-	}
-
-	pieceTask := &gfsptask.GfSpDownloadPieceTask{}
-	pieceTask.InitDownloadPieceTask(chainObjectInfo, bucketInfo, params, coretask.DefaultSmallerPriority, false, bucketInfo.Owner,
-		uint64(pieceSize), pieceKey, 0, uint64(pieceSize),
-		g.baseApp.TaskTimeout(pieceTask, objectInfo.GetPayloadSize()), g.baseApp.TaskMaxRetry(pieceTask))
-	pieceData, err = g.baseApp.GfSpClient().GetPiece(reqCtx.Context(), pieceTask)
+	pieceData, err = g.peerMigrationPiece(reqCtx.Context(), destSP.GetId(), migrateGVG, &migratePiece)
 	if err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to download segment piece", "piece_key", pieceKey, "error", err)
+		log.CtxErrorw(reqCtx.Context(), "failed to migrate piece", "migrate_piece", migratePiece, "error", err)
 		return
 	}
 
@@ -269,8 +217,8 @@ func (g *GateModular) migratePieceHandler(w http.ResponseWriter, r *http.Request
 		log.CtxErrorw(reqCtx.Context(), "failed to reply the migrate data", "error", err)
 		return
 	}
-	log.CtxInfow(reqCtx.Context(), "succeed to migrate one piece", "object_id", objectID, "segment_piece_index",
-		segmentIdx, "redundancy_index", redundancyIdx)
+	log.CtxInfow(reqCtx.Context(), "succeed to migrate one piece", "object_id", migratePiece.GetObjectInfo().Id,
+		"segment_piece_index", migratePiece.GetSegmentIdx(), "redundancy_index", migratePiece.GetRedundancyIdx())
 }
 
 // checkSecondaryBlsMigrationBucketApproval checks that the requested bls attestation
@@ -309,7 +257,7 @@ func (g *GateModular) checkSecondaryBlsMigrationBucketApproval(ctx context.Conte
 	}
 	// the bucket must be migrating to that destination SP
 	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, signDoc.BucketId.Uint64(),
-		signDoc.GetSrcGlobalVirtualGroupId(), signDoc.GetDstPrimarySpId())
+		signDoc.GetSrcGlobalVirtualGroupId(), signDoc.GetDstPrimarySpId(), false)
 	if err != nil {
 		return ErrConsensusWithDetail("failed to verify migrate gvg permission, bucket_id: " +
 			signDoc.BucketId.String() + ", error: " + err.Error())

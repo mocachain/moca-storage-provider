@@ -5,6 +5,7 @@
 //
 //	mockgen -source=./base/gfspclient/interface.go -destination=./base/gfspclient/interface_mock.go -package=gfspclient
 //
+
 // Package gfspclient is a generated GoMock package.
 package gfspclient
 
@@ -35,6 +36,7 @@ import (
 type MockGfSpClientAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockGfSpClientAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockGfSpClientAPIMockRecorder is the mock recorder for MockGfSpClientAPI.
@@ -139,18 +141,18 @@ func (mr *MockGfSpClientAPIMockRecorder) AskMigrateBucketApproval(ctx, t any) *g
 }
 
 // AskSecondaryReplicatePieceApproval mocks base method.
-func (m *MockGfSpClientAPI) AskSecondaryReplicatePieceApproval(ctx context.Context, task task.ApprovalReplicatePieceTask, low, high int, timeout int64) ([]*gfsptask.GfSpReplicatePieceApprovalTask, error) {
+func (m *MockGfSpClientAPI) AskSecondaryReplicatePieceApproval(ctx context.Context, arg1 task.ApprovalReplicatePieceTask, low, high int, timeout int64) ([]*gfsptask.GfSpReplicatePieceApprovalTask, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AskSecondaryReplicatePieceApproval", ctx, task, low, high, timeout)
+	ret := m.ctrl.Call(m, "AskSecondaryReplicatePieceApproval", ctx, arg1, low, high, timeout)
 	ret0, _ := ret[0].([]*gfsptask.GfSpReplicatePieceApprovalTask)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // AskSecondaryReplicatePieceApproval indicates an expected call of AskSecondaryReplicatePieceApproval.
-func (mr *MockGfSpClientAPIMockRecorder) AskSecondaryReplicatePieceApproval(ctx, task, low, high, timeout any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) AskSecondaryReplicatePieceApproval(ctx, arg1, low, high, timeout any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AskSecondaryReplicatePieceApproval", reflect.TypeOf((*MockGfSpClientAPI)(nil).AskSecondaryReplicatePieceApproval), ctx, task, low, high, timeout)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AskSecondaryReplicatePieceApproval", reflect.TypeOf((*MockGfSpClientAPI)(nil).AskSecondaryReplicatePieceApproval), ctx, arg1, low, high, timeout)
 }
 
 // AskTask mocks base method.
@@ -277,31 +279,31 @@ func (mr *MockGfSpClientAPIMockRecorder) CreateGlobalVirtualGroup(ctx, group any
 }
 
 // CreateResumableUploadObject mocks base method.
-func (m *MockGfSpClientAPI) CreateResumableUploadObject(ctx context.Context, task task.ResumableUploadObjectTask) error {
+func (m *MockGfSpClientAPI) CreateResumableUploadObject(ctx context.Context, arg1 task.ResumableUploadObjectTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateResumableUploadObject", ctx, task)
+	ret := m.ctrl.Call(m, "CreateResumableUploadObject", ctx, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateResumableUploadObject indicates an expected call of CreateResumableUploadObject.
-func (mr *MockGfSpClientAPIMockRecorder) CreateResumableUploadObject(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) CreateResumableUploadObject(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateResumableUploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).CreateResumableUploadObject), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateResumableUploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).CreateResumableUploadObject), ctx, arg1)
 }
 
 // CreateUploadObject mocks base method.
-func (m *MockGfSpClientAPI) CreateUploadObject(ctx context.Context, task task.UploadObjectTask) error {
+func (m *MockGfSpClientAPI) CreateUploadObject(ctx context.Context, arg1 task.UploadObjectTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateUploadObject", ctx, task)
+	ret := m.ctrl.Call(m, "CreateUploadObject", ctx, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateUploadObject indicates an expected call of CreateUploadObject.
-func (mr *MockGfSpClientAPIMockRecorder) CreateUploadObject(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) CreateUploadObject(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateUploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).CreateUploadObject), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateUploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).CreateUploadObject), ctx, arg1)
 }
 
 // DeductQuotaForBucketMigrate mocks base method.
@@ -419,9 +421,9 @@ func (mr *MockGfSpClientAPIMockRecorder) DiscontinueBucket(ctx, bucket any) *gom
 }
 
 // DoneReplicatePiece mocks base method.
-func (m *MockGfSpClientAPI) DoneReplicatePiece(ctx context.Context, task task.ReceivePieceTask, opts ...grpc.DialOption) ([]byte, []byte, error) {
+func (m *MockGfSpClientAPI) DoneReplicatePiece(ctx context.Context, arg1 task.ReceivePieceTask, opts ...grpc.DialOption) ([]byte, []byte, error) {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task}
+	varargs := []any{ctx, arg1}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -433,9 +435,9 @@ func (m *MockGfSpClientAPI) DoneReplicatePiece(ctx context.Context, task task.Re
 }
 
 // DoneReplicatePiece indicates an expected call of DoneReplicatePiece.
-func (mr *MockGfSpClientAPIMockRecorder) DoneReplicatePiece(ctx, task any, opts ...any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) DoneReplicatePiece(ctx, arg1 any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task}, opts...)
+	varargs := append([]any{ctx, arg1}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DoneReplicatePiece", reflect.TypeOf((*MockGfSpClientAPI)(nil).DoneReplicatePiece), varargs...)
 }
 
@@ -963,18 +965,18 @@ func (mr *MockGfSpClientAPIMockRecorder) GetPiece(ctx, downloadPieceTask any, op
 }
 
 // GetPieceFromECChunks mocks base method.
-func (m *MockGfSpClientAPI) GetPieceFromECChunks(ctx context.Context, endpoint string, task task.RecoveryPieceTask) (io.ReadCloser, error) {
+func (m *MockGfSpClientAPI) GetPieceFromECChunks(ctx context.Context, endpoint string, arg2 task.RecoveryPieceTask) (io.ReadCloser, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetPieceFromECChunks", ctx, endpoint, task)
+	ret := m.ctrl.Call(m, "GetPieceFromECChunks", ctx, endpoint, arg2)
 	ret0, _ := ret[0].(io.ReadCloser)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetPieceFromECChunks indicates an expected call of GetPieceFromECChunks.
-func (mr *MockGfSpClientAPIMockRecorder) GetPieceFromECChunks(ctx, endpoint, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) GetPieceFromECChunks(ctx, endpoint, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPieceFromECChunks", reflect.TypeOf((*MockGfSpClientAPI)(nil).GetPieceFromECChunks), ctx, endpoint, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPieceFromECChunks", reflect.TypeOf((*MockGfSpClientAPI)(nil).GetPieceFromECChunks), ctx, endpoint, arg2)
 }
 
 // GetSPInfo mocks base method.
@@ -1822,18 +1824,18 @@ func (mr *MockGfSpClientAPIMockRecorder) P2PConn(ctx any, opts ...any) *gomock.C
 }
 
 // PickVirtualGroupFamilyID mocks base method.
-func (m *MockGfSpClientAPI) PickVirtualGroupFamilyID(ctx context.Context, task task.ApprovalCreateBucketTask) (uint32, error) {
+func (m *MockGfSpClientAPI) PickVirtualGroupFamilyID(ctx context.Context, arg1 task.ApprovalCreateBucketTask) (uint32, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PickVirtualGroupFamilyID", ctx, task)
+	ret := m.ctrl.Call(m, "PickVirtualGroupFamilyID", ctx, arg1)
 	ret0, _ := ret[0].(uint32)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PickVirtualGroupFamilyID indicates an expected call of PickVirtualGroupFamilyID.
-func (mr *MockGfSpClientAPIMockRecorder) PickVirtualGroupFamilyID(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) PickVirtualGroupFamilyID(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PickVirtualGroupFamilyID", reflect.TypeOf((*MockGfSpClientAPI)(nil).PickVirtualGroupFamilyID), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PickVirtualGroupFamilyID", reflect.TypeOf((*MockGfSpClientAPI)(nil).PickVirtualGroupFamilyID), ctx, arg1)
 }
 
 // PostMigrateBucket mocks base method.
@@ -2041,9 +2043,9 @@ func (mr *MockGfSpClientAPIMockRecorder) RejectUnSealObject(ctx, object any) *go
 }
 
 // ReplicatePiece mocks base method.
-func (m *MockGfSpClientAPI) ReplicatePiece(ctx context.Context, task task.ReceivePieceTask, data []byte, opts ...grpc.DialOption) error {
+func (m *MockGfSpClientAPI) ReplicatePiece(ctx context.Context, arg1 task.ReceivePieceTask, data []byte, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, data}
+	varargs := []any{ctx, arg1, data}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -2053,9 +2055,9 @@ func (m *MockGfSpClientAPI) ReplicatePiece(ctx context.Context, task task.Receiv
 }
 
 // ReplicatePiece indicates an expected call of ReplicatePiece.
-func (mr *MockGfSpClientAPIMockRecorder) ReplicatePiece(ctx, task, data any, opts ...any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) ReplicatePiece(ctx, arg1, data any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, data}, opts...)
+	varargs := append([]any{ctx, arg1, data}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplicatePiece", reflect.TypeOf((*MockGfSpClientAPI)(nil).ReplicatePiece), varargs...)
 }
 
@@ -2103,9 +2105,9 @@ func (mr *MockGfSpClientAPIMockRecorder) ReserveSwapIn(ctx, reserveSwapIn any) *
 }
 
 // ResumableUploadObject mocks base method.
-func (m *MockGfSpClientAPI) ResumableUploadObject(ctx context.Context, task task.ResumableUploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
+func (m *MockGfSpClientAPI) ResumableUploadObject(ctx context.Context, arg1 task.ResumableUploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, stream}
+	varargs := []any{ctx, arg1, stream}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -2115,9 +2117,9 @@ func (m *MockGfSpClientAPI) ResumableUploadObject(ctx context.Context, task task
 }
 
 // ResumableUploadObject indicates an expected call of ResumableUploadObject.
-func (mr *MockGfSpClientAPIMockRecorder) ResumableUploadObject(ctx, task, stream any, opts ...any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) ResumableUploadObject(ctx, arg1, stream any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, stream}, opts...)
+	varargs := append([]any{ctx, arg1, stream}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumableUploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).ResumableUploadObject), varargs...)
 }
 
@@ -2188,18 +2190,18 @@ func (mr *MockGfSpClientAPIMockRecorder) SecondarySpIncomeDetails(ctx, spID any,
 }
 
 // SignBucketMigrationInfo mocks base method.
-func (m *MockGfSpClientAPI) SignBucketMigrationInfo(ctx context.Context, task *gfsptask.GfSpBucketMigrationInfo) ([]byte, error) {
+func (m *MockGfSpClientAPI) SignBucketMigrationInfo(ctx context.Context, arg1 *gfsptask.GfSpBucketMigrationInfo) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignBucketMigrationInfo", ctx, task)
+	ret := m.ctrl.Call(m, "SignBucketMigrationInfo", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignBucketMigrationInfo indicates an expected call of SignBucketMigrationInfo.
-func (mr *MockGfSpClientAPIMockRecorder) SignBucketMigrationInfo(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) SignBucketMigrationInfo(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignBucketMigrationInfo", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignBucketMigrationInfo), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignBucketMigrationInfo", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignBucketMigrationInfo), ctx, arg1)
 }
 
 // SignCreateBucketApproval mocks base method.
@@ -2248,18 +2250,18 @@ func (mr *MockGfSpClientAPIMockRecorder) SignMigrateBucketApproval(ctx, bucket a
 }
 
 // SignMigrateGVG mocks base method.
-func (m *MockGfSpClientAPI) SignMigrateGVG(ctx context.Context, task *gfsptask.GfSpMigrateGVGTask) ([]byte, error) {
+func (m *MockGfSpClientAPI) SignMigrateGVG(ctx context.Context, arg1 *gfsptask.GfSpMigrateGVGTask) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignMigrateGVG", ctx, task)
+	ret := m.ctrl.Call(m, "SignMigrateGVG", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignMigrateGVG indicates an expected call of SignMigrateGVG.
-func (mr *MockGfSpClientAPIMockRecorder) SignMigrateGVG(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) SignMigrateGVG(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignMigrateGVG", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignMigrateGVG), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignMigrateGVG", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignMigrateGVG), ctx, arg1)
 }
 
 // SignP2PPingMsg mocks base method.
@@ -2338,18 +2340,18 @@ func (mr *MockGfSpClientAPIMockRecorder) SignRecoveryTask(ctx, recoveryTask any)
 }
 
 // SignReplicatePieceApproval mocks base method.
-func (m *MockGfSpClientAPI) SignReplicatePieceApproval(ctx context.Context, task task.ApprovalReplicatePieceTask) ([]byte, error) {
+func (m *MockGfSpClientAPI) SignReplicatePieceApproval(ctx context.Context, arg1 task.ApprovalReplicatePieceTask) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignReplicatePieceApproval", ctx, task)
+	ret := m.ctrl.Call(m, "SignReplicatePieceApproval", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignReplicatePieceApproval indicates an expected call of SignReplicatePieceApproval.
-func (mr *MockGfSpClientAPIMockRecorder) SignReplicatePieceApproval(ctx, task any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) SignReplicatePieceApproval(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignReplicatePieceApproval", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignReplicatePieceApproval), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignReplicatePieceApproval", reflect.TypeOf((*MockGfSpClientAPI)(nil).SignReplicatePieceApproval), ctx, arg1)
 }
 
 // SignSecondarySPMigrationBucket mocks base method.
@@ -2488,9 +2490,9 @@ func (mr *MockGfSpClientAPIMockRecorder) UpdateUserPublicKeyV2(ctx, account, dom
 }
 
 // UploadObject mocks base method.
-func (m *MockGfSpClientAPI) UploadObject(ctx context.Context, task task.UploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
+func (m *MockGfSpClientAPI) UploadObject(ctx context.Context, arg1 task.UploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, stream}
+	varargs := []any{ctx, arg1, stream}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -2500,9 +2502,9 @@ func (m *MockGfSpClientAPI) UploadObject(ctx context.Context, task task.UploadOb
 }
 
 // UploadObject indicates an expected call of UploadObject.
-func (mr *MockGfSpClientAPIMockRecorder) UploadObject(ctx, task, stream any, opts ...any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) UploadObject(ctx, arg1, stream any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, stream}, opts...)
+	varargs := append([]any{ctx, arg1, stream}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UploadObject", reflect.TypeOf((*MockGfSpClientAPI)(nil).UploadObject), varargs...)
 }
 
@@ -2567,9 +2569,9 @@ func (mr *MockGfSpClientAPIMockRecorder) VerifyGNFD2EddsaSignature(ctx, account,
 }
 
 // VerifyMigrateGVGPermission mocks base method.
-func (m *MockGfSpClientAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, opts ...grpc.DialOption) (*types1.Effect, error) {
+func (m *MockGfSpClientAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types1.Effect, error) {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, bucketID, gvgID, dstSpID}
+	varargs := []any{ctx, bucketID, gvgID, dstSpID, primarySlot}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -2580,9 +2582,9 @@ func (m *MockGfSpClientAPI) VerifyMigrateGVGPermission(ctx context.Context, buck
 }
 
 // VerifyMigrateGVGPermission indicates an expected call of VerifyMigrateGVGPermission.
-func (mr *MockGfSpClientAPIMockRecorder) VerifyMigrateGVGPermission(ctx, bucketID, gvgID, dstSpID any, opts ...any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) VerifyMigrateGVGPermission(ctx, bucketID, gvgID, dstSpID, primarySlot any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, bucketID, gvgID, dstSpID}, opts...)
+	varargs := append([]any{ctx, bucketID, gvgID, dstSpID, primarySlot}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyMigrateGVGPermission", reflect.TypeOf((*MockGfSpClientAPI)(nil).VerifyMigrateGVGPermission), varargs...)
 }
 
@@ -2630,6 +2632,7 @@ func (mr *MockGfSpClientAPIMockRecorder) VerifyPermissionByID(ctx, Operator, res
 type MockApproverAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockApproverAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockApproverAPIMockRecorder is the mock recorder for MockApproverAPI.
@@ -2717,6 +2720,7 @@ func (mr *MockApproverAPIMockRecorder) AskMigrateBucketApproval(ctx, t any) *gom
 type MockAuthenticatorAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockAuthenticatorAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockAuthenticatorAPIMockRecorder is the mock recorder for MockAuthenticatorAPI.
@@ -2924,6 +2928,7 @@ func (mr *MockAuthenticatorAPIMockRecorder) VerifyGNFD2EddsaSignature(ctx, accou
 type MockDownloaderAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockDownloaderAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockDownloaderAPIMockRecorder is the mock recorder for MockDownloaderAPI.
@@ -3047,6 +3052,7 @@ func (mr *MockDownloaderAPIMockRecorder) RecoupQuota(ctx, bucketID, extraQuota, 
 type MockGaterAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockGaterAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockGaterAPIMockRecorder is the mock recorder for MockGaterAPI.
@@ -3082,18 +3088,18 @@ func (mr *MockGaterAPIMockRecorder) DoneReplicatePieceToSecondary(ctx, endpoint,
 }
 
 // GetPieceFromECChunks mocks base method.
-func (m *MockGaterAPI) GetPieceFromECChunks(ctx context.Context, endpoint string, task task.RecoveryPieceTask) (io.ReadCloser, error) {
+func (m *MockGaterAPI) GetPieceFromECChunks(ctx context.Context, endpoint string, arg2 task.RecoveryPieceTask) (io.ReadCloser, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetPieceFromECChunks", ctx, endpoint, task)
+	ret := m.ctrl.Call(m, "GetPieceFromECChunks", ctx, endpoint, arg2)
 	ret0, _ := ret[0].(io.ReadCloser)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetPieceFromECChunks indicates an expected call of GetPieceFromECChunks.
-func (mr *MockGaterAPIMockRecorder) GetPieceFromECChunks(ctx, endpoint, task any) *gomock.Call {
+func (mr *MockGaterAPIMockRecorder) GetPieceFromECChunks(ctx, endpoint, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPieceFromECChunks", reflect.TypeOf((*MockGaterAPI)(nil).GetPieceFromECChunks), ctx, endpoint, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPieceFromECChunks", reflect.TypeOf((*MockGaterAPI)(nil).GetPieceFromECChunks), ctx, endpoint, arg2)
 }
 
 // GetSecondarySPMigrationBucketApproval mocks base method.
@@ -3232,6 +3238,7 @@ func (mr *MockGaterAPIMockRecorder) ReplicatePieceToSecondary(ctx, endpoint, rec
 type MockManagerAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockManagerAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockManagerAPIMockRecorder is the mock recorder for MockManagerAPI.
@@ -3267,31 +3274,31 @@ func (mr *MockManagerAPIMockRecorder) AskTask(ctx, limit any) *gomock.Call {
 }
 
 // CreateResumableUploadObject mocks base method.
-func (m *MockManagerAPI) CreateResumableUploadObject(ctx context.Context, task task.ResumableUploadObjectTask) error {
+func (m *MockManagerAPI) CreateResumableUploadObject(ctx context.Context, arg1 task.ResumableUploadObjectTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateResumableUploadObject", ctx, task)
+	ret := m.ctrl.Call(m, "CreateResumableUploadObject", ctx, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateResumableUploadObject indicates an expected call of CreateResumableUploadObject.
-func (mr *MockManagerAPIMockRecorder) CreateResumableUploadObject(ctx, task any) *gomock.Call {
+func (mr *MockManagerAPIMockRecorder) CreateResumableUploadObject(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateResumableUploadObject", reflect.TypeOf((*MockManagerAPI)(nil).CreateResumableUploadObject), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateResumableUploadObject", reflect.TypeOf((*MockManagerAPI)(nil).CreateResumableUploadObject), ctx, arg1)
 }
 
 // CreateUploadObject mocks base method.
-func (m *MockManagerAPI) CreateUploadObject(ctx context.Context, task task.UploadObjectTask) error {
+func (m *MockManagerAPI) CreateUploadObject(ctx context.Context, arg1 task.UploadObjectTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateUploadObject", ctx, task)
+	ret := m.ctrl.Call(m, "CreateUploadObject", ctx, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateUploadObject indicates an expected call of CreateUploadObject.
-func (mr *MockManagerAPIMockRecorder) CreateUploadObject(ctx, task any) *gomock.Call {
+func (mr *MockManagerAPIMockRecorder) CreateUploadObject(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateUploadObject", reflect.TypeOf((*MockManagerAPI)(nil).CreateUploadObject), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateUploadObject", reflect.TypeOf((*MockManagerAPI)(nil).CreateUploadObject), ctx, arg1)
 }
 
 // GetMigrateBucketProgress mocks base method.
@@ -3369,18 +3376,18 @@ func (mr *MockManagerAPIMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, 
 }
 
 // PickVirtualGroupFamilyID mocks base method.
-func (m *MockManagerAPI) PickVirtualGroupFamilyID(ctx context.Context, task task.ApprovalCreateBucketTask) (uint32, error) {
+func (m *MockManagerAPI) PickVirtualGroupFamilyID(ctx context.Context, arg1 task.ApprovalCreateBucketTask) (uint32, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PickVirtualGroupFamilyID", ctx, task)
+	ret := m.ctrl.Call(m, "PickVirtualGroupFamilyID", ctx, arg1)
 	ret0, _ := ret[0].(uint32)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PickVirtualGroupFamilyID indicates an expected call of PickVirtualGroupFamilyID.
-func (mr *MockManagerAPIMockRecorder) PickVirtualGroupFamilyID(ctx, task any) *gomock.Call {
+func (mr *MockManagerAPIMockRecorder) PickVirtualGroupFamilyID(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PickVirtualGroupFamilyID", reflect.TypeOf((*MockManagerAPI)(nil).PickVirtualGroupFamilyID), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PickVirtualGroupFamilyID", reflect.TypeOf((*MockManagerAPI)(nil).PickVirtualGroupFamilyID), ctx, arg1)
 }
 
 // ReportTask mocks base method.
@@ -3401,6 +3408,7 @@ func (mr *MockManagerAPIMockRecorder) ReportTask(ctx, report any) *gomock.Call {
 type MockMetadataAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockMetadataAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockMetadataAPIMockRecorder is the mock recorder for MockMetadataAPI.
@@ -4502,9 +4510,9 @@ func (mr *MockMetadataAPIMockRecorder) SecondarySpIncomeDetails(ctx, spID any, o
 }
 
 // VerifyMigrateGVGPermission mocks base method.
-func (m *MockMetadataAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, opts ...grpc.DialOption) (*types1.Effect, error) {
+func (m *MockMetadataAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types1.Effect, error) {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, bucketID, gvgID, dstSpID}
+	varargs := []any{ctx, bucketID, gvgID, dstSpID, primarySlot}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -4515,9 +4523,9 @@ func (m *MockMetadataAPI) VerifyMigrateGVGPermission(ctx context.Context, bucket
 }
 
 // VerifyMigrateGVGPermission indicates an expected call of VerifyMigrateGVGPermission.
-func (mr *MockMetadataAPIMockRecorder) VerifyMigrateGVGPermission(ctx, bucketID, gvgID, dstSpID any, opts ...any) *gomock.Call {
+func (mr *MockMetadataAPIMockRecorder) VerifyMigrateGVGPermission(ctx, bucketID, gvgID, dstSpID, primarySlot any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, bucketID, gvgID, dstSpID}, opts...)
+	varargs := append([]any{ctx, bucketID, gvgID, dstSpID, primarySlot}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyMigrateGVGPermission", reflect.TypeOf((*MockMetadataAPI)(nil).VerifyMigrateGVGPermission), varargs...)
 }
 
@@ -4565,6 +4573,7 @@ func (mr *MockMetadataAPIMockRecorder) VerifyPermissionByID(ctx, Operator, resou
 type MockP2PAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockP2PAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockP2PAPIMockRecorder is the mock recorder for MockP2PAPI.
@@ -4585,18 +4594,18 @@ func (m *MockP2PAPI) EXPECT() *MockP2PAPIMockRecorder {
 }
 
 // AskSecondaryReplicatePieceApproval mocks base method.
-func (m *MockP2PAPI) AskSecondaryReplicatePieceApproval(ctx context.Context, task task.ApprovalReplicatePieceTask, low, high int, timeout int64) ([]*gfsptask.GfSpReplicatePieceApprovalTask, error) {
+func (m *MockP2PAPI) AskSecondaryReplicatePieceApproval(ctx context.Context, arg1 task.ApprovalReplicatePieceTask, low, high int, timeout int64) ([]*gfsptask.GfSpReplicatePieceApprovalTask, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AskSecondaryReplicatePieceApproval", ctx, task, low, high, timeout)
+	ret := m.ctrl.Call(m, "AskSecondaryReplicatePieceApproval", ctx, arg1, low, high, timeout)
 	ret0, _ := ret[0].([]*gfsptask.GfSpReplicatePieceApprovalTask)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // AskSecondaryReplicatePieceApproval indicates an expected call of AskSecondaryReplicatePieceApproval.
-func (mr *MockP2PAPIMockRecorder) AskSecondaryReplicatePieceApproval(ctx, task, low, high, timeout any) *gomock.Call {
+func (mr *MockP2PAPIMockRecorder) AskSecondaryReplicatePieceApproval(ctx, arg1, low, high, timeout any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AskSecondaryReplicatePieceApproval", reflect.TypeOf((*MockP2PAPI)(nil).AskSecondaryReplicatePieceApproval), ctx, task, low, high, timeout)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AskSecondaryReplicatePieceApproval", reflect.TypeOf((*MockP2PAPI)(nil).AskSecondaryReplicatePieceApproval), ctx, arg1, low, high, timeout)
 }
 
 // QueryP2PBootstrap mocks base method.
@@ -4618,6 +4627,7 @@ func (mr *MockP2PAPIMockRecorder) QueryP2PBootstrap(ctx any) *gomock.Call {
 type MockQueryAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockQueryAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockQueryAPIMockRecorder is the mock recorder for MockQueryAPI.
@@ -4701,6 +4711,7 @@ func (mr *MockQueryAPIMockRecorder) QueryTasks(ctx, endpoint, subKey any, opts .
 type MockReceiverAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockReceiverAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockReceiverAPIMockRecorder is the mock recorder for MockReceiverAPI.
@@ -4721,9 +4732,9 @@ func (m *MockReceiverAPI) EXPECT() *MockReceiverAPIMockRecorder {
 }
 
 // DoneReplicatePiece mocks base method.
-func (m *MockReceiverAPI) DoneReplicatePiece(ctx context.Context, task task.ReceivePieceTask, opts ...grpc.DialOption) ([]byte, []byte, error) {
+func (m *MockReceiverAPI) DoneReplicatePiece(ctx context.Context, arg1 task.ReceivePieceTask, opts ...grpc.DialOption) ([]byte, []byte, error) {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task}
+	varargs := []any{ctx, arg1}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -4735,16 +4746,16 @@ func (m *MockReceiverAPI) DoneReplicatePiece(ctx context.Context, task task.Rece
 }
 
 // DoneReplicatePiece indicates an expected call of DoneReplicatePiece.
-func (mr *MockReceiverAPIMockRecorder) DoneReplicatePiece(ctx, task any, opts ...any) *gomock.Call {
+func (mr *MockReceiverAPIMockRecorder) DoneReplicatePiece(ctx, arg1 any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task}, opts...)
+	varargs := append([]any{ctx, arg1}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DoneReplicatePiece", reflect.TypeOf((*MockReceiverAPI)(nil).DoneReplicatePiece), varargs...)
 }
 
 // ReplicatePiece mocks base method.
-func (m *MockReceiverAPI) ReplicatePiece(ctx context.Context, task task.ReceivePieceTask, data []byte, opts ...grpc.DialOption) error {
+func (m *MockReceiverAPI) ReplicatePiece(ctx context.Context, arg1 task.ReceivePieceTask, data []byte, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, data}
+	varargs := []any{ctx, arg1, data}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -4754,9 +4765,9 @@ func (m *MockReceiverAPI) ReplicatePiece(ctx context.Context, task task.ReceiveP
 }
 
 // ReplicatePiece indicates an expected call of ReplicatePiece.
-func (mr *MockReceiverAPIMockRecorder) ReplicatePiece(ctx, task, data any, opts ...any) *gomock.Call {
+func (mr *MockReceiverAPIMockRecorder) ReplicatePiece(ctx, arg1, data any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, data}, opts...)
+	varargs := append([]any{ctx, arg1, data}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplicatePiece", reflect.TypeOf((*MockReceiverAPI)(nil).ReplicatePiece), varargs...)
 }
 
@@ -4764,6 +4775,7 @@ func (mr *MockReceiverAPIMockRecorder) ReplicatePiece(ctx, task, data any, opts 
 type MockSignerAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockSignerAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockSignerAPIMockRecorder is the mock recorder for MockSignerAPI.
@@ -5023,18 +5035,18 @@ func (mr *MockSignerAPIMockRecorder) SealObjectV2(ctx, object any) *gomock.Call 
 }
 
 // SignBucketMigrationInfo mocks base method.
-func (m *MockSignerAPI) SignBucketMigrationInfo(ctx context.Context, task *gfsptask.GfSpBucketMigrationInfo) ([]byte, error) {
+func (m *MockSignerAPI) SignBucketMigrationInfo(ctx context.Context, arg1 *gfsptask.GfSpBucketMigrationInfo) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignBucketMigrationInfo", ctx, task)
+	ret := m.ctrl.Call(m, "SignBucketMigrationInfo", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignBucketMigrationInfo indicates an expected call of SignBucketMigrationInfo.
-func (mr *MockSignerAPIMockRecorder) SignBucketMigrationInfo(ctx, task any) *gomock.Call {
+func (mr *MockSignerAPIMockRecorder) SignBucketMigrationInfo(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignBucketMigrationInfo", reflect.TypeOf((*MockSignerAPI)(nil).SignBucketMigrationInfo), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignBucketMigrationInfo", reflect.TypeOf((*MockSignerAPI)(nil).SignBucketMigrationInfo), ctx, arg1)
 }
 
 // SignCreateBucketApproval mocks base method.
@@ -5083,18 +5095,18 @@ func (mr *MockSignerAPIMockRecorder) SignMigrateBucketApproval(ctx, bucket any) 
 }
 
 // SignMigrateGVG mocks base method.
-func (m *MockSignerAPI) SignMigrateGVG(ctx context.Context, task *gfsptask.GfSpMigrateGVGTask) ([]byte, error) {
+func (m *MockSignerAPI) SignMigrateGVG(ctx context.Context, arg1 *gfsptask.GfSpMigrateGVGTask) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignMigrateGVG", ctx, task)
+	ret := m.ctrl.Call(m, "SignMigrateGVG", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignMigrateGVG indicates an expected call of SignMigrateGVG.
-func (mr *MockSignerAPIMockRecorder) SignMigrateGVG(ctx, task any) *gomock.Call {
+func (mr *MockSignerAPIMockRecorder) SignMigrateGVG(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignMigrateGVG", reflect.TypeOf((*MockSignerAPI)(nil).SignMigrateGVG), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignMigrateGVG", reflect.TypeOf((*MockSignerAPI)(nil).SignMigrateGVG), ctx, arg1)
 }
 
 // SignP2PPingMsg mocks base method.
@@ -5173,18 +5185,18 @@ func (mr *MockSignerAPIMockRecorder) SignRecoveryTask(ctx, recoveryTask any) *go
 }
 
 // SignReplicatePieceApproval mocks base method.
-func (m *MockSignerAPI) SignReplicatePieceApproval(ctx context.Context, task task.ApprovalReplicatePieceTask) ([]byte, error) {
+func (m *MockSignerAPI) SignReplicatePieceApproval(ctx context.Context, arg1 task.ApprovalReplicatePieceTask) ([]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SignReplicatePieceApproval", ctx, task)
+	ret := m.ctrl.Call(m, "SignReplicatePieceApproval", ctx, arg1)
 	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // SignReplicatePieceApproval indicates an expected call of SignReplicatePieceApproval.
-func (mr *MockSignerAPIMockRecorder) SignReplicatePieceApproval(ctx, task any) *gomock.Call {
+func (mr *MockSignerAPIMockRecorder) SignReplicatePieceApproval(ctx, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignReplicatePieceApproval", reflect.TypeOf((*MockSignerAPI)(nil).SignReplicatePieceApproval), ctx, task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SignReplicatePieceApproval", reflect.TypeOf((*MockSignerAPI)(nil).SignReplicatePieceApproval), ctx, arg1)
 }
 
 // SignSecondarySPMigrationBucket mocks base method.
@@ -5266,6 +5278,7 @@ func (mr *MockSignerAPIMockRecorder) UpdateSPPrice(ctx, price any) *gomock.Call 
 type MockUploaderAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockUploaderAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockUploaderAPIMockRecorder is the mock recorder for MockUploaderAPI.
@@ -5286,9 +5299,9 @@ func (m *MockUploaderAPI) EXPECT() *MockUploaderAPIMockRecorder {
 }
 
 // ResumableUploadObject mocks base method.
-func (m *MockUploaderAPI) ResumableUploadObject(ctx context.Context, task task.ResumableUploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
+func (m *MockUploaderAPI) ResumableUploadObject(ctx context.Context, arg1 task.ResumableUploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, stream}
+	varargs := []any{ctx, arg1, stream}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -5298,16 +5311,16 @@ func (m *MockUploaderAPI) ResumableUploadObject(ctx context.Context, task task.R
 }
 
 // ResumableUploadObject indicates an expected call of ResumableUploadObject.
-func (mr *MockUploaderAPIMockRecorder) ResumableUploadObject(ctx, task, stream any, opts ...any) *gomock.Call {
+func (mr *MockUploaderAPIMockRecorder) ResumableUploadObject(ctx, arg1, stream any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, stream}, opts...)
+	varargs := append([]any{ctx, arg1, stream}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumableUploadObject", reflect.TypeOf((*MockUploaderAPI)(nil).ResumableUploadObject), varargs...)
 }
 
 // UploadObject mocks base method.
-func (m *MockUploaderAPI) UploadObject(ctx context.Context, task task.UploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
+func (m *MockUploaderAPI) UploadObject(ctx context.Context, arg1 task.UploadObjectTask, stream io.Reader, opts ...grpc.DialOption) error {
 	m.ctrl.T.Helper()
-	varargs := []any{ctx, task, stream}
+	varargs := []any{ctx, arg1, stream}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
@@ -5317,9 +5330,9 @@ func (m *MockUploaderAPI) UploadObject(ctx context.Context, task task.UploadObje
 }
 
 // UploadObject indicates an expected call of UploadObject.
-func (mr *MockUploaderAPIMockRecorder) UploadObject(ctx, task, stream any, opts ...any) *gomock.Call {
+func (mr *MockUploaderAPIMockRecorder) UploadObject(ctx, arg1, stream any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, task, stream}, opts...)
+	varargs := append([]any{ctx, arg1, stream}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UploadObject", reflect.TypeOf((*MockUploaderAPI)(nil).UploadObject), varargs...)
 }
 
@@ -5327,6 +5340,7 @@ func (mr *MockUploaderAPIMockRecorder) UploadObject(ctx, task, stream any, opts 
 type MockGfSpConnAPI struct {
 	ctrl     *gomock.Controller
 	recorder *MockGfSpConnAPIMockRecorder
+	isgomock struct{}
 }
 
 // MockGfSpConnAPIMockRecorder is the mock recorder for MockGfSpConnAPI.
@@ -5478,6 +5492,7 @@ func (mr *MockGfSpConnAPIMockRecorder) SignerConn(ctx any, opts ...any) *gomock.
 type MockstdLib struct {
 	ctrl     *gomock.Controller
 	recorder *MockstdLibMockRecorder
+	isgomock struct{}
 }
 
 // MockstdLibMockRecorder is the mock recorder for MockstdLib.
