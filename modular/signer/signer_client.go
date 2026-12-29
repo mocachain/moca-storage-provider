@@ -49,8 +49,8 @@ var (
 		err := evmClient.SendTransaction(ctx, tx)
 		if isEvmPriceRefusal(err) {
 			metrics.ReqCounter.WithLabelValues(signerBaseFeeAboveMax).Inc()
-			log.CtxErrorw(ctx, "the gas price of the chain is above [Chain] MaxEvmGasPriceWei, no EVM transaction is accepted until it falls",
-				"max_gas_price", tx.GasFeeCap(), "tx_hash", tx.Hash().Hex(), "error", err)
+			log.CtxErrorw(ctx, "the gas price of the chain is above the fee cap of this EVM transaction, the node refuses it until the price falls",
+				"gas_fee_cap", tx.GasFeeCap(), "tx_hash", tx.Hash().Hex(), "error", err)
 		}
 		return err
 	}

@@ -575,7 +575,12 @@ func TestSealsInFlightDroppedAndRefused(t *testing.T) {
 	env.requireExecuted(2)
 }
 
-const baseFeeRefusal = "max fee per gas less than block base fee (10000000000 < 11000000000): insufficient fee"
+// The answers of a node to a fee cap below the base fee and below the minimum gas price.
+const (
+	baseFeeRefusal  = "max fee per gas less than block base fee (10000000000 < 11000000000): insufficient fee"
+	minPriceRefusal = "failed to broadcast transaction: provided fee < minimum global fee (20 < 30). Please increase the priority tip " +
+		"(for EIP-1559 txs) or the gas prices (for access list or legacy txs): insufficient fee"
+)
 
 func baseFeeRefusals(t *testing.T) float64 {
 	t.Helper()
@@ -634,7 +639,7 @@ func TestWaitsForBaseFee(t *testing.T) {
 		want bool
 	}{
 		"base fee":               {capped(20), refusal, true},
-		"minimum gas price":      {capped(20), &fakeRPCError{code: -32000, msg: "provided fee < minimum global fee (20 < 30)"}, true},
+		"minimum gas price":      {capped(20), &fakeRPCError{code: -32000, msg: minPriceRefusal}, true},
 		"the maximum was raised": {capped(19), refusal, false},
 		"legacy, below maximum":  {ethtypes.NewTx(&ethtypes.LegacyTx{GasPrice: big.NewInt(1)}), refusal, false},
 		"no funds":               {capped(20), &fakeRPCError{code: -32000, msg: "insufficient funds"}, false},
@@ -642,6 +647,16 @@ func TestWaitsForBaseFee(t *testing.T) {
 	} {
 		if got := c.waitsForBaseFee(tc.tx, tc.err); got != tc.want {
 			t.Errorf("%s: got %t, want %t", name, got, tc.want)
+		}
+	}
+}
+
+// A refusal for the price proves that the node did not admit the transaction.
+func TestPriceRefusalIsNotAmbiguous(t *testing.T) {
+	for _, msg := range []string{baseFeeRefusal, minPriceRefusal} {
+		err := &fakeRPCError{code: -32000, msg: msg}
+		if !isEvmPriceRefusal(err) || classifyEvmSendError(context.Background(), err) != evmSendRejected {
+			t.Errorf("not a refusal for the price: %s", msg)
 		}
 	}
 }

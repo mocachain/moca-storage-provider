@@ -91,8 +91,8 @@ is low.
   transaction, although less is charged: 0.011 MOCA for a seal with a gas limit of 550,000.
 - While the base fee is above the maximum the node refuses the transactions. Requests fail,
   transactions that are recorded already stay open and are sent again, and the signer goes on
-  when the base fee has fallen. Each refused send logs an error with the maximum and raises the
-  counter `request_qps{request_qps="signer_base_fee_above_max"}`. Set an alert on it.
+  when the base fee has fallen. Each refused send logs an error with the fee cap of the transaction
+  and raises the counter `request_qps{request_qps="signer_base_fee_above_max"}`. Set an alert on it.
 - A raised maximum counts after a restart. Open transactions with the old maximum are then given
   up as `blocked_unknown(dropped)` if the node still refuses them, and later transactions go on.
 
