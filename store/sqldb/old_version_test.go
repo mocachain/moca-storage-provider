@@ -581,6 +581,47 @@ func TestFirstRowsAtOnce(t *testing.T) {
 	}
 }
 
+// Two transactions that lock the same two rows in opposite order both finish.
+func TestIntegrityTransactionAfterDeadlock(t *testing.T) {
+	store := oldVersionTestStore(t)
+	for _, redundancyIndex := range []int32{0, 1} {
+		setOldVersionTestShadow(t, store, redundancyIndex, 1, 1)
+	}
+	var firstLocks sync.WaitGroup
+	firstLocks.Add(2)
+	var attempts atomic.Int32
+	run := func(first, second int32) error {
+		var once sync.Once
+		return store.integrityTransaction(func(tx *gorm.DB) error {
+			attempts.Add(1)
+			for _, redundancyIndex := range []int32{first, second} {
+				err := tx.Table(ShadowIntegrityMetaTableName).Where("object_id = ? and redundancy_index = ?", oldVersionTestObjectID, redundancyIndex).
+					UpdateColumn("object_size", gorm.Expr("object_size + 1")).Error
+				if err != nil {
+					return err
+				}
+				once.Do(func() {
+					firstLocks.Done()
+					firstLocks.Wait()
+				})
+			}
+			return nil
+		})
+	}
+
+	done := make(chan error)
+	go func() { done <- run(0, 1) }()
+	require.NoError(t, run(1, 0))
+	require.NoError(t, <-done)
+
+	require.Equal(t, int32(3), attempts.Load())
+	for _, redundancyIndex := range []int32{0, 1} {
+		shadow, err := store.GetShadowObjectIntegrity(oldVersionTestObjectID, redundancyIndex)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), shadow.ObjectSize)
+	}
+}
+
 // A save for another redundancy index that comes in between keeps one row for the object, of the later version.
 func TestFirstRowsForOtherRedundancyIndex(t *testing.T) {
 	store := oldVersionTestStore(t)

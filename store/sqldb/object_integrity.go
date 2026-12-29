@@ -129,7 +129,10 @@ func MysqlErrCode(err error) int {
 	return int(mysqlErr.Number)
 }
 
-var ErrDuplicateEntryCode = 1062
+var (
+	ErrDuplicateEntryCode = 1062
+	ErrDeadlockCode       = 1213
+)
 
 // newIntegrityMetaTable returns the row of the integrity meta info
 func newIntegrityMetaTable(meta *corespdb.IntegrityMeta) *IntegrityMetaTable {

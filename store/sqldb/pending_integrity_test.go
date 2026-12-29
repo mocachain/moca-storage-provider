@@ -6,6 +6,7 @@ import (
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/assert"
@@ -257,4 +258,19 @@ func TestSpDBImpl_GetSealedIntegrity(t *testing.T) {
 			assert.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestSetSealedIntegrityEndsAfterDeadlocks(t *testing.T) {
+	store, mock := setupDB(t)
+	deadlock := &mysql.MySQLError{Number: uint16(ErrDeadlockCode)}
+	for range integrityTransactionAttempts {
+		mock.ExpectBegin()
+		mock.ExpectQuery(mockLockIntegrity).WithArgs(10).WillReturnError(deadlock)
+		mock.ExpectRollback()
+	}
+
+	err := store.SetSealedIntegrity(&corespdb.IntegrityMeta{ObjectID: 10, RedundancyIndex: 2, Version: 2})
+
+	require.ErrorIs(t, err, deadlock)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

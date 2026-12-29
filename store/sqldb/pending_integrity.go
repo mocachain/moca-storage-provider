@@ -16,6 +16,21 @@ import (
 
 var errLaterUpdate = errors.New("the SP has the integrity meta info of a later update of the object")
 
+// integrityTransactionAttempts is how often the steps of a transaction run if MySQL ends it because of a deadlock.
+const integrityTransactionAttempts = 10
+
+// integrityTransaction runs the steps in one transaction. When MySQL ends it to resolve a deadlock with another one, the
+// steps run again in a new transaction.
+func (s *SpDBImpl) integrityTransaction(steps func(tx *gorm.DB) error) (err error) {
+	for range integrityTransactionAttempts {
+		err = s.db.Transaction(steps, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if MysqlErrCode(err) != ErrDeadlockCode {
+			return err
+		}
+	}
+	return err
+}
+
 // SetPendingIntegrity sets the integrity meta info of the upload of the object. For an update, the one of an earlier
 // update that it replaces is recorded as an old version, and the one of a later update stays, with an error.
 func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *corespdb.IntegrityMeta) error {
@@ -24,15 +39,15 @@ func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *co
 		integrity.Version = object.GetVersion()
 		return s.SetObjectIntegrity(&integrity)
 	}
-	pending := newShadowIntegrityMetaTable(&corespdb.ShadowIntegrityMeta{
-		ObjectID:          object.Id.Uint64(),
-		RedundancyIndex:   meta.RedundancyIndex,
-		IntegrityChecksum: meta.IntegrityChecksum,
-		PieceChecksumList: meta.PieceChecksumList,
-		Version:           object.GetVersion(),
-		ObjectSize:        meta.ObjectSize,
-	})
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.integrityTransaction(func(tx *gorm.DB) error {
+		pending := newShadowIntegrityMetaTable(&corespdb.ShadowIntegrityMeta{
+			ObjectID:          object.Id.Uint64(),
+			RedundancyIndex:   meta.RedundancyIndex,
+			IntegrityChecksum: meta.IntegrityChecksum,
+			PieceChecksumList: meta.PieceChecksumList,
+			Version:           object.GetVersion(),
+			ObjectSize:        meta.ObjectSize,
+		})
 		// with the row in place, the lock on it makes concurrent calls run one after the other, the first ones too
 		err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(pending).Error
 		if err != nil {
@@ -57,7 +72,7 @@ func (s *SpDBImpl) SetPendingIntegrity(object *storagetypes.ObjectInfo, meta *co
 			return err
 		}
 		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(pending).Error
-	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
 }
 
 // GetPendingIntegrity gets the integrity meta info of the upload of the object by redundancy index.
@@ -146,9 +161,9 @@ func (s *SpDBImpl) getIntegrityOfChecksum(objectID uint64, redundancyIndex int32
 // earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays, and the
 // given version is recorded as an old version.
 func (s *SpDBImpl) SetSealedIntegrity(meta *corespdb.IntegrityMeta) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.integrityTransaction(func(tx *gorm.DB) error {
 		return replaceIntegrity(tx, newIntegrityMetaTable(meta), false)
-	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
 }
 
 // PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of the
@@ -163,7 +178,7 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 	if err != nil {
 		return err
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.integrityTransaction(func(tx *gorm.DB) error {
 		row := &ShadowIntegrityMetaTable{}
 		// the lock on the row makes concurrent calls run one after the other
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -179,7 +194,7 @@ func (s *SpDBImpl) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex
 			return err
 		}
 		return tx.Delete(row).Error
-	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
 }
 
 // replaceIntegrity makes the row the integrity meta info of the object, and records those of earlier versions as old
