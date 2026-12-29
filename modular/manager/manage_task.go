@@ -503,61 +503,15 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 		handleTask.AppendLog(shadowTask.GetLogs())
 		handleTask.SetUpdateTime(time.Now().Unix())
 		if shadowTask.GetNotAvailableSpIdx() != -1 {
-			objectInfo, queryErr := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(handleTask.GetObjectInfo().Id.Uint64()))
-			if queryErr != nil {
-				log.Errorw("failed to query object info", "object", handleTask.GetObjectInfo(), "error", queryErr)
-				return queryErr
-			}
-			if objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_SEALED && !objectInfo.GetIsUpdating() {
-				log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
-				m.replicateQueue.PopByKey(handleTask.Key())
+			done, err := m.replicateWithoutSP(ctx, handleTask, int(shadowTask.GetNotAvailableSpIdx()))
+			if done {
 				return nil
 			}
-
-			gvgID := handleTask.GetGlobalVirtualGroupId()
-			gvg, queryErr := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
-			if queryErr != nil {
-				log.Errorw("failed to query global virtual group from chain", "gvgID", gvgID, "error", queryErr)
-				return queryErr
-			}
-			// gvg is freshly re-queried and may have drifted since shadowTask's index was
-			// recorded (e.g. a secondary SP swap-out changed the membership), so the index
-			// is not guaranteed to still be in range.
-			if int(shadowTask.GetNotAvailableSpIdx()) >= len(gvg.GetSecondarySpIds()) {
-				log.CtxWarnw(ctx, "not available sp idx is out of range for the current gvg, falling back to a plain retry",
-					"not_available_sp_idx", shadowTask.GetNotAvailableSpIdx(), "gvg_id", gvgID,
-					"secondary_sp_count", len(gvg.GetSecondarySpIds()), "task_info", handleTask.Info())
-				pushErr := m.replicateQueue.Push(handleTask)
-				return pushErr
-			}
-			sspID := gvg.GetSecondarySpIds()[shadowTask.GetNotAvailableSpIdx()]
-			sspJoinGVGs, queryErr := m.baseApp.GfSpClient().ListGlobalVirtualGroupsBySecondarySP(ctx, sspID)
-			if queryErr != nil {
-				log.Errorw("failed to list GVGs by secondary sp", "spID", sspID, "error", queryErr)
-				return queryErr
-			}
-			shouldFreezeGVGs := make([]*virtualgrouptypes.GlobalVirtualGroup, 0)
-			selfSPID, queryErr := m.getSPID()
-			if queryErr != nil {
-				log.CtxErrorw(ctx, "failed to get self sp id", "error", queryErr)
-				return queryErr
-			}
-			for _, g := range sspJoinGVGs {
-				if g.GetPrimarySpId() == selfSPID {
-					shouldFreezeGVGs = append(shouldFreezeGVGs, g)
-				}
-			}
-			m.virtualGroupManager.FreezeSPAndGVGs(sspID, shouldFreezeGVGs)
-			rePickAndReplicateErr := m.pickGVGAndReplicate(ctx, gvg.FamilyId, handleTask, handleTask.GetIsAgentUpload())
-			log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again",
-				"failed_sp_id", sspID, "task_info", handleTask.Info(),
-				"excludedGVGs", shouldFreezeGVGs, "error", rePickAndReplicateErr)
-			return rePickAndReplicateErr
-		} else {
-			pushErr := m.replicateQueue.Push(handleTask)
-			log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", pushErr)
-			return pushErr
+			log.CtxErrorw(ctx, "failed to pick another gvg, falling back to a plain retry", "task_info", handleTask.Info(), "error", err)
 		}
+		pushErr := m.replicateQueue.Push(handleTask)
+		log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", pushErr)
+		return pushErr
 	} else {
 		shadowTask.AppendLog(fmt.Sprintf("manager-handle-failed-replicate-task-error:%s-retry:%d", shadowTask.Error().Error(), shadowTask.GetRetry()))
 		metrics.ManagerCounter.WithLabelValues(ManagerCancelReplicate).Inc()
@@ -578,6 +532,49 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 		log.CtxWarnw(ctx, "delete expired replicate piece task", "task_info", handleTask.Info())
 	}
 	return nil
+}
+
+// replicateWithoutSP freezes the secondary SP that did not take the pieces of the task and replicates them to another gvg.
+// It returns true if the task needs no retry.
+func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.ReplicatePieceTask, spIdx int) (bool, error) {
+	objectInfo, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(failed.GetObjectInfo().Id.Uint64()))
+	if err != nil {
+		return false, fmt.Errorf("query object info: %w", err)
+	}
+	if objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_SEALED && !objectInfo.GetIsUpdating() {
+		log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
+		return true, nil
+	}
+	gvgID := failed.GetGlobalVirtualGroupId()
+	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
+	if err != nil {
+		return false, fmt.Errorf("query gvg %d: %w", gvgID, err)
+	}
+	// gvg is freshly re-queried and may have drifted since the index was recorded (e.g. a secondary SP swap-out
+	// changed the membership), so the index is not guaranteed to still be in range.
+	if spIdx >= len(gvg.GetSecondarySpIds()) {
+		return false, fmt.Errorf("gvg %d has %d secondary sps, none with index %d", gvgID, len(gvg.GetSecondarySpIds()), spIdx)
+	}
+	sspID := gvg.GetSecondarySpIds()[spIdx]
+	sspJoinGVGs, err := m.baseApp.GfSpClient().ListGlobalVirtualGroupsBySecondarySP(ctx, sspID)
+	if err != nil {
+		return false, fmt.Errorf("list the gvgs of secondary sp %d: %w", sspID, err)
+	}
+	selfSPID, err := m.getSPID()
+	if err != nil {
+		return false, fmt.Errorf("get self sp id: %w", err)
+	}
+	shouldFreezeGVGs := make([]*virtualgrouptypes.GlobalVirtualGroup, 0)
+	for _, g := range sspJoinGVGs {
+		if g.GetPrimarySpId() == selfSPID {
+			shouldFreezeGVGs = append(shouldFreezeGVGs, g)
+		}
+	}
+	m.virtualGroupManager.FreezeSPAndGVGs(sspID, shouldFreezeGVGs)
+	err = m.pickGVGAndReplicate(ctx, gvg.FamilyId, failed, failed.GetIsAgentUpload())
+	log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again", "failed_sp_id", sspID,
+		"task_info", failed.Info(), "excludedGVGs", shouldFreezeGVGs, "error", err)
+	return err == nil, err
 }
 
 func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.SealObjectTask) error {

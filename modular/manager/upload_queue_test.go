@@ -27,6 +27,7 @@ import (
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/store/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
 // configuredManager is a manager with the queues that the options make from the config, on mocks that accept everything.
@@ -290,6 +291,7 @@ func TestManageModular_KeepsAnObjectWhileItGetsAnotherGVG(t *testing.T) {
 	report.SetError(mockErr)
 	report.SetNotAvailableSpIdx(0)
 	require.NoError(t, m.HandleReplicatePieceTask(ctx, &report))
+	assert.Equal(t, 1, m.replicateQueue.Len())
 	assert.Zero(t, m.uploadQueue.Len())
 }
 
@@ -493,6 +495,49 @@ func TestManageModular_ReplacesTheExpiredTasksOfAFullQueue(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, uploads, unfinished(m))
 	})
+}
+
+func TestManageModular_RetriesAReplicateTaskWithoutAnswerAboutItsGVG(t *testing.T) {
+	cases := map[string]struct{ object, gvg, list, pick error }{
+		"object": {object: mockErr}, "gvg": {gvg: mockErr}, "gvgs of the sp": {list: mockErr}, "another gvg": {pick: mockErr}, "all answered": {},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			m, vgm := configuredManager(t, gfspconfig.ParallelConfig{})
+			m.spID = 1
+			failed := &gfsptask.GfSpReplicatePieceTask{}
+			failed.InitReplicatePieceTask(uploadOf("a", 1).GetObjectInfo(), uploadOf("a", 1).GetStorageParams(), 1, 600, 3, false)
+			failed.GlobalVirtualGroupId, failed.NotAvailableSpIdx = 7, 0
+			require.NoError(t, m.replicateQueue.Push(failed))
+			require.NotNil(t, m.nextTask(&rcmgr.Unlimited{}, "executor"))
+
+			ctrl := gomock.NewController(t)
+			con, client := consensus.NewMockConsensus(ctrl), gfspclient.NewMockGfSpClientAPI(ctrl)
+			m.baseApp.SetConsensus(con)
+			m.baseApp.SetGfSpClient(client)
+			con.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(&storagetypes.ObjectInfo{}, tt.object).AnyTimes()
+			con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(7)).Return(&virtualgrouptypes.GlobalVirtualGroup{SecondarySpIds: []uint32{2}}, tt.gvg).AnyTimes()
+			client.EXPECT().ListGlobalVirtualGroupsBySecondarySP(gomock.Any(), uint32(2)).Return(nil, tt.list).AnyTimes()
+			vgm.EXPECT().FreezeSPAndGVGs(gomock.Any(), gomock.Any()).AnyTimes()
+			vgm.EXPECT().ReleaseAllSP(nil, nil).AnyTimes()
+			vgm.EXPECT().ForceRefreshMeta().Return(tt.pick).AnyTimes()
+			vgm.EXPECT().PickGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&vgmgr.GlobalVirtualGroupMeta{ID: 8}, tt.pick).AnyTimes()
+			vgm.EXPECT().GenerateGlobalVirtualGroupMeta(gomock.Any(), gomock.Any()).Return(nil, tt.pick).AnyTimes()
+
+			base := *failed.Task
+			report := &gfsptask.GfSpReplicatePieceTask{Task: &base, ObjectInfo: failed.ObjectInfo, StorageParams: failed.StorageParams}
+			report.SetError(mockErr)
+			require.NoError(t, m.HandleReplicatePieceTask(context.Background(), report))
+			wantGVG := uint32(7)
+			if tt == (struct{ object, gvg, list, pick error }{}) {
+				wantGVG = 8
+			}
+			queued := m.replicateQueue.PopByKey(failed.Key())
+			require.NotNil(t, queued)
+			assert.Equal(t, wantGVG, queued.(*gfsptask.GfSpReplicatePieceTask).GetGlobalVirtualGroupId())
+			assert.Equal(t, int64(1), queued.GetRetry())
+		})
+	}
 }
 
 func TestManageModular_DispatchTaskWaitsForATask(t *testing.T) {
