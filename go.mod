@@ -14,7 +14,7 @@ require (
 	github.com/bytedance/gopkg v0.2.0
 	github.com/cometbft/cometbft v0.38.23
 	github.com/consensys/gnark-crypto v0.22.0
-	github.com/cosmos/cosmos-proto v1.0.0-beta.5
+	github.com/cosmos/cosmos-proto v1.0.0-beta.5 // commit 0748a2ad4a5c
 	github.com/cosmos/cosmos-sdk v0.53.7
 	github.com/cosmos/gogoproto v1.7.2
 	github.com/ethereum/go-ethereum v1.15.11
@@ -22,8 +22,8 @@ require (
 	github.com/forbole/juno/v4 v4.2.0-rc0.0.20260320043135-b1f1e6fd4e65
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gorilla/mux v1.8.1
-	github.com/grpc-ecosystem/go-grpc-middleware/providers/openmetrics/v2 v2.0.0-rc.3
-	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.0.0-rc.3
+	github.com/grpc-ecosystem/go-grpc-middleware/providers/openmetrics/v2 v2.0.0-rc.3 // commit 782d4b3284fe
+	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.0.0-rc.3 // commit 782d4b3284fe
 	github.com/hashicorp/golang-lru v1.0.2
 	github.com/ipfs/go-datastore v0.9.2
 	github.com/ipfs/go-ds-leveldb v0.5.3
@@ -318,7 +318,7 @@ require (
 	go.opentelemetry.io/otel v1.48.0 // indirect
 	go.uber.org/dig v1.17.1 // indirect
 	go.uber.org/fx v1.20.1 // indirect
-	golang.org/x/mod v0.44.0 // indirect
+	golang.org/x/mod v0.44.0
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
@@ -363,13 +363,12 @@ replace (
 	// drop once upstream releases them
 	github.com/cosmos/evm => github.com/mocachain/cosmos-evm v0.6.6-moca.1
 	// use Cosmos geth fork, matching the mocachain/moca it requires
-	github.com/ethereum/go-ethereum => github.com/cosmos/go-ethereum v1.16.2-cosmos-1
+	github.com/ethereum/go-ethereum => github.com/cosmos/go-ethereum v1.16.2-cosmos-1 // commit 9a3ffad54df1
 	github.com/forbole/juno/v4 => github.com/mocachain/moca-juno/v4 v4.2.1
 	// Security Advisory https://github.com/advisories/GHSA-h395-qcrw-5vmq
 	github.com/gin-gonic/gin => github.com/gin-gonic/gin v1.9.1
-	github.com/gogo/protobuf => github.com/regen-network/protobuf v1.3.3-alpha.regen.1
+	github.com/gogo/protobuf => github.com/regen-network/protobuf v1.3.3-alpha.regen.1 // commit 8a70ddfdaf94
 	github.com/lyft/protoc-gen-validate => github.com/bufbuild/protoc-gen-validate v0.0.13
-	github.com/mocachain/moca-go-sdk => github.com/mocachain/moca-go-sdk v1.3.0-rc0
 	github.com/quic-go/quic-go => github.com/quic-go/quic-go v0.41.0
 	github.com/syndtr/goleveldb => github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	nhooyr.io/websocket => nhooyr.io/websocket v1.8.17
