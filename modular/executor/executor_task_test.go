@@ -28,6 +28,7 @@ import (
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtual_types "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	"gorm.io/gorm"
 )
 
 const (
@@ -1264,6 +1265,7 @@ func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controll
 	e.baseApp.SetPieceStore(pieceStore)
 
 	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(0)).Return(nil, gorm.ErrRecordNotFound).Times(1)
 	db.EXPECT().SetReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0), gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), gomock.Any(), segmentCount).Return(accumulated, nil).Times(1)
 	e.baseApp.SetGfSpDB(db)
@@ -1281,17 +1283,72 @@ func successorRecoveryTask() *gfsptask.GfSpRecoverPieceTask {
 	return task
 }
 
-func TestExecuteModular_recoverByPrimarySPSuccessorSkipsLocalIntegrityLookup(t *testing.T) {
-	t.Log("a successor has no local integrity record, so the per-piece lookup must not run for it")
+func TestExecuteModular_recoverByPrimarySPSuccessorWithoutARecord(t *testing.T) {
+	t.Log("a successor has no integrity record before the object is complete, so its piece is stored without a comparison")
 	e := setup(t)
 	ctrl := gomock.NewController(t)
 
 	// two segments expected, one accumulated: recovery proceeds without assembly
-	// and without ever calling GetSealedIntegrity (the mock rejects it)
 	successorRecoverByPrimarySPFixture(e, ctrl, 2, [][]byte{hash.GenerateChecksum([]byte("body"))})
 
 	err := e.recoverByPrimarySP(context.TODO(), successorRecoveryTask())
 	assert.Nil(t, err)
+}
+
+func TestExecuteModular_checkRecoveredPieceOfSuccessor(t *testing.T) {
+	piece, other := []byte("piece"), []byte("other")
+	record := &corespdb.IntegrityMeta{PieceChecksumList: [][]byte{hash.GenerateChecksum(piece)}}
+	onChain := hash.GenerateIntegrityHash(record.PieceChecksumList)
+	cases := []struct {
+		name      string
+		record    *corespdb.IntegrityMeta
+		recordErr error
+		recovered []byte
+		wantErr   error
+	}{
+		{name: "no record that matches the chain", recordErr: gorm.ErrRecordNotFound, recovered: other},
+		{name: "same data as the record", record: record, recovered: piece},
+		{name: "other data than the record", record: record, recovered: other, wantErr: ErrRecoveryPieceChecksum},
+		{name: "record can't be read", recordErr: mockErr, recovered: piece,
+			wantErr: ErrGfSpDBWithDetail("failed to get object integrity in db when recovery, error: " + mockErr.Error())},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			e := setup(t)
+			db := corespdb.NewMockSPDB(gomock.NewController(t))
+			task := successorRecoveryTask()
+			task.ObjectInfo.Checksums = [][]byte{[]byte("primary"), onChain}
+			db.EXPECT().GetSealedIntegrity(task.ObjectInfo, int32(0)).Return(tt.record, tt.recordErr).MinTimes(1)
+			e.baseApp.SetGfSpDB(db)
+			assert.Equal(t, tt.wantErr, e.checkRecoveredPiece(context.TODO(), task, tt.recovered))
+		})
+	}
+}
+
+func TestExecuteModular_recoverByPrimarySPKeepsAVerifiedPiece(t *testing.T) {
+	e := setup(t)
+	ctrl := gomock.NewController(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().GetBucketMeta(gomock.Any(), gomock.Any(), true).Return(&metadatatypes.VGFInfoBucket{
+		BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)},
+	}, nil, nil)
+	client.EXPECT().SignRecoveryTask(gomock.Any(), gomock.Any()).Return([]byte("mockSig"), nil)
+	client.EXPECT().GetPieceFromECChunks(gomock.Any(), "endpoint", gomock.Any()).Return(io.NopCloser(strings.NewReader("other")), nil)
+	e.baseApp.SetGfSpClient(client)
+	con := consensus.NewMockConsensus(ctrl)
+	con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroupFamily{PrimarySpId: 1}, nil)
+	con.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{{Id: 1, Endpoint: "endpoint"}}, nil)
+	e.baseApp.SetConsensus(con)
+	checksums := [][]byte{hash.GenerateChecksum([]byte("body"))}
+	db := corespdb.NewMockSPDB(ctrl)
+	task := successorRecoveryTask()
+	task.ObjectInfo.Checksums = [][]byte{[]byte("primary"), hash.GenerateIntegrityHash(checksums)}
+	db.EXPECT().GetSealedIntegrity(task.ObjectInfo, int32(0)).Return(&corespdb.IntegrityMeta{PieceChecksumList: checksums}, nil).Times(2)
+	e.baseApp.SetGfSpDB(db)
+	// the store expects no call
+	e.baseApp.SetPieceStore(piecestore.NewMockPieceStore(ctrl))
+
+	assert.Equal(t, ErrRecoveryPieceChecksum, e.recoverByPrimarySP(context.TODO(), task))
 }
 
 func TestExecuteModular_recoverByPrimarySPSuccessorCompletesAgainstSealedChecksums(t *testing.T) {
