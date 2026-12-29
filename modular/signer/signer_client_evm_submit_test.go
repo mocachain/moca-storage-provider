@@ -20,13 +20,13 @@ import (
 )
 
 // MOCA-1284: the first deposit is committed but its response is lost, the
-// next eth_gasPrice differs, so a re-signed transaction at the same nonce
+// next gas estimate differs, so a re-signed transaction at the same nonce
 // misses the tx cache and is rejected with "invalid nonce". The deposit must
 // not then be re-signed at the next nonce.
 func TestDepositEvmAmbiguousSubmitDoesNotResignAtNextNonce(t *testing.T) {
 	const nonce = uint64(7)
 	node := newFakeEvmNode(t, nonce)
-	node.gasPrices = []*big.Int{big.NewInt(1_000_000_000), big.NewInt(1_100_000_000)}
+	node.estimateStep = 10_000
 	node.script = func(send int, _ *ethtypes.Transaction) fakeEvmAction {
 		if send == 1 {
 			return fakeEvmAction{kind: fakeEvmAdmitThenDrop}
@@ -149,7 +149,7 @@ func assertAmbiguousPending(t *testing.T, signClient *MocaChainSignClient, first
 // Scenario 1: admitted, response lost, receipt not yet visible.
 func TestEvmSubmitLostResponseKeepsAmbiguousPending(t *testing.T) {
 	node, signClient := newScenario(t)
-	node.gasPrices = []*big.Int{big.NewInt(1_000_000_000), big.NewInt(1_100_000_000)}
+	node.estimateStep = 10_000
 	node.script = scriptFirst(fakeEvmAction{kind: fakeEvmAdmitThenDrop})
 	node.hideReceipts = true
 
@@ -177,7 +177,7 @@ func TestEvmSubmitCommittedOriginalResolvesByReceipt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, signClient := newScenario(t)
-			node.gasPrices = []*big.Int{big.NewInt(1_000_000_000), big.NewInt(1_100_000_000)}
+			node.estimateStep = 10_000
 			node.disableCache = tc.disableCache
 			node.script = scriptFirst(fakeEvmAction{kind: fakeEvmAdmitThenDrop})
 
@@ -1022,15 +1022,12 @@ func evmSignerMethods() []struct {
 }
 
 // assertRefusedWhileSigning checks that a call refused while signing was estimated
-// once, with one gas price query, and that nothing was sent. The estimate does not
-// depend on the nonce, so signing again cannot change the answer.
+// once and that nothing was sent. The estimate does not depend on the nonce, so signing
+// again cannot change the answer.
 func assertRefusedWhileSigning(t *testing.T, node *fakeEvmNode) {
 	t.Helper()
 	if estimates := len(node.estimateCalls()); estimates != 1 {
 		t.Fatalf("expected one gas estimate, got %d; %s", estimates, node.describe())
-	}
-	if prices := node.gasPriceCallCount(); prices != 1 {
-		t.Fatalf("expected one gas price query, got %d; %s", prices, node.describe())
 	}
 	if _, sends, _ := node.snapshot(); len(sends) != 0 {
 		t.Fatalf("a transaction was sent; %s", node.describe())

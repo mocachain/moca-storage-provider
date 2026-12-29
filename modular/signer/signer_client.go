@@ -26,6 +26,7 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca/v2/precompiles/storage"
 	"github.com/mocachain/moca/v2/precompiles/virtualgroup"
 	"github.com/mocachain/moca/v2/sdk/client"
@@ -45,7 +46,13 @@ var (
 	broadcastCosmosTxFn = (*client.MocaClient).BroadcastTx
 	getNonceOnChainFn   = waitNextBlockAndGetNonce
 	sendEvmTxFn         = func(ctx context.Context, evmClient *ethclient.Client, tx *types.Transaction) error {
-		return evmClient.SendTransaction(ctx, tx)
+		err := evmClient.SendTransaction(ctx, tx)
+		if isEvmPriceRefusal(err) {
+			metrics.ReqCounter.WithLabelValues(signerBaseFeeAboveMax).Inc()
+			log.CtxErrorw(ctx, "the gas price of the chain is above the fee cap of this EVM transaction, the node refuses it until the price falls",
+				"gas_fee_cap", tx.GasFeeCap(), "tx_hash", tx.Hash().Hex(), "error", err)
+		}
+		return err
 	}
 	transactionReceiptFn = func(ctx context.Context, evmClient *ethclient.Client,
 		txHash ethcmn.Hash,
@@ -131,6 +138,27 @@ var evmNotAdmittedReasons = []string{
 	"insufficient funds",
 	"insufficient fee",
 	"intrinsic gas too low",
+}
+
+// evmPriceAboveMaxReasons are the refusals of a transaction whose fee cap is below
+// the base fee or the minimum gas price of the chain.
+var evmPriceAboveMaxReasons = []string{
+	"max fee per gas less than block base fee",
+	"provided fee < minimum global fee",
+}
+
+// signerBaseFeeAboveMax counts the sends that got one of evmPriceAboveMaxReasons.
+const signerBaseFeeAboveMax = "signer_base_fee_above_max"
+
+func isEvmPriceRefusal(err error) bool {
+	return err != nil && containsAnyReason(err.Error(), evmPriceAboveMaxReasons)
+}
+
+// waitsForBaseFee reports whether sendErr refuses tx only for the price of the chain,
+// while a transaction signed now could not offer more. The same bytes are valid again
+// when the price falls.
+func (client *MocaChainSignClient) waitsForBaseFee(tx *types.Transaction, sendErr error) bool {
+	return isEvmPriceRefusal(sendErr) && client.maxEvmGasPrice != nil && tx.GasFeeCapIntCmp(client.maxEvmGasPrice) >= 0
 }
 
 // evmResendTimeout bounds each re-broadcast of identical bytes after an

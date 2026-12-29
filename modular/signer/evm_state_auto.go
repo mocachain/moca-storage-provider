@@ -234,7 +234,7 @@ func (client *MocaChainSignClient) autoDisposePending(ctx context.Context, st *e
 	classified := classifyEvmSendError(ctx, sendErr)
 	reason, event := "", base
 	switch {
-	case chainNonce == pending.Nonce && classified == evmSendRejected:
+	case chainNonce == pending.Nonce && classified == evmSendRejected && !client.waitsForBaseFee(signedTx, sendErr):
 		reason, event.Event = evmReasonDropped, evmAuditAutoBlockedDropped
 	case chainNonce < pending.Nonce && classified == evmSendNonceRejected && isEvmNonceHighError(sendErr.Error()) &&
 		!st.flights.hasNonce(scope, chainNonce): // an open transaction at the chain nonce still closes the gap

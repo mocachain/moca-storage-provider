@@ -15,7 +15,9 @@ import (
 	ethcmn "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
+	dto "github.com/prometheus/client_model/go"
 
+	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca/v2/sdk/client"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -571,6 +573,92 @@ func TestSealsInFlightDroppedAndRefused(t *testing.T) {
 		t.Fatalf("a was signed again at nonce %d", nonce)
 	}
 	env.requireExecuted(2)
+}
+
+// The answers of a node to a fee cap below the base fee and below the minimum gas price.
+const (
+	baseFeeRefusal  = "max fee per gas less than block base fee (10000000000 < 11000000000): insufficient fee"
+	minPriceRefusal = "failed to broadcast transaction: provided fee < minimum global fee (20 < 30). Please increase the priority tip " +
+		"(for EIP-1559 txs) or the gas prices (for access list or legacy txs): insufficient fee"
+)
+
+func baseFeeRefusals(t *testing.T) float64 {
+	t.Helper()
+	var counter dto.Metric
+	if err := metrics.ReqCounter.WithLabelValues(signerBaseFeeAboveMax).Write(&counter); err != nil {
+		t.Fatal(err)
+	}
+	return counter.GetCounter().GetValue()
+}
+
+// The base fee rose above the configured maximum and the node dropped the
+// transactions. They stay open, are sent again unchanged, and execute when the
+// base fee has fallen.
+func TestSealsInFlightWaitForTheBaseFee(t *testing.T) {
+	env := newFlightEnv(t, 8)
+	a, b := env.sealSent("a"), env.sealSent("b")
+	setScript := func(script func(int, *ethtypes.Transaction) fakeEvmAction) {
+		env.node.mu.Lock()
+		defer env.node.mu.Unlock()
+		env.node.script = script
+	}
+	before := baseFeeRefusals(t)
+	setScript(scriptAll(fakeEvmAction{kind: fakeEvmRPCError, code: -32000, message: baseFeeRefusal}))
+	env.dropMempool()
+	env.checkEvery(flightCheck)
+	env.eventually("several checks are refused", func() bool { return baseFeeRefusals(t) >= before+6 })
+	if outcomes := env.store.outcomeRows(); len(outcomes) != 0 || len(env.store.optimisticRows()) != 2 {
+		t.Fatalf("both seals must stay open, got outcomes %+v", outcomes)
+	}
+
+	setScript(nil)
+	env.eventually("both are accepted", func() bool {
+		accepted, _, _ := env.node.snapshot()
+		return len(accepted) == 2
+	})
+	env.mineAll()
+	a.ok()
+	b.ok()
+	env.requireExecuted(2)
+	env.requireNoRows()
+	if n := env.node.distinctSentHashes(); n != 2 {
+		t.Fatalf("only the recorded bytes may be sent, saw %d transactions", n)
+	}
+}
+
+// Only a transaction that offers the configured maximum waits for the base fee.
+func TestWaitsForBaseFee(t *testing.T) {
+	c := &MocaChainSignClient{maxEvmGasPrice: big.NewInt(20)}
+	capped := func(fee int64) *ethtypes.Transaction {
+		return ethtypes.NewTx(&ethtypes.DynamicFeeTx{GasFeeCap: big.NewInt(fee), GasTipCap: new(big.Int)})
+	}
+	refusal := &fakeRPCError{code: -32000, msg: baseFeeRefusal}
+	for name, tc := range map[string]struct {
+		tx   *ethtypes.Transaction
+		err  error
+		want bool
+	}{
+		"base fee":               {capped(20), refusal, true},
+		"minimum gas price":      {capped(20), &fakeRPCError{code: -32000, msg: minPriceRefusal}, true},
+		"the maximum was raised": {capped(19), refusal, false},
+		"legacy, below maximum":  {ethtypes.NewTx(&ethtypes.LegacyTx{GasPrice: big.NewInt(1)}), refusal, false},
+		"no funds":               {capped(20), &fakeRPCError{code: -32000, msg: "insufficient funds"}, false},
+		"accepted":               {capped(20), nil, false},
+	} {
+		if got := c.waitsForBaseFee(tc.tx, tc.err); got != tc.want {
+			t.Errorf("%s: got %t, want %t", name, got, tc.want)
+		}
+	}
+}
+
+// A refusal for the price proves that the node did not admit the transaction.
+func TestPriceRefusalIsNotAmbiguous(t *testing.T) {
+	for _, msg := range []string{baseFeeRefusal, minPriceRefusal} {
+		err := &fakeRPCError{code: -32000, msg: msg}
+		if !isEvmPriceRefusal(err) || classifyEvmSendError(context.Background(), err) != evmSendRejected {
+			t.Errorf("not a refusal for the price: %s", msg)
+		}
+	}
 }
 
 // A nonce gap that an open transaction still closes blocks nothing.

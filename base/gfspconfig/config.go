@@ -170,7 +170,7 @@ type ChainConfig struct {
 	ChainID                              string   `comment:"required"`
 	ChainAddress                         []string `comment:"required"`
 	RpcAddress                           []string `comment:"required"`
-	MaxEvmGasPriceWei                    uint64   `comment:"optional; maximum EVM gas price in wei"`
+	MaxEvmGasPriceWei                    uint64   `comment:"optional; the most an EVM transaction pays for a unit of gas, in wei, 0 means 20 gwei"`
 	EvmGasMarginPercent                  uint64   `comment:"optional; percent added to each EVM transaction's gas estimate, at most 100, default 25"`
 	EvmReceiptPollIntervalMs             uint64   `comment:"optional; milliseconds between two queries for the receipt of a sent EVM transaction, at most 10000, default 300"`
 	EvmSealsInFlight                     uint64   `comment:"optional; how many seals may wait for their receipts at a time, at most 64, 1 sends a seal only after the receipt of the one before, default 8"`

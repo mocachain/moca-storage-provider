@@ -20,9 +20,9 @@ CometBFT RPC (`[Chain] ChainAddress`), the Cosmos transaction that carried the h
 |---|---|---|
 | C > N, and the transaction is in a block with a non-zero code (for example a node that aborts the execution records only the Cosmos result, with no EVM receipt) | deletes the pending row: the transaction failed and left no state (V1), so the operation may be signed again | `auto_resolved_failed` |
 | C > N, and no transaction carries the hash | turns the row into `blocked_unknown(receipt_missing)` | `auto_blocked_receipt_missing` |
-| C = N, P = C (nothing of this sender in the mempool), and the node refuses the re-sent bytes for a reason other than the nonce (insufficient funds or fee, failed validation) | turns the row into `blocked_unknown(dropped)` | `auto_blocked_dropped` |
+| C = N, P = C (nothing of this sender in the mempool), and the node refuses the re-sent bytes for a reason other than the nonce (insufficient funds, failed validation, or a fee cap below both the base fee and `[Chain] MaxEvmGasPriceWei`) | turns the row into `blocked_unknown(dropped)` | `auto_blocked_dropped` |
 | C < N, P = C, the node refuses the re-sent bytes as nonce too high, and the signer has no open transaction at nonce C | turns the row into `blocked_unknown(nonce_gap)`, as `--accept-gap` does | `auto_blocked_nonce_gap` |
-| anything else: our transaction waits in the mempool, the original was included without a failure code, an RPC fails or serves another chain, the index is disabled | keeps re-sending the identical bytes; the scope stays blocked | none |
+| anything else: our transaction waits in the mempool, the base fee is above `[Chain] MaxEvmGasPriceWei`, the original was included without a failure code, an RPC fails or serves another chain, the index is disabled | keeps re-sending the identical bytes; the scope stays blocked | none |
 
 The seal account can have several `optimistic` rows instead of a pending one
 ([Seals in flight](modules/signer.md#seals-in-flight)). When it stops sending, the signer

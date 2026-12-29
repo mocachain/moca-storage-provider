@@ -79,6 +79,23 @@ Before signing, the signer asks the node to estimate the exact call
 - The margin is cheap: the fee market charges the larger of the gas used and half the gas
   limit, so a margin up to 100% is not charged.
 
+### Gas price
+
+EVM transactions are sent as EIP-1559 transactions with `[Chain] MaxEvmGasPriceWei` (default
+20000000000, which is 20 gwei) as the most they pay for a unit of gas, and without a tip. The
+chain charges the base fee of the block, so a higher maximum costs nothing while the base fee
+is low.
+
+- A transaction that waits for its block stays valid while the base fee rises, up to the maximum.
+- The account needs a balance of at least `MaxEvmGasPriceWei` times the gas limit of the
+  transaction, although less is charged: 0.011 MOCA for a seal with a gas limit of 550,000.
+- While the base fee is above the maximum the node refuses the transactions. Requests fail,
+  transactions that are recorded already stay open and are sent again, and the signer goes on
+  when the base fee has fallen. Each refused send logs an error with the fee cap of the transaction
+  and raises the counter `request_qps{request_qps="signer_base_fee_above_max"}`. Set an alert on it.
+- A raised maximum counts after a restart. Open transactions with the old maximum are then given
+  up as `blocked_unknown(dropped)` if the node still refuses them, and later transactions go on.
+
 ### Waiting for the block
 
 An account sends its next transaction when the one before it is in a block, except for seals
