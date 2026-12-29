@@ -2,7 +2,6 @@ package blocksyncer
 
 import (
 	"context"
-	"fmt"
 	"slices"
 
 	"github.com/forbole/juno/v4/models"
@@ -14,8 +13,8 @@ import (
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 )
 
-// syncFolderRows syncs the file and folder rows once with the objects: it adds the rows that the
-// objects need and deletes the empty folders.
+// syncFolderRows syncs the file and folder rows once with the objects: each object has one row, each
+// folder on its path has one, and there are no others.
 func (b *BlockSyncerModular) syncFolderRows(ctx context.Context) error {
 	database := db.Cast(b.parserCtx.Database)
 	record, err := database.GetDataMigrationRecord(ctx, bsdb.ProcessKeySyncFolderRows)
@@ -35,8 +34,11 @@ func (b *BlockSyncerModular) syncFolderRows(ctx context.Context) error {
 	log.Info("start to sync the folder rows")
 	tree := prefixtree.NewModule(database)
 	for shard := range ObjectsNumberOfShards {
+		if err := database.DeleteFilesWithoutObject(ctx, shard); err != nil {
+			return err
+		}
 		var objects []*models.Object
-		err := database.Db.WithContext(ctx).Table(fmt.Sprintf("%s_%02d", bsdb.ObjectTableName, shard)).
+		err := database.Db.WithContext(ctx).Table(bsdb.GetObjectsTableNameByShardNumber(shard)).
 			Select("id", "bucket_name", "object_name", "object_id").Where("removed = false").
 			FindInBatches(&objects, 1000, func(*gorm.DB, int) error {
 				var statements db.SQLStatements
@@ -49,18 +51,10 @@ func (b *BlockSyncerModular) syncFolderRows(ctx context.Context) error {
 			return err
 		}
 
-		// a folder comes after the folders in it, whose names are longer
-		var folders []*bsdb.SlashPrefixTreeNode
-		err = database.Db.WithContext(ctx).Table(bsdb.GetPrefixesTableNameByShardNumber(shard)).
-			Where("is_folder = true").Order("CHAR_LENGTH(full_name) DESC").Find(&folders).Error
-		if err != nil {
+		if err := database.DeleteRepeatedNodes(ctx, shard); err != nil {
 			return err
 		}
-		var statements db.SQLStatements
-		for _, folder := range folders {
-			statements.Add(database.DeletePrefixTreeNode(ctx, folder))
-		}
-		if err := exec(statements); err != nil {
+		if err := database.DeleteEmptyFolders(ctx, shard); err != nil {
 			return err
 		}
 	}

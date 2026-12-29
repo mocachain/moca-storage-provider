@@ -2,10 +2,12 @@ package blocksyncer
 
 import (
 	"context"
+	"math/big"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/cosmos/gogoproto/proto"
+	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/parser"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/require"
@@ -133,14 +135,31 @@ func TestSyncFolderRows(t *testing.T) {
 	// rows that differ from the objects
 	table := index.db.Db.Table(bsdb.GetPrefixesTableName("bucket")).Session(&gorm.Session{})
 	require.NoError(t, table.Where("path_name IN ('a/', '/')").Delete(&bsdb.SlashPrefixTreeNode{}).Error)
+	object := func(id int64) common.Hash { return common.BigToHash(big.NewInt(id)) }
 	require.NoError(t, table.Create([]*bsdb.SlashPrefixTreeNode{
+		// empty folders
 		{BucketName: "bucket", IsFolder: true, PathName: "/", FullName: "c/", Name: "c/"},
 		{BucketName: "bucket", IsFolder: true, PathName: "c/", FullName: "c/d/", Name: "d/"},
+		{BucketName: "bucket", IsFolder: true, PathName: "c/d/", FullName: "c/d/e/", Name: "e/"},
+		// two rows of one name
+		{BucketName: "bucket", IsFolder: true, PathName: "/", FullName: "a/", Name: "a/"},
+		{BucketName: "bucket", IsFolder: true, PathName: "/", FullName: "a/", Name: "a/"},
+		{BucketName: "bucket", IsObject: true, PathName: "a/b/", FullName: "a/b/x", Name: "x", ObjectID: object(1), ObjectName: "a/b/x"},
+		// files of an object that is deleted or not in the index
+		{BucketName: "bucket", IsObject: true, PathName: "c/", FullName: "c/z", Name: "z", ObjectID: object(4), ObjectName: "c/z"},
+		{BucketName: "bucket", IsObject: true, PathName: "a/", FullName: "a/y", Name: "y", ObjectID: object(5), ObjectName: "a/y"},
 	}).Error)
 
 	syncer := &BlockSyncerModular{parserCtx: &parser.Context{Database: index.DB}}
 	require.NoError(t, syncer.syncFolderRows(context.Background()))
 	require.ElementsMatch(t, want, index.folderRows(t, "bucket"))
+	var files []bsdb.SlashPrefixTreeNode
+	require.NoError(t, table.Where("full_name = 'a/y' AND is_object").Find(&files).Error)
+	ids := map[string]common.Hash{}
+	for _, file := range files {
+		ids[file.FullName] = file.ObjectID
+	}
+	require.Equal(t, map[string]common.Hash{"a/y": object(2), "A/y": object(3)}, ids)
 
 	require.NoError(t, table.Where("full_name = 'a/y'").Delete(&bsdb.SlashPrefixTreeNode{}).Error)
 	require.NoError(t, syncer.syncFolderRows(context.Background()))

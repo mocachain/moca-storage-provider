@@ -31,3 +31,34 @@ func (db *DB) DeletePrefixTreeNode(ctx context.Context, node *bsdb.SlashPrefixTr
 	}
 	return fmt.Sprintf(sql, bsdb.GetPrefixesTableName(node.BucketName)), vars
 }
+
+// DeleteFilesWithoutObject deletes the file rows of a shard whose object is not in the index.
+func (db *DB) DeleteFilesWithoutObject(ctx context.Context, shard int) error {
+	sql := `DELETE file FROM %s AS file LEFT JOIN %s AS object ON object.object_id = file.object_id AND NOT object.removed
+		WHERE file.is_object AND object.object_id IS NULL`
+	return db.Db.WithContext(ctx).Exec(fmt.Sprintf(sql, bsdb.GetPrefixesTableNameByShardNumber(shard), bsdb.GetObjectsTableNameByShardNumber(shard))).Error
+}
+
+// DeleteRepeatedNodes keeps one row of each file and folder of a shard, the first one.
+func (db *DB) DeleteRepeatedNodes(ctx context.Context, shard int) error {
+	sql := `DELETE node FROM %[1]s AS node LEFT JOIN
+		(SELECT MIN(id) AS id FROM %[1]s GROUP BY bucket_name, CAST(full_name AS BINARY), is_object) AS first ON first.id = node.id
+		WHERE first.id IS NULL`
+	return db.Db.WithContext(ctx).Exec(fmt.Sprintf(sql, bsdb.GetPrefixesTableNameByShardNumber(shard))).Error
+}
+
+// DeleteEmptyFolders deletes the folders of a shard in which nothing is left. Each run deletes the innermost
+// ones, until there are none.
+func (db *DB) DeleteEmptyFolders(ctx context.Context, shard int) error {
+	// the folder "/" is listed in the root, which is its own path
+	sql := `DELETE folder FROM %[1]s AS folder LEFT JOIN %[1]s AS content FORCE INDEX (idx_bucket_path)
+		ON content.bucket_name = folder.bucket_name AND content.path_name = folder.full_name
+		AND CAST(content.path_name AS BINARY) = CAST(folder.full_name AS BINARY) AND (content.is_object OR content.full_name <> '/')
+		WHERE folder.is_folder AND content.id IS NULL`
+	for {
+		res := db.Db.WithContext(ctx).Exec(fmt.Sprintf(sql, bsdb.GetPrefixesTableNameByShardNumber(shard)))
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+	}
+}
