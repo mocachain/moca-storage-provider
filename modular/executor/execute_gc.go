@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
@@ -661,6 +663,14 @@ func (e *ExecuteModular) gcStaleVersionObjectFromShadowIntegrityMeta(ctx context
 
 	switch {
 	case task.GetVersion() < objectInfo.Version:
+		isStale, staleErr := e.isStaleVersion(task)
+		if staleErr != nil {
+			log.CtxErrorw(ctx, "failed to look for the version of the task", "task_info", task.Info(), "error", staleErr)
+			return staleErr
+		}
+		if !isStale {
+			return nil
+		}
 		return e.gcStaleVersion(ctx, task)
 	case task.GetVersion() > objectInfo.Version:
 		// user cancels the update
@@ -672,6 +682,26 @@ func (e *ExecuteModular) gcStaleVersionObjectFromShadowIntegrityMeta(ctx context
 		// the pieces of the version before are deleted by the task of the old version
 		return e.baseApp.GfSpDB().PromoteShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex(), task.GetVersion())
 	}
+}
+
+// isStaleVersion returns whether the pieces of the version of the task, which is before the sealed one, can be deleted.
+// That is so for an update that was not sealed on this SP, which still has its shadow integrity meta, and for an old
+// version whose keep time was over when the task was created: the task is newer than the record of the old version then.
+// The task of a shadow integrity meta might run after its version was sealed and replaced. The old version gets a task
+// of its own.
+func (e *ExecuteModular) isStaleVersion(task coretask.GCStaleVersionObjectTask) (bool, error) {
+	shadow, err := e.baseApp.GfSpDB().GetShadowObjectIntegrity(task.GetObjectId(), task.GetRedundancyIndex())
+	if err == nil && shadow.Version == task.GetVersion() {
+		return true, nil
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, err
+	}
+	oldVersion, err := e.baseApp.GfSpDB().GetOldVersion(task.GetObjectId(), task.GetRedundancyIndex(), task.GetVersion())
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil && oldVersion.ReplacedAt < task.GetCreateTime(), err
 }
 
 // gcStaleVersion deletes the pieces of the version of the task, and what the SP recorded of that version: its

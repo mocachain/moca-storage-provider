@@ -113,7 +113,7 @@ func oldVersionTestRecords(t *testing.T, store *SpDBImpl) []corespdb.OldVersion 
 	records := make([]corespdb.OldVersion, len(oldVersions))
 	for i, oldVersion := range oldVersions {
 		records[i] = *oldVersion
-		records[i].ID = 0
+		records[i].ID, records[i].ReplacedAt = 0, 0
 	}
 	return records
 }
@@ -196,7 +196,12 @@ func TestOldVersionSurvivesRestart(t *testing.T) {
 	oldVersions, err = store.ListOldVersion(0, replacedAt, 10)
 	require.NoError(t, err)
 	require.Len(t, oldVersions, 1)
-	require.Equal(t, corespdb.OldVersion{ID: oldVersions[0].ID, ObjectID: oldVersionTestObjectID, RedundancyIndex: -1, Version: 0, PieceCount: 3}, *oldVersions[0])
+	require.Equal(t, corespdb.OldVersion{ID: oldVersions[0].ID, ObjectID: oldVersionTestObjectID, RedundancyIndex: -1, Version: 0, PieceCount: 3, ReplacedAt: replacedAt}, *oldVersions[0])
+	oldVersion, err := store.GetOldVersion(oldVersionTestObjectID, -1, 0)
+	require.NoError(t, err)
+	require.Equal(t, oldVersions[0], oldVersion)
+	_, err = store.GetOldVersion(oldVersionTestObjectID, -1, 1)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
 
 // Each update that is sealed leaves one old version. They are listed in the order in which they were replaced, a

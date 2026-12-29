@@ -136,6 +136,8 @@ type SignatureDB interface {
 	// ListOldVersion lists the old versions that follow the id and were replaced at the time or earlier, in the
 	// order of their ids and up to the limit.
 	ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error)
+	// GetOldVersion gets the record of an old version.
+	GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error)
 	// DeleteOldVersion deletes the record of an old version.
 	DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error
 

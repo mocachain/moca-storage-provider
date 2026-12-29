@@ -81,6 +81,7 @@ type OldVersion struct {
 	RedundancyIndex int32
 	Version         int64
 	PieceCount      uint32
+	ReplacedAt      int64
 }
 
 // ReadRecord defines a read request record, will decrease the bucket read quota.

@@ -14,15 +14,30 @@ func (s *SpDBImpl) ListOldVersion(afterID uint64, replacedAt int64, limit int) (
 	}
 	oldVersions := make([]*corespdb.OldVersion, len(rows))
 	for i, row := range rows {
-		oldVersions[i] = &corespdb.OldVersion{
-			ID:              row.ID,
-			ObjectID:        row.ObjectID,
-			RedundancyIndex: row.RedundancyIndex,
-			Version:         row.Version,
-			PieceCount:      row.PieceCount,
-		}
+		oldVersions[i] = row.toOldVersion()
 	}
 	return oldVersions, nil
+}
+
+// GetOldVersion gets the record of an old version.
+func (s *SpDBImpl) GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*corespdb.OldVersion, error) {
+	row := &OldVersionTable{}
+	err := s.db.Where("object_id = ? and redundancy_index = ? and version = ?", objectID, redundancyIndex, version).Take(row).Error
+	if err != nil {
+		return nil, err
+	}
+	return row.toOldVersion(), nil
+}
+
+func (row *OldVersionTable) toOldVersion() *corespdb.OldVersion {
+	return &corespdb.OldVersion{
+		ID:              row.ID,
+		ObjectID:        row.ObjectID,
+		RedundancyIndex: row.RedundancyIndex,
+		Version:         row.Version,
+		PieceCount:      row.PieceCount,
+		ReplacedAt:      row.ReplacedAt,
+	}
 }
 
 // DeleteOldVersion deletes the record of an old version.

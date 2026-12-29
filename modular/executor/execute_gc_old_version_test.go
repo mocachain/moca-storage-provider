@@ -132,12 +132,13 @@ func (o *oldVersionTest) upload(redundancyIndex int32, version int64, segments i
 	}))
 }
 
-// gc runs the gc stale version object task that the manager pushes for a shadow integrity meta.
-func (o *oldVersionTest) gc(meta *corespdb.ShadowIntegrityMeta) {
+// gc runs the gc stale version object task that the manager pushes at the given time for a shadow integrity meta.
+func (o *oldVersionTest) gc(meta *corespdb.ShadowIntegrityMeta, createTime time.Time) {
 	o.t.Helper()
 	task := &gfsptask.GfSpGCStaleVersionObjectTask{}
 	task.InitGCStaleVersionObjectTask(0, meta.ObjectID, meta.RedundancyIndex, meta.IntegrityChecksum, meta.PieceChecksumList,
 		meta.Version, meta.ObjectSize, 0)
+	task.SetCreateTime(createTime.Unix())
 	require.NoError(o.t, o.e.gcStaleVersionObjectFromShadowIntegrityMeta(context.Background(), task))
 }
 
@@ -146,7 +147,7 @@ func (o *oldVersionTest) gcShadow(redundancyIndex int32) {
 	o.t.Helper()
 	shadow, err := o.db.GetShadowObjectIntegrity(oldVersionTestObjectID, redundancyIndex)
 	require.NoError(o.t, err)
-	o.gc(shadow)
+	o.gc(shadow, time.Now())
 }
 
 // seal seals the update of the object to the version, and runs the gc stale version object tasks that the manager
@@ -185,7 +186,8 @@ func (o *oldVersionTest) requireIntegrity(redundancyIndex int32, version int64, 
 // now: those of the old versions whose keep time is over by then. It returns how many these are.
 func (o *oldVersionTest) gcOldVersions(passed time.Duration) int {
 	o.t.Helper()
-	replacedAt := time.Now().Add(passed).Unix() - int64(manager.DefaultGCStaleVersionKeepTime)
+	now := time.Now().Add(passed)
+	replacedAt := now.Unix() - int64(manager.DefaultGCStaleVersionKeepTime)
 	oldVersions, err := o.db.ListOldVersion(0, replacedAt, 100)
 	require.NoError(o.t, err)
 	for _, oldVersion := range oldVersions {
@@ -194,7 +196,7 @@ func (o *oldVersionTest) gcOldVersions(passed time.Duration) int {
 			RedundancyIndex:   oldVersion.RedundancyIndex,
 			PieceChecksumList: make([][]byte, oldVersion.PieceCount),
 			Version:           oldVersion.Version,
-		})
+		}, now)
 	}
 	return len(oldVersions)
 }
@@ -275,6 +277,44 @@ func TestGCStaleVersionDeletesOldVersionsOfSeveralUpdates(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(4), shadow.Version)
 	require.Zero(t, o.gcOldVersions(24*time.Hour))
+}
+
+// The task of a shadow integrity meta waits in the queue until its version is sealed and the next update replaces it. The
+// version is an old version then: its pieces stay for the keep time.
+func TestGCStaleVersionTaskRunsAfterTheNextUpdate(t *testing.T) {
+	const primary = corepiecestore.PrimarySPRedundancyIndex
+	o := newOldVersionTest(t)
+	o.upload(primary, 0, 3)
+	o.upload(primary, 1, 2)
+	queued, err := o.db.GetShadowObjectIntegrity(oldVersionTestObjectID, primary)
+	require.NoError(t, err)
+	queuedAt := time.Now()
+	o.seal(1, primary)
+	o.upload(primary, 2, 1)
+	o.seal(2, primary)
+
+	o.gc(queued, queuedAt)
+
+	require.Equal(t, 2, o.stored(primary, 1, 2))
+	o.requireIntegrity(primary, 2, 1)
+	require.Equal(t, 2, o.gcOldVersions(time.Duration(manager.DefaultGCStaleVersionKeepTime)*time.Second))
+	require.Zero(t, o.stored(primary, 0, 3))
+	require.Zero(t, o.stored(primary, 1, 2))
+	require.Equal(t, 1, o.stored(primary, 2, 1))
+}
+
+// The pieces of an update that this SP did not seal are deleted at once when a later version is sealed.
+func TestGCStaleVersionDeletesUnsealedUpdateAtOnce(t *testing.T) {
+	o := newOldVersionTest(t)
+	o.upload(2, 0, 3)
+	o.upload(2, 1, 2)
+	o.object.Version, o.object.IsUpdating = 2, false
+
+	o.gcShadow(2)
+
+	require.Zero(t, o.stored(2, 1, 2))
+	_, err := o.db.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
 
 // The pieces of an update that is cancelled are deleted at once, and the sealed version stays.

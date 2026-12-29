@@ -601,6 +601,21 @@ func (mr *MockSPDBMockRecorder) GetObjectReadRecord(objectID, timeRange any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectReadRecord", reflect.TypeOf((*MockSPDB)(nil).GetObjectReadRecord), objectID, timeRange)
 }
 
+// GetOldVersion mocks base method.
+func (m *MockSPDB) GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetOldVersion indicates an expected call of GetOldVersion.
+func (mr *MockSPDBMockRecorder) GetOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOldVersion", reflect.TypeOf((*MockSPDB)(nil).GetOldVersion), objectID, redundancyIndex, version)
+}
+
 // GetOwnSpInfo mocks base method.
 func (m *MockSPDB) GetOwnSpInfo() (*types0.StorageProvider, error) {
 	m.ctrl.T.Helper()
@@ -2200,6 +2215,21 @@ func (m *MockSignatureDB) GetObjectIntegrity(objectID uint64, redundancyIndex in
 func (mr *MockSignatureDBMockRecorder) GetObjectIntegrity(objectID, redundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetObjectIntegrity), objectID, redundancyIndex)
+}
+
+// GetOldVersion mocks base method.
+func (m *MockSignatureDB) GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetOldVersion indicates an expected call of GetOldVersion.
+func (mr *MockSignatureDBMockRecorder) GetOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).GetOldVersion), objectID, redundancyIndex, version)
 }
 
 // GetPendingIntegrity mocks base method.
