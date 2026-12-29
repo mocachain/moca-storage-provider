@@ -472,13 +472,13 @@ func TestManageModular_ChecksumsOfAnUpdateFollowTheSeal(t *testing.T) {
 	cases := []struct {
 		name            string
 		redundancyIndex int32
-		report          func(m *ManageModular) error
+		report          func(ctx context.Context, m *ManageModular) error
 	}{
-		{"primary, seal object task", piecestore.PrimarySPRedundancyIndex, func(m *ManageModular) error {
-			return m.HandleSealObjectTask(context.Background(), &gfsptask.GfSpSealObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}})
+		{"primary, seal object task", piecestore.PrimarySPRedundancyIndex, func(ctx context.Context, m *ManageModular) error {
+			return m.HandleSealObjectTask(ctx, &gfsptask.GfSpSealObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}})
 		}},
-		{"secondary, receive piece task", 3, func(m *ManageModular) error {
-			return m.HandleReceivePieceTask(context.Background(), &gfsptask.GfSpReceivePieceTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}, RedundancyIdx: 3, Sealed: true})
+		{"secondary, receive piece task", 3, func(ctx context.Context, m *ManageModular) error {
+			return m.HandleReceivePieceTask(ctx, &gfsptask.GfSpReceivePieceTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &types0.Params{}, RedundancyIdx: 3, Sealed: true})
 		}},
 	}
 	for _, tc := range cases {
@@ -493,11 +493,61 @@ func TestManageModular_ChecksumsOfAnUpdateFollowTheSeal(t *testing.T) {
 			db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil).AnyTimes()
 			db.EXPECT().DeleteUploadProgress(gomock.Any()).Return(nil).AnyTimes()
 			db.EXPECT().GetShadowObjectIntegrity(uint64(1), tc.redundancyIndex).
-				Return(&spdb.ShadowIntegrityMeta{ObjectID: 1, RedundancyIndex: tc.redundancyIndex, Version: 2}, nil).AnyTimes()
+				Return(&spdb.ShadowIntegrityMeta{ObjectID: 1, RedundancyIndex: tc.redundancyIndex, Version: 2}, nil)
+			chain := consensus.NewMockConsensus(gomock.NewController(t))
+			m.baseApp.SetConsensus(chain)
+			chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").DoAndReturn(func(ctx context.Context, _ string) (*types0.ObjectInfo, error) {
+				return &types0.ObjectInfo{Version: 2}, ctx.Err()
+			})
+			promoted := make(chan struct{})
+			db.EXPECT().PromoteShadowObjectIntegrity(uint64(1), tc.redundancyIndex, int64(2)).
+				DoAndReturn(func(uint64, int32, int64) error { close(promoted); return nil })
 
-			assert.NoError(t, tc.report(m))
-			assert.Eventually(t, func() bool { return m.gcStaleVersionObjectQueue.Len() == 1 }, time.Second, 10*time.Millisecond,
-				"no gc stale version object task for the shadow integrity meta")
+			// the request ends before the query
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			assert.NoError(t, tc.report(ctx, m))
+			select {
+			case <-promoted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the shadow integrity meta did not become the one of the object")
+			}
+			assert.Equal(t, 0, m.gcStaleVersionObjectQueue.Len())
+		})
+	}
+}
+
+func TestManageModular_ShadowIntegrityMetaAfterSeal(t *testing.T) {
+	const redundancyIndex = int32(3)
+	shadow := &spdb.ShadowIntegrityMeta{ObjectID: 1, RedundancyIndex: redundancyIndex, Version: 2}
+	cases := []struct {
+		name            string
+		chain           *types0.ObjectInfo
+		err             error
+		promotes, tasks int
+	}{
+		{"version of the chain", &types0.ObjectInfo{Version: 2}, nil, 1, 0},
+		{"version of the chain, next update runs", &types0.ObjectInfo{Version: 2, IsUpdating: true}, nil, 1, 0},
+		{"earlier version", &types0.ObjectInfo{Version: 3}, nil, 0, 1},
+		{"later version, no update runs", &types0.ObjectInfo{Version: 1}, nil, 0, 0},
+		{"later version, update runs", &types0.ObjectInfo{Version: 1, IsUpdating: true}, nil, 0, 0},
+		{"no answer of the chain", nil, errors.New("timeout"), 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setup(t)
+			m.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+			ctrl := gomock.NewController(t)
+			db, chain := spdb.NewMockSPDB(ctrl), consensus.NewMockConsensus(ctrl)
+			m.baseApp.SetGfSpDB(db)
+			m.baseApp.SetConsensus(chain)
+			db.EXPECT().GetShadowObjectIntegrity(uint64(1), redundancyIndex).Return(shadow, nil)
+			chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(tc.chain, tc.err)
+			db.EXPECT().PromoteShadowObjectIntegrity(uint64(1), redundancyIndex, int64(2)).Return(nil).Times(tc.promotes)
+
+			m.gcStaleVersionAfterSeal(context.Background(), &types0.ObjectInfo{Id: sdkmath.NewUint(1), IsUpdating: true}, redundancyIndex)
+
+			assert.Equal(t, tc.tasks, m.gcStaleVersionObjectQueue.Len())
 		})
 	}
 }

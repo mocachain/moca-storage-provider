@@ -503,7 +503,7 @@ func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.Seal
 		m.sealQueue.PopByKey(task.Key())
 		task.AppendLog(fmt.Sprintf("manager-handle-succeed-seal-task-retry:%d", task.GetRetry()))
 		_ = m.baseApp.GfSpDB().InsertPutEvent(task)
-		m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
+		go m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 		if err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
 			ObjectID:  task.GetObjectInfo().Id.Uint64(),
 			TaskState: types.TaskState_TASK_STATE_SEAL_OBJECT_DONE,
@@ -518,8 +518,10 @@ func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.Seal
 	return nil
 }
 
-// gcStaleVersionAfterSeal pushes the gc stale version object task of the shadow integrity meta that the SP stores
-// for the redundancy index of an updated object.
+// gcStaleVersionAfterSeal compares the shadow integrity meta that the SP stores for the redundancy index of an updated
+// object with the version on the chain. The one of the version on the chain becomes the integrity meta of the object, and
+// an earlier one is pushed as a gc stale version object task. A later one stays: the update is canceled, or the chain
+// node is behind.
 func (m *ManageModular) gcStaleVersionAfterSeal(ctx context.Context, objectInfo *storagetypes.ObjectInfo, redundancyIndex int32) {
 	if !objectInfo.GetIsUpdating() {
 		return
@@ -529,8 +531,22 @@ func (m *ManageModular) gcStaleVersionAfterSeal(ctx context.Context, objectInfo 
 		log.CtxDebugw(ctx, "get object integrity meta", "object_id", objectInfo.Id, "error", err)
 		return
 	}
-	err = m.pushGCStaleVersionObjectTask(shadowIntegrityMeta)
-	log.CtxDebugw(ctx, "push gc stale version object task to queue", "object_id", objectInfo.Id, "error", err)
+	// the request of the task might be done already
+	ctx = context.WithoutCancel(ctx)
+	chainObject, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, objectInfo.Id.String())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query object info", "object_id", objectInfo.Id, "error", err)
+		return
+	}
+	switch version := shadowIntegrityMeta.Version; {
+	case version == chainObject.GetVersion():
+		err = m.baseApp.GfSpDB().PromoteShadowObjectIntegrity(shadowIntegrityMeta.ObjectID, redundancyIndex, version)
+	case version < chainObject.GetVersion():
+		err = m.pushGCStaleVersionObjectTask(shadowIntegrityMeta)
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to handle shadow integrity meta after seal", "object_id", objectInfo.Id, "error", err)
+	}
 }
 
 func (m *ManageModular) pushGCStaleVersionObjectTask(meta *spdb.ShadowIntegrityMeta) error {
