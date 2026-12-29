@@ -250,17 +250,44 @@ func (s *SPExitScheduler) ListSPExitPlan() (*gfspserver.GfSpQuerySpExitResponse,
 	return res, nil
 }
 
-// AddSwapOutToTaskRunner is used to swap out to task runner from src sp.
-func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgSwapOut) error {
+// getOpenSwapOut returns the swap out with this key that srcSP has sent to the chain for this sp and that is neither
+// completed nor cancelled, built from the events in the index of this sp.
+func (s *SPExitScheduler) getOpenSwapOut(srcSP *sptypes.StorageProvider, key string) (*virtualgrouptypes.MsgSwapOut, error) {
+	events, err := s.manager.baseApp.GfSpClient().ListSwapOutEventsUntilLatest(context.Background(), srcSP.GetId())
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range events {
+		swapOut := &virtualgrouptypes.MsgSwapOut{
+			StorageProvider:            srcSP.GetOperatorAddress(),
+			GlobalVirtualGroupFamilyId: e.GetEvents().GetGlobalVirtualGroupFamilyId(),
+			GlobalVirtualGroupIds:      e.GetEvents().GetGlobalVirtualGroupIds(),
+			SuccessorSpId:              e.GetEvents().GetSuccessorSpId(),
+		}
+		if swapOut.SuccessorSpId == s.selfSP.GetId() && makeSwapOutKey(swapOut) == key &&
+			e.GetCompleteEvents() == nil && e.GetCancelEvents() == nil {
+			return swapOut, nil
+		}
+	}
+	return nil, fmt.Errorf("the index has no open swap out %s from sp %d to this sp", key, srcSP.GetId())
+}
+
+// AddSwapOutToTaskRunner adds the swap out that src sp gives notice of to the task runner, as the index of this sp has it.
+func (s *SPExitScheduler) AddSwapOutToTaskRunner(notice *virtualgrouptypes.MsgSwapOut) error {
 	var (
 		err             error
 		srcSP           *sptypes.StorageProvider
+		swapOut         *virtualgrouptypes.MsgSwapOut
 		swapOutFamilyID uint32
 		gvgList         []*virtualgrouptypes.GlobalVirtualGroup
 		txHash          string
 	)
-	if srcSP, err = s.manager.baseApp.Consensus().QuerySP(context.Background(), swapOut.GetStorageProvider()); err != nil {
+	if srcSP, err = s.manager.baseApp.Consensus().QuerySP(context.Background(), notice.GetStorageProvider()); err != nil {
 		log.Errorw("failed to add swap out to task runner", "error", err)
+		return err
+	}
+	if swapOut, err = s.getOpenSwapOut(srcSP, makeSwapOutKey(notice)); err != nil {
+		log.Errorw("failed to find the swap out of a notice", "swap_out", notice, "error", err)
 		return err
 	}
 	swapOutFamilyID = swapOut.GetGlobalVirtualGroupFamilyId()

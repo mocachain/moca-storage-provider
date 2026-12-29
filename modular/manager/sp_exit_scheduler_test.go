@@ -458,6 +458,9 @@ func TestSPExitSchedulerCountsGVGsThatFinishEarly(t *testing.T) {
 				return finish(gvgs[0].GetId())
 			}).Times(len(gvgs) + failedInserts)
 			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
+			client.EXPECT().ListSwapOutEventsUntilLatest(gomock.Any(), uint32(2)).Return([]*metadatatypes.ListSwapOutEvents{{
+				Events: &virtualgrouptypes.EventSwapOut{StorageProviderId: 2, GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1},
+			}}, nil).AnyTimes()
 
 			if failedInserts > 0 {
 				require.ErrorIs(t, scheduler.AddSwapOutToTaskRunner(swapOut), insertErr)
@@ -517,6 +520,71 @@ func TestGetSwapOutApprovalAndSendTxSendsOwnMessage(t *testing.T) {
 		&virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{18}, SuccessorSpId: 2})
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// The successor takes over what its index says that the exiting sp swaps out to it, whatever else the notice contains.
+func TestAddSwapOutToTaskRunnerUsesIndex(t *testing.T) {
+	const family, srcID, selfID = uint32(7), uint32(1), uint32(2)
+	gvg := &virtualgrouptypes.GlobalVirtualGroup{Id: 18, FamilyId: family, PrimarySpId: srcID, SecondarySpIds: []uint32{3, 4}}
+	event := func(successor uint32) *metadatatypes.ListSwapOutEvents {
+		return &metadatatypes.ListSwapOutEvents{Events: &virtualgrouptypes.EventSwapOut{
+			StorageProviderId: srcID, GlobalVirtualGroupFamilyId: family, SuccessorSpId: successor,
+		}}
+	}
+	completed, cancelled := event(selfID), event(selfID)
+	completed.CompleteEvents = &virtualgrouptypes.EventCompleteSwapOut{GlobalVirtualGroupFamilyId: family}
+	cancelled.CancelEvents = &virtualgrouptypes.EventCancelSwapOut{GlobalVirtualGroupFamilyId: family}
+
+	for _, tc := range []struct {
+		name   string
+		events []*metadatatypes.ListSwapOutEvents
+		err    error
+		added  bool
+	}{
+		{name: "open", events: []*metadatatypes.ListSwapOutEvents{event(selfID)}, added: true},
+		{name: "not in the index yet"},
+		{name: "to another sp", events: []*metadatatypes.ListSwapOutEvents{event(5)}},
+		{name: "completed", events: []*metadatatypes.ListSwapOutEvents{completed}},
+		{name: "cancelled", events: []*metadatatypes.ListSwapOutEvents{cancelled}},
+		{name: "failed query", err: errors.New("no index")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			chain := consensus.NewMockConsensus(ctrl)
+			chain.EXPECT().QuerySP(gomock.Any(), "operator-1").Return(&sptypes.StorageProvider{Id: srcID, OperatorAddress: "operator-1"}, nil)
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), family).
+				Return([]*virtualgrouptypes.GlobalVirtualGroup{gvg}, nil).AnyTimes()
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			client.EXPECT().ListSwapOutEventsUntilLatest(gomock.Any(), srcID).Return(tc.events, tc.err).AnyTimes()
+			manager.baseApp.SetGfSpClient(client)
+			db := spdb.NewMockSPDB(ctrl)
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil).AnyTimes()
+			manager.baseApp.SetGfSpDB(db)
+			scheduler := &SPExitScheduler{
+				manager: manager, selfSP: &sptypes.StorageProvider{Id: selfID}, taskRunner: NewDestSPTaskRunner(manager, nil),
+			}
+
+			notice := &virtualgrouptypes.MsgSwapOut{
+				StorageProvider: "operator-1", GlobalVirtualGroupFamilyId: family, GlobalVirtualGroupIds: []uint32{99}, SuccessorSpId: selfID,
+			}
+			err := scheduler.AddSwapOutToTaskRunner(notice)
+			if !tc.added {
+				require.Error(t, err)
+				require.Empty(t, scheduler.taskRunner.gvgUnits)
+				require.Empty(t, scheduler.taskRunner.swapOutUnitMap)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, scheduler.taskRunner.gvgUnits, 1)
+			require.Equal(t, gvg, scheduler.taskRunner.gvgUnits[0].SrcGVG)
+			require.Equal(t, &virtualgrouptypes.MsgSwapOut{
+				StorageProvider: "operator-1", GlobalVirtualGroupFamilyId: family, SuccessorSpId: selfID,
+			}, scheduler.taskRunner.swapOutUnitMap[makeSwapOutKey(notice)].swapOut)
+		})
+	}
 }
 
 // newFollowScheduler returns the scheduler of sp 1, whose exit loop has reached block 40 and whose swap out loop has

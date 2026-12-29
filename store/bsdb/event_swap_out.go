@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// ListSwapOutEvents list swap out events
+// ListSwapOutEvents list swap out events, in the order of the chain
 func (b *BsDBImpl) ListSwapOutEvents(blockID uint64, spID uint32) ([]*EventSwapOut, []*EventCompleteSwapOut, []*EventCancelSwapOut, error) {
 	var (
 		events         []*EventSwapOut
@@ -26,6 +26,7 @@ func (b *BsDBImpl) ListSwapOutEvents(blockID uint64, spID uint32) ([]*EventSwapO
 	err = b.db.Table((&EventSwapOut{}).TableName()).
 		Select("*").
 		Where("storage_provider_id = ? and create_at <= ?", spID, blockID).
+		Order("create_at, id").
 		Find(&events).Error
 	if err != nil {
 		return nil, nil, nil, err
@@ -34,6 +35,7 @@ func (b *BsDBImpl) ListSwapOutEvents(blockID uint64, spID uint32) ([]*EventSwapO
 	err = b.db.Table((&EventCompleteSwapOut{}).TableName()).
 		Select("*").
 		Where("src_storage_provider_id = ? and create_at <= ?", spID, blockID).
+		Order("create_at, id").
 		Find(&completeEvents).Error
 	if err != nil {
 		return nil, nil, nil, err
@@ -42,6 +44,7 @@ func (b *BsDBImpl) ListSwapOutEvents(blockID uint64, spID uint32) ([]*EventSwapO
 	err = b.db.Table((&EventCancelSwapOut{}).TableName()).
 		Select("*").
 		Where("storage_provider_id = ? and create_at <= ?", spID, blockID).
+		Order("create_at, id").
 		Find(&cancelEvents).Error
 	if err != nil {
 		return nil, nil, nil, err

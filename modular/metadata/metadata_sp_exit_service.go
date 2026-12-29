@@ -397,22 +397,33 @@ func (r *MetadataModular) GfSpListSwapOutEvents(ctx context.Context, req *types.
 		return nil, err
 	}
 
+	blocks := make(map[string]swapOutBlocks)
 	eventsMap = make(map[string]*model.EventSwapOut)
 	for _, e := range events {
 		idx = model.CreateSwapOutIdx(e.GlobalVirtualGroupFamilyId, e.StorageProviderId, e.GlobalVirtualGroupIds)
 		eventsMap[idx] = e
+		if blocks[idx] == nil {
+			blocks[idx] = swapOutBlocks{}
+		}
+		blocks[idx][e.CreateAt]++
 	}
 
 	completeEventsMap = make(map[string]*model.EventCompleteSwapOut)
 	for _, e := range completeEvents {
 		idx = model.CreateSwapOutIdx(e.GlobalVirtualGroupFamilyId, e.SrcStorageProviderId, e.GlobalVirtualGroupIds)
 		completeEventsMap[idx] = e
+		if blocks[idx] != nil {
+			blocks[idx][e.CreateAt]--
+		}
 	}
 
 	cancelEventsMap = make(map[string]*model.EventCancelSwapOut)
 	for _, e := range cancelEvents {
 		idx = model.CreateSwapOutIdx(e.GlobalVirtualGroupFamilyId, e.StorageProviderId, e.GlobalVirtualGroupIds)
 		cancelEventsMap[idx] = e
+		if blocks[idx] != nil {
+			blocks[idx][e.CreateAt]--
+		}
 	}
 
 	res = make([]*types.ListSwapOutEvents, 0)
@@ -428,7 +439,8 @@ func (r *MetadataModular) GfSpListSwapOutEvents(ctx context.Context, req *types.
 			GlobalVirtualGroupIds:      event.GlobalVirtualGroupIds,
 			SuccessorSpId:              event.SuccessorSpId,
 		}
-		if complete != nil && complete.CreateAt >= event.CreateAt {
+		open := blocks[idx].open()
+		if complete != nil && complete.CreateAt >= event.CreateAt && !open {
 			spCompleteEvent = &virtual_types.EventCompleteSwapOut{
 				StorageProviderId:          complete.StorageProviderId,
 				SrcStorageProviderId:       complete.SrcStorageProviderId,
@@ -436,7 +448,7 @@ func (r *MetadataModular) GfSpListSwapOutEvents(ctx context.Context, req *types.
 				GlobalVirtualGroupIds:      complete.GlobalVirtualGroupIds,
 			}
 		}
-		if cancel != nil && cancel.CreateAt >= event.CreateAt && complete == nil {
+		if cancel != nil && cancel.CreateAt >= event.CreateAt && spCompleteEvent == nil && !open {
 			spCancelEvent = &virtual_types.EventCancelSwapOut{
 				StorageProviderId:          cancel.StorageProviderId,
 				GlobalVirtualGroupFamilyId: cancel.GlobalVirtualGroupFamilyId,

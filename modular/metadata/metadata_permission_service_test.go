@@ -1911,6 +1911,18 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut(t *testing.
 			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW,
 		},
 		{
+			name: "cancelled and sent again in one block", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(other, 1), family(dst, 2)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW,
+		},
+		{
+			name: "sent and cancelled in one block", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 2)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY,
+		},
+		{
+			name: "sent after a cancel of an unknown one", gvg: asPrimary, swapOuts: []*bsdb.EventSwapOut{family(dst, 3)},
+			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupFamilyId: familyID, CreateAt: 2}}, want: permission_types.EFFECT_ALLOW, wantPrimary: permission_types.EFFECT_ALLOW,
+		},
+		{
 			name: "cancelled for this gvg only", gvg: asSecondary, swapOuts: []*bsdb.EventSwapOut{gvgs(dst, 1, 9, gvgID)},
 			cancelled: []*bsdb.EventCancelSwapOut{{GlobalVirtualGroupIds: []uint32{gvgID}, CreateAt: 2}}, want: permission_types.EFFECT_DENY, wantPrimary: permission_types.EFFECT_DENY,
 		},
