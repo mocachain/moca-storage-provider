@@ -51,7 +51,7 @@ func (m *ManageModular) NotifyMigrateSwapOut(ctx context.Context, swapOut *virtu
 	return m.spExitScheduler.AddSwapOutToTaskRunner(swapOut)
 }
 
-// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating
+// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating. It takes one notice at a time.
 func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	var (
 		state      int
@@ -59,6 +59,8 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 		bucketSize uint64
 		quota      = &gfsptask.GfSpBucketQuotaInfo{}
 	)
+	m.preMigrateMux.Lock()
+	defer m.preMigrateMux.Unlock()
 
 	if state, err = m.baseApp.GfSpDB().QueryMigrateBucketState(bucketID); err != nil {
 		log.CtxErrorw(ctx, "failed to query migrate bucket state", "error", err)

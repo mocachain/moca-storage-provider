@@ -128,6 +128,7 @@ type ManageModular struct {
 	bucketMigrateScheduler   *BucketMigrateScheduler
 	spExitScheduler          *SPExitScheduler
 	enableBucketMigrateCache bool
+	preMigrateMux            sync.Mutex // held while the quota for a bucket migration is deducted
 
 	subscribeSPExitEventInterval        uint
 	subscribeBucketMigrateEventInterval uint

@@ -2,16 +2,21 @@ package manager
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/store/sqldb"
+	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -123,4 +128,50 @@ func TestBucketMigrateExecutePlan_SyncBucketQuotaFromSrcSP(t *testing.T) {
 			assert.Equal(t, tt.want, stored)
 		})
 	}
+}
+
+// The source sp deducts the quota for a bucket migration once, also when it gets the notice again while it handles the
+// first one.
+func TestManageModular_NotifyPreMigrateBucketTwiceAtOnce(t *testing.T) {
+	m := setup(t)
+	ctrl := gomock.NewController(t)
+	db := spdb.NewMockSPDB(ctrl)
+	m.baseApp.SetGfSpDB(db)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	m.baseApp.SetGfSpClient(client)
+
+	deducted := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)
+	var state atomic.Int64
+	db.EXPECT().QueryMigrateBucketState(uint64(7)).DoAndReturn(func(uint64) (int, error) { return int(state.Load()), nil }).Times(2)
+	client.EXPECT().GetBucketSize(gomock.Any(), uint64(7)).DoAndReturn(func(context.Context, uint64, ...grpc.DialOption) (string, error) {
+		time.Sleep(50 * time.Millisecond)
+		return "40", nil
+	}).AnyTimes()
+	client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), uint64(7)).Return(&gfsptask.GfSpBucketQuotaInfo{Month: "2026-12"}, nil).AnyTimes()
+	db.EXPECT().GetBucketTraffic(uint64(7), gomock.Any()).Return(&spdb.BucketTraffic{}, nil).AnyTimes()
+	var deductions atomic.Int64
+	client.EXPECT().DeductQuotaForBucketMigrate(gomock.Any(), uint64(7), uint64(40), "2026-12").DoAndReturn(
+		func(context.Context, uint64, uint64, string, ...grpc.DialOption) error {
+			deductions.Add(1)
+			return nil
+		}).AnyTimes()
+	db.EXPECT().UpdateBucketMigrationPreDeductedQuota(uint64(7), uint64(40), deducted).DoAndReturn(func(uint64, uint64, int) error {
+		state.Store(int64(deducted))
+		return nil
+	}).AnyTimes()
+
+	answers := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), 7)
+			answers <- err
+		}()
+	}
+	done, refused := <-answers, <-answers
+	if done != nil { // the answers can arrive in either order
+		done, refused = refused, done
+	}
+	require.NoError(t, done)
+	require.ErrorContains(t, refused, "already notified")
+	require.Equal(t, int64(1), deductions.Load())
 }
