@@ -150,7 +150,7 @@ func (e *ExecuteModular) doObjectMigration(ctx context.Context, gvgTask coretask
 		log.CtxDebugw(ctx, "finish to migrate object", "task_info", gvgTask, "bucket_id", bucketID, "object_info", objectDetails, "error", err)
 	}()
 
-	params, err := e.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, object.GetObjectInfo().GetCreateAt())
+	params, err := e.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, object.GetObjectInfo().GetLatestUpdatedTime())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to query storage params by timestamp", "object_id",
 			object.GetObjectInfo().Id.String(), "object_name", object.GetObjectInfo().GetObjectName(), "error", err)
