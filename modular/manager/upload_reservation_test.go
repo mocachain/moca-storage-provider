@@ -56,6 +56,7 @@ type uploadBench struct {
 	onPut    func(piece string)          // runs before a piece is stored
 	onBegin  func() error                // runs before a first request or a renewal reaches the manager
 	onRecord func(types.TaskState)       // runs before a state is recorded
+	onReject func()                      // runs before the chain rejects the object
 	onDelete func(context.Context) error // runs before a piece is deleted
 }
 
@@ -99,6 +100,7 @@ func newUploadBench(t *testing.T) *uploadBench {
 		}).AnyTimes()
 	con.EXPECT().ListenRejectUnSealObject(gomock.Any(), uint64(1), gomock.Any()).DoAndReturn(
 		func(context.Context, uint64, int) (bool, error) {
+			b.onReject()
 			b.onChain = nil
 			return true, nil
 		}).AnyTimes()
@@ -658,5 +660,24 @@ func TestUploadStopsDeletingBeforeTheReservationEnds(t *testing.T) {
 		client.Close()
 		require.ErrorIs(t, <-result, uploader.ErrInvalidIntegrity)
 		assert.Equal(t, 45*time.Second, time.Since(asked))
+	})
+}
+
+// TestRejectedUploadKeepsTheObject: no other upload begins until the chain has rejected the object.
+func TestRejectedUploadKeepsTheObject(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBench(t)
+		b.onReject = func() { time.Sleep(50 * time.Second) }
+		assert.ErrorIs(t, b.upload(t.Context(), b.uploaders[0], inOnePart, strings.NewReader(uploadPayload[:16])), uploader.ErrPayloadSize)
+
+		start := time.Now()
+		for time.Since(start) < 40*time.Second {
+			err := b.upload(t.Context(), b.uploaders[1], atOnce, strings.NewReader(uploadPayload))
+			require.EqualValues(t, http.StatusNotAcceptable, gfsperrors.MakeGfSpError(err).GetHttpStatusCode(), "%v", err)
+			time.Sleep(5 * time.Second)
+		}
+		time.Sleep(20 * time.Second)
+		assert.ErrorContains(t, b.upload(t.Context(), b.uploaders[1], atOnce, strings.NewReader(uploadPayload)), "No such object")
+		assert.Zero(t, b.manager.uploadQueue.Len()+b.manager.resumableUploadQueue.Len())
 	})
 }

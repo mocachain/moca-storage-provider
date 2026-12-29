@@ -16,6 +16,7 @@ import (
 
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/module"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
@@ -227,6 +228,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		integrity []byte
 		checksums [][]byte
 		stored    [][]byte // checksums of an earlier upload
+		reject    bool
 		readN     int
 		readSize  int
 	)
@@ -242,6 +244,10 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_end_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
+		if reject {
+			go u.rejectCreateObject(ctx, copyTask(uploadObjectTask))
+			return
+		}
 		u.endUpload(ctx, uploadObjectTask, err != nil)
 	}()
 	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
@@ -307,7 +313,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			}
 			if uint64(readSize) != uploadObjectTask.GetObjectInfo().GetPayloadSize() {
 				log.CtxErrorw(ctx, "readSize is not equal payloadSize", "objectID", uploadObjectTask.GetObjectInfo().Id.Uint64(), "readSize", readSize, "payloadSize", uploadObjectTask.GetObjectInfo().GetPayloadSize())
-				go u.rejectCreateObject(ctx, uploadObjectTask.GetObjectInfo())
+				reject = true
 				err = ErrPayloadSize
 				return err
 			}
@@ -393,6 +399,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		readN     int
 		readSize  int
 		pieceSize uint64
+		reject    bool
 	)
 	defer func() {
 		if err != nil {
@@ -400,6 +407,10 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", task.Info(),
 			"read_size", readSize, "error", err)
+		if reject {
+			go u.rejectCreateObject(ctx, copyTask(task))
+			return
+		}
 		// the next request of the client comes right after the reply
 		u.endUpload(ctx, task, err != nil || !task.GetCompleted())
 	}()
@@ -483,7 +494,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				}
 				if task.GetObjectInfo().GetPayloadSize() > 0 && pieceSize != task.GetObjectInfo().GetPayloadSize() {
 					log.CtxErrorw(ctx, "payload size error", "expected", pieceSize, "actual", task.GetObjectInfo().GetPayloadSize())
-					go u.rejectCreateObject(ctx, task.GetObjectInfo())
+					reject = true
 					err = ErrPayloadSize
 					return ErrPayloadSize
 				}
@@ -595,8 +606,27 @@ func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.ObjectTas
 	return integrityMeta.PieceChecksumList, integrityMeta.ObjectSize, nil
 }
 
-// rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload
-func (u *UploadModular) rejectCreateObject(ctx context.Context, objectInfo *storagetypes.ObjectInfo) {
+// copyTask returns a copy of the task that can be changed while the request still reads its own.
+func copyTask(task coretask.ObjectTask) coretask.ObjectTask {
+	switch t := task.(type) {
+	case *gfsptask.GfSpUploadObjectTask:
+		copied, base := *t, *t.Task
+		copied.Task = &base
+		return &copied
+	case *gfsptask.GfSpResumableUploadObjectTask:
+		copied, base := *t, *t.Task
+		copied.Task = &base
+		return &copied
+	}
+	return task
+}
+
+// rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload.
+// It goes on after the request has ended, and keeps the object reserved until the chain has rejected it.
+func (u *UploadModular) rejectCreateObject(ctx context.Context, task coretask.ObjectTask) {
+	ctx = context.WithoutCancel(ctx)
+	defer u.endUpload(ctx, task, true)
+	objectInfo := task.GetObjectInfo()
 	rejectUnSealObjectMsg := &storagetypes.MsgRejectSealObject{
 		BucketName: objectInfo.GetBucketName(),
 		ObjectName: objectInfo.GetObjectName(),
@@ -605,6 +635,11 @@ func (u *UploadModular) rejectCreateObject(ctx context.Context, objectInfo *stor
 	var err error
 
 	for i := 0; i < RejectUnSealObjectRetry; i++ {
+		if err = u.reserveObject(ctx, task); isRefused(err) {
+			break
+		} else if err != nil {
+			continue
+		}
 		_, err = u.baseApp.GfSpClient().RejectUnSealObject(ctx, rejectUnSealObjectMsg)
 		if err != nil {
 			time.Sleep(RejectUnSealObjectTimeout * time.Second)

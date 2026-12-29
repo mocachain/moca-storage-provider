@@ -690,12 +690,21 @@ func TestUploadModular_HandleResumableUploadObjectTaskRejectsPayloadSizeMismatch
 			u.baseApp.SetGfSpClient(m4)
 			expectReservation(m4)
 			m4.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			// the async on-chain reject (unchanged by this fix) - let it succeed
-			// immediately so the background goroutine it runs in exits cleanly.
-			m4.EXPECT().RejectUnSealObject(gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
+			// the object is rejected on the chain after the request has ended
+			ctx, endRequest := context.WithCancel(context.Background())
+			rejected := make(chan struct{}, 1)
+			m4.EXPECT().RejectUnSealObject(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(rejectCtx context.Context, _ *storagetypes.MsgRejectSealObject) (string, error) {
+					<-ctx.Done()
+					return "", rejectCtx.Err()
+				}).Times(1)
 			m5 := consensus.NewMockConsensus(ctrl)
 			u.baseApp.SetConsensus(m5)
-			m5.EXPECT().ListenRejectUnSealObject(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+			m5.EXPECT().ListenRejectUnSealObject(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, uint64, int) (bool, error) {
+					rejected <- struct{}{}
+					return true, nil
+				}).Times(1)
 
 			task := &gfsptask.GfSpResumableUploadObjectTask{
 				Task: &gfsptask.GfSpTask{TaskPriority: 1},
@@ -708,9 +717,14 @@ func TestUploadModular_HandleResumableUploadObjectTaskRejectsPayloadSizeMismatch
 				Completed:     true,
 				IsAgentUpload: isAgent,
 			}
-			err := u.HandleResumableUploadObjectTask(context.TODO(), task, m)
+			err := u.HandleResumableUploadObjectTask(ctx, task, m)
 			assert.ErrorIs(t, err, ErrPayloadSize)
-
+			endRequest()
+			select {
+			case <-rejected:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the object is not rejected")
+			}
 		})
 	}
 }
