@@ -89,3 +89,17 @@ func GetBucketPrimarySPID(ctx context.Context, chainClient consensus.Consensus, 
 	}
 	return resp.GetPrimarySpId(), nil
 }
+
+// IsBucketPrimarySPOperator returns whether account is the operator of the bucket's primary SP. The
+// downloads of this account use no read quota.
+func IsBucketPrimarySPOperator(ctx context.Context, chainClient consensus.Consensus, bucketInfo *storagetypes.BucketInfo, account string) (bool, error) {
+	spID, err := GetBucketPrimarySPID(ctx, chainClient, bucketInfo)
+	if err != nil {
+		return false, err
+	}
+	sp, err := chainClient.QuerySPByID(ctx, spID)
+	if err != nil {
+		return false, err
+	}
+	return account == sp.GetOperatorAddress(), nil
+}

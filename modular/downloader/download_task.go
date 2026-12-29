@@ -298,15 +298,11 @@ func (d *DownloadModular) PreDownloadPiece(ctx context.Context, downloadPieceTas
 
 	// if it is a request from the primary SP of the object, no need to check quota
 	bucketInfo := downloadPieceTask.GetBucketInfo()
-	bucketSPID, err := util.GetBucketPrimarySPID(ctx, d.baseApp.Consensus(), bucketInfo)
+	free, err := util.IsBucketPrimarySPOperator(ctx, d.baseApp.Consensus(), bucketInfo, downloadPieceTask.GetUserAddress())
 	if err != nil {
 		return err
 	}
-	bucketPrimarySp, err := d.baseApp.Consensus().QuerySPByID(ctx, bucketSPID)
-	if err != nil {
-		return err
-	}
-	if downloadPieceTask.GetUserAddress() == bucketPrimarySp.OperatorAddress {
+	if free {
 		return nil
 	}
 	if downloadPieceTask.GetEnableCheck() {

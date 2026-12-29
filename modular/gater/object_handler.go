@@ -563,6 +563,15 @@ func segmentPieceCountWithError(payloadSize uint64, maxSegmentSize uint64) (uint
 	return uint32(count), nil
 }
 
+// usesReadQuota returns whether the downloader charges read quota for the downloads of the request's account.
+func (g *GateModular) usesReadQuota(reqCtx *RequestContext, bucketInfo *storagetypes.BucketInfo) bool {
+	free, err := util.IsBucketPrimarySPOperator(reqCtx.Context(), g.baseApp.Consensus(), bucketInfo, reqCtx.Account())
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get the primary sp of the bucket, the account counts as charged", "error", err)
+	}
+	return !free
+}
+
 // downloadObject this is common method, which does the actual download action.
 // It is called by both getObjectHandler and getObjectByUniversalEndpointHandler after passing the authentication and authorization.
 func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestContext) error {
@@ -586,7 +595,7 @@ func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestConte
 	defer func() {
 		if err != nil {
 			// if the bucket exists extra quota when download object, recoup the quota to user
-			if extraQuota > 0 {
+			if extraQuota > 0 && g.usesReadQuota(reqCtx, bucketInfo) {
 				quotaUpdateErr := g.baseApp.GfSpClient().RecoupQuota(reqCtx.Context(), bucketInfo.Id.Uint64(), extraQuota, sqldb.TimestampYearMonth(dbUpdateTimeStamp))
 				// no need to return the db error to user
 				if quotaUpdateErr != nil {
