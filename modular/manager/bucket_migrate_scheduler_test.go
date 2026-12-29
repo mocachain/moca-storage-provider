@@ -12,6 +12,7 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
+	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
@@ -493,6 +494,54 @@ func TestHandleMigrateGVGTaskOfAnotherMigration(t *testing.T) {
 	db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(unit.Key(), uint64(10)).Return(nil)
 	require.NoError(t, manager.HandleMigrateGVGTask(context.Background(), pushed))
 	require.Equal(t, uint64(10), unit.LastMigratedObjectID)
+}
+
+// The list shows what is saved of each running migration. Migrations can start and end while it is made.
+func TestBucketMigrateSchedulerListsRunningMigrations(t *testing.T) {
+	manager := setup(t)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manager.baseApp.SetGfSpDB(db)
+	s := &BucketMigrateScheduler{manager: manager, selfSP: &sptypes.StorageProvider{Id: 3}, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+	manager.bucketMigrateScheduler = s
+	for _, bucketID := range []uint64{8, 7} {
+		s.executePlanIDMap[bucketID] = newBucketMigrateExecutePlan(manager, bucketID, s, nil)
+	}
+	db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(7)).Return([]*spdb.MigrateGVGUnitMeta{
+		{GlobalVirtualGroupID: 18, DestGlobalVirtualGroupID: 77, MigrateStatus: int(Migrated), LastMigratedObjectID: 500, MigratedBytesSize: 40},
+		{GlobalVirtualGroupID: 19, DestGlobalVirtualGroupID: 78, MigrateStatus: int(Migrating), LastMigratedObjectID: 10, MigratedBytesSize: 2},
+	}, nil).AnyTimes()
+	db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(8)).Return(nil, nil).AnyTimes()
+
+	res, err := manager.QueryBucketMigrate(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, &gfspserver.GfSpQueryBucketMigrateResponse{SelfSpId: 3, BucketMigrate: []*gfspserver.GfSpBucketMigrate{
+		{BucketId: 7, Finished: 1, MigratedBytesSize: 42, GvgTask: []*gfspserver.GfSpMigrateGVG{
+			{SrcGvgId: 18, DestGvgId: 77, Status: int32(Migrated), LastMigratedObjectId: 500},
+			{SrcGvgId: 19, DestGvgId: 78, Status: int32(Migrating), LastMigratedObjectId: 10},
+		}},
+		{BucketId: 8},
+	}}, res)
+
+	db.EXPECT().ListMigrateGVGUnitsByBucketID(gomock.Any()).Return(nil, nil).AnyTimes()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for bucketID := range uint64(1000) {
+			s.mutex.Lock()
+			s.executePlanIDMap[bucketID+9] = newBucketMigrateExecutePlan(manager, bucketID+9, s, nil)
+			s.mutex.Unlock()
+			s.takeExecutePlan(bucketID + 9)
+		}
+	}()
+	for listing := true; listing; {
+		select {
+		case <-done:
+			listing = false
+		default:
+		}
+		_, err = manager.QueryBucketMigrate(context.Background())
+		require.NoError(t, err)
+	}
 }
 
 // The tasks of two plans of a bucket have different create times, also with a restart between them, and no create time is

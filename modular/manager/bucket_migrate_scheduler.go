@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -1290,38 +1291,36 @@ func (s *BucketMigrateScheduler) takeExecutePlan(bucketID uint64) *BucketMigrate
 	return executePlan
 }
 
+// listExecutePlan lists the running migrations to this sp by the saved state of their units.
 func (s *BucketMigrateScheduler) listExecutePlan() (*gfspserver.GfSpQueryBucketMigrateResponse, error) {
-	var res gfspserver.GfSpQueryBucketMigrateResponse
-	var plans []*gfspserver.GfSpBucketMigrate
-	for _, executePlan := range s.executePlanIDMap {
-		var (
-			plan              gfspserver.GfSpBucketMigrate
-			migratedBytesSize uint64
-			err               error
-		)
+	s.mutex.RLock()
+	bucketIDs := slices.Sorted(maps.Keys(s.executePlanIDMap))
+	s.mutex.RUnlock()
 
-		plan.BucketId = executePlan.bucketID
-		plan.Finished = uint32(executePlan.migratedUnits())
-		if migratedBytesSize, err = s.getMigratedBytesSize(executePlan.bucketID); err != nil {
-			// if something error, set migratedBytesSize to zero
-			log.Errorw("failed to get migrated bytes size", "execute_plan", executePlan, "error", err)
-			migratedBytesSize = 0
+	res := &gfspserver.GfSpQueryBucketMigrateResponse{SelfSpId: s.selfSP.GetId()}
+	for _, bucketID := range bucketIDs {
+		units, err := s.manager.baseApp.GfSpDB().ListMigrateGVGUnitsByBucketID(bucketID)
+		if err != nil {
+			log.Errorw("failed to list the units of a bucket migration", "bucket_id", bucketID, "error", err)
+			return nil, err
 		}
-		plan.MigratedBytesSize = migratedBytesSize
-		for _, unit := range executePlan.gvgUnitMap {
+		plan := &gfspserver.GfSpBucketMigrate{BucketId: bucketID}
+		for _, unit := range units {
+			if MigrateStatus(unit.MigrateStatus) == Migrated {
+				plan.Finished++
+			}
+			plan.MigratedBytesSize += unit.MigratedBytesSize
 			plan.GvgTask = append(plan.GvgTask, &gfspserver.GfSpMigrateGVG{
-				SrcGvgId:             unit.SrcGVG.GetId(),
-				DestGvgId:            unit.DestGVG.GetId(),
+				SrcGvgId:             unit.GlobalVirtualGroupID,
+				DestGvgId:            unit.DestGlobalVirtualGroupID,
 				LastMigratedObjectId: unit.LastMigratedObjectID,
 				Status:               int32(unit.MigrateStatus),
 			})
 		}
-		plans = append(plans, &plan)
+		res.BucketMigrate = append(res.BucketMigrate, plan)
 	}
-	res.BucketMigrate = plans
-	res.SelfSpId = s.selfSP.GetId()
 	log.Debugw("succeed to query bucket migrate", "response", res)
-	return &res, nil
+	return res, nil
 }
 
 // UpdateMigrateProgress saves what a migrate gvg task reports and puts the task back into the queue. A report counts
