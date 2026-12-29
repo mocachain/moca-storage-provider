@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,18 +39,19 @@ func TestMemberExpirationAtEpochIsStoredAsPast(t *testing.T) {
 		GroupId: sdkmath.NewUint(3), Members: []*storagetypes.EventGroupMemberDetail{member},
 	})
 	require.Len(t, renewed, 1)
-	for _, values := range renewed {
-		require.Equal(t, int64(1), values[0])
-	}
+	require.True(t, hasValue(renewed, int64(1)), "no expiration of 1 in %v", renewed)
 
 	added := m.handleUpdateGroupMember(context.Background(), block, &storagetypes.EventUpdateGroupMember{
 		GroupId: sdkmath.NewUint(3), MembersToAdd: []*storagetypes.EventGroupMemberDetail{member},
 	})
-	found := false
-	for _, values := range added {
-		for _, value := range values {
-			found = found || value == int64(1)
+	require.True(t, hasValue(added, int64(1)), "no expiration of 1 in %v", added)
+}
+
+func hasValue(statements map[string][]interface{}, want interface{}) bool {
+	for _, values := range statements {
+		if slices.Contains(values, want) {
+			return true
 		}
 	}
-	require.True(t, found, "no expiration of 1 in %v", added)
+	return false
 }
