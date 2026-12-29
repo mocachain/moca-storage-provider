@@ -38,6 +38,7 @@ var (
 	// ErrPaymentStatusUnknown is returned when the stream account status cannot be
 	// established, which is not the same as the account being active.
 	ErrPaymentStatusUnknown = gfsperrors.Register(module.DownloadModularName, http.StatusServiceUnavailable, 30010, "stream account status is unavailable")
+	ErrBucketRateLimited    = gfsperrors.Register(module.DownloadModularName, http.StatusBadRequest, 30011, "bucket is rate limited")
 )
 
 func ErrPieceStoreWithDetail(detail string) *gfsperrors.GfSpError {
@@ -309,6 +310,9 @@ func (d *DownloadModular) PreDownloadPiece(ctx context.Context, downloadPieceTas
 		return nil
 	}
 	if downloadPieceTask.GetEnableCheck() {
+		if err = d.checkBucketServed(ctx, bucketInfo); err != nil {
+			return err
+		}
 		checkQuotaTime := time.Now()
 		bucketID := downloadPieceTask.GetBucketInfo().Id.Uint64()
 		bucketName := downloadPieceTask.GetBucketInfo().GetBucketName()
@@ -370,6 +374,27 @@ func (d *DownloadModular) PreDownloadPiece(ctx context.Context, downloadPieceTas
 
 	}
 
+	return nil
+}
+
+// checkBucketServed refuses a download from a bucket that is rate limited or whose payment account is not active.
+func (d *DownloadModular) checkBucketServed(ctx context.Context, bucketInfo *storagetypes.BucketInfo) error {
+	extraInfo, err := d.baseApp.Consensus().QueryBucketExtraInfo(ctx, bucketInfo.GetBucketName())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get bucket extra info", "bucket_name", bucketInfo.GetBucketName(), "error", err)
+		return ErrConsensusWithDetail("failed to get bucket extra info, error: " + err.Error())
+	}
+	if extraInfo != nil && extraInfo.IsRateLimited {
+		return ErrBucketRateLimited
+	}
+	streamRecord, err := d.baseApp.Consensus().QueryPaymentStreamRecord(ctx, bucketInfo.GetPaymentAddress())
+	if err != nil || streamRecord == nil {
+		log.CtxErrorw(ctx, "failed to get stream record", "payment_address", bucketInfo.GetPaymentAddress(), "error", err)
+		return ErrPaymentStatusUnknown
+	}
+	if streamRecord.Status != payment_types.STREAM_ACCOUNT_STATUS_ACTIVE {
+		return ErrAccountFrozen
+	}
 	return nil
 }
 

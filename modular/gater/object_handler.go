@@ -682,7 +682,8 @@ func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestConte
 			log.CtxErrorw(reqCtx.Context(), "failed to download piece", "error", err)
 			downloaderErr := gfsperrors.MakeGfSpError(err)
 			// if it is the first piece and the quota db is not updated, no extra data need to updated
-			if idx >= 1 || (idx == 0 && (downloaderErr.GetInnerCode() == 85101 || downloaderErr.GetInnerCode() == 85102)) {
+			if idx >= 1 || downloaderErr.GetInnerCode() == 85101 || downloaderErr.GetInnerCode() == 85102 ||
+				downloaderErr.GetInnerCode() == downloader.ErrExceedRequest.GetInnerCode() {
 				extraQuota = downloadSize - consumedQuota
 			}
 			// if piece data is unreadable, trigger data recover task
@@ -714,6 +715,8 @@ func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestConte
 
 		writeTime := time.Now()
 		replyDataSize, err = w.Write(pieceData)
+		// the quota value should be computed by the reply content length
+		consumedQuota += uint64(replyDataSize)
 		// if the connection of client has been disconnected, the response will fail
 		if err != nil {
 			log.CtxErrorw(reqCtx.Context(), "failed to write the data to connection", "objectName", objectInfo.ObjectName, "error", err)
@@ -721,12 +724,11 @@ func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestConte
 			err = ErrReplyData
 			return err
 		}
-		// the quota value should be computed by the reply content length
-		consumedQuota += uint64(replyDataSize)
 		metrics.PerfGetObjectTimeHistogram.WithLabelValues("get_object_write_time").Observe(time.Since(writeTime).Seconds())
 	}
 	if triggerRecovery {
-		return triggerRecoveryErr
+		err = triggerRecoveryErr
+		return err
 	}
 
 	metrics.ReqPieceSize.WithLabelValues(GatewayGetObjectSize).Observe(float64(highOffset - lowOffset + 1))
