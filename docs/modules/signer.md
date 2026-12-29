@@ -82,7 +82,7 @@ Before signing, the signer asks the node to estimate the exact call
 ### Waiting for the block
 
 An account sends its next transaction when the one before it is in a block. The signer asks the node for the
-receipt every `[Chain] EvmReceiptPollIntervalMs` milliseconds (default 300), for the first time one
+receipt every `[Chain] EvmReceiptPollIntervalMs` milliseconds (default 300, at most 10000), for the first time one
 interval after sending. A longer interval means fewer queries and more time between two transactions.
 
 ### Chain requirement and rollout order

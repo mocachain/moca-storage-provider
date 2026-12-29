@@ -99,6 +99,9 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 	if cfg.Chain.EvmGasMarginPercent > gfspconfig.MaxEvmGasMarginPercent {
 		return fmt.Errorf("EvmGasMarginPercent %d is above %d", cfg.Chain.EvmGasMarginPercent, gfspconfig.MaxEvmGasMarginPercent)
 	}
+	if cfg.Chain.EvmReceiptPollIntervalMs > gfspconfig.MaxEvmReceiptPollIntervalMs {
+		return fmt.Errorf("EvmReceiptPollIntervalMs %d is above %d", cfg.Chain.EvmReceiptPollIntervalMs, gfspconfig.MaxEvmReceiptPollIntervalMs)
+	}
 	if cfg.Chain.SealGasLimit == 0 {
 		cfg.Chain.SealGasLimit = DefaultSealGasLimit
 	}
