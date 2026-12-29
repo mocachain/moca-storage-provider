@@ -312,7 +312,8 @@ func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string,
 	return quotaResult, nil
 }
 
-// PostMigrateBucket is used to notify src sp the completion of bucket migrate before dest sp send CompleteMigrateBucket Tx
+// PostMigrateBucket tells the source sp of a bucket migration how it ended. It returns ErrNoPermission when the source
+// sp answers that the bucket does not migrate to this sp.
 func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	bucketID := postMsg.GetBucketId()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+PostMigrateBucketPath, nil)
@@ -334,6 +335,10 @@ func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		log.CtxErrorw(ctx, "the src sp refused the post migrate bucket", "bucket_id", bucketID, "endpoint", srcSPEndpoint)
+		return gfsptask.GfSpBucketQuotaInfo{}, ErrNoPermission
+	}
 	if resp.StatusCode != http.StatusOK {
 		return gfsptask.GfSpBucketQuotaInfo{}, fmt.Errorf("failed to post migrate bucket to src sp, bucket(%d), status_code(%d), endpoint(%s)", bucketID, resp.StatusCode, srcSPEndpoint)
 	}

@@ -182,8 +182,13 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 	// confirm runs the step of the subscribe loop that ends what the chain has completed, for a block whose events are
 	// listed, with the migration saved in the state saved
 	confirm := func(s *BucketMigrateScheduler, saved int, listed ...*metadatatypes.ListMigrateBucketEvents) {
-		s.manager.baseApp.GfSpDB().(*spdb.MockSPDB).EXPECT().ListBucketMigrationToConfirm([]int{sent, completed}).Return(
-			[]*spdb.MigrateBucketProgressMeta{{BucketID: 7, MigrateState: saved}}, nil)
+		s.manager.baseApp.GfSpDB().(*spdb.MockSPDB).EXPECT().ListBucketMigrationToConfirm(gomock.Any()).DoAndReturn(
+			func(states []int) ([]*spdb.MigrateBucketProgressMeta, error) {
+				require.Contains(t, states, saved)
+				require.NotContains(t, states, cancelled)
+				require.NotContains(t, states, cleaning)
+				return []*spdb.MigrateBucketProgressMeta{{BucketID: 7, MigrateState: saved}}, nil
+			})
 		require.NoError(t, s.confirmCompleted(listed))
 	}
 	found := &metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_MIGRATING}}
@@ -205,6 +210,21 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 			},
 			states: []int{completed, finished},
 			told:   true,
+		},
+		{
+			name: "completed on chain, and the completing transaction is not saved as sent",
+			end: func(s *BucketMigrateScheduler, client *gfspclient.MockGfSpClientAPI) {
+				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(found, nil)
+				confirm(s, running)
+			},
+			states: []int{completed, finished},
+			told:   true,
+		},
+		{
+			name: "gvgs are copied",
+			end: func(s *BucketMigrateScheduler, _ *gfspclient.MockGfSpClientAPI) {
+				confirm(s, running, open)
+			},
 		},
 		{
 			name: "completed on chain, and the end was cut short before the bucket migrates here again",
@@ -388,6 +408,7 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 		answers []error
 	}{
 		{name: "told in the round in which it answers", answers: []error{down, down, errNotAsked, nil}},
+		{name: "a refusal is an answer", answers: []error{down, gfspclient.ErrNoPermission}},
 		{name: "not asked between the 4th and the 8th round", before: 4, answers: []error{errNotAsked, errNotAsked, errNotAsked, nil}},
 		{name: "tried for the last time", before: settleMaxRounds - 1, answers: []error{down}},
 	}

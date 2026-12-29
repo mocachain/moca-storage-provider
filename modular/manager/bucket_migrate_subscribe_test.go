@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -70,6 +71,43 @@ func TestBucketMigrateScheduler_GCCompletedMigrations(t *testing.T) {
 		require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
 		require.Equal(t, uint64(900), s.lastSubscribedBlockHeightGC)
 	})
+}
+
+// The index lists every migration to this sp that was ever cancelled or rejected. Only the ones that are open here are
+// looked at again.
+func TestBucketMigrateScheduler_FollowMigrationsPassesOverEndedOnes(t *testing.T) {
+	s, db, client := newSubscribeScheduler(t)
+	var listed []*metadatatypes.ListMigrateBucketEvents
+	for id := range uint64(6) {
+		events := &metadatatypes.ListMigrateBucketEvents{Event: &storagetypes.EventMigrationBucket{BucketId: sdkmath.NewUint(id)}}
+		if id%2 == 0 {
+			events.CancelEvent = &storagetypes.EventCancelMigrationBucket{BucketId: sdkmath.NewUint(id)}
+		} else {
+			events.RejectEvent = &storagetypes.EventRejectMigrateBucket{BucketId: sdkmath.NewUint(id)}
+		}
+		listed = append(listed, events)
+	}
+	client.EXPECT().ListMigrateBucketEventsUntilLatest(gomock.Any(), uint64(101), uint32(3)).Return(listed, uint64(5000), nil).Times(2)
+
+	db.EXPECT().ListBucketMigrationToConfirm(gomock.Any()).Return(nil, mockErr)
+	require.ErrorIs(t, s.followMigrations(t.Context()), mockErr)
+	require.Equal(t, uint64(100), s.lastSubscribedBlockHeight)
+
+	waitCancel := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
+	doing := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING)
+	db.EXPECT().ListBucketMigrationToConfirm(gomock.Any()).DoAndReturn(func(states []int) (records []*spdb.MigrateBucketProgressMeta, err error) {
+		for id, state := range map[uint64]int{2: waitCancel, 5: doing} {
+			if slices.Contains(states, state) {
+				records = append(records, &spdb.MigrateBucketProgressMeta{BucketID: id, MigrateState: state})
+			}
+		}
+		return records, nil
+	}).Times(2)
+	// each of the two is ended as far as its state is read
+	db.EXPECT().QueryMigrateBucketState(uint64(2)).Return(0, mockErr)
+	db.EXPECT().QueryMigrateBucketState(uint64(5)).Return(0, mockErr)
+	db.EXPECT().UpdateBucketMigrateSubscribeProgress(uint64(5000)).Return(nil)
+	require.NoError(t, s.followMigrations(t.Context()))
 }
 
 // The migrations to this sp are followed up to the latest block in the index.

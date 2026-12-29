@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfspvgmgr"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
@@ -684,18 +686,19 @@ func (s *BucketMigrateScheduler) getMigratedBytesSize(bucketID uint64) (uint64, 
 	return migratedBytes, nil
 }
 
+// runningMigrationStates are the states of a bucket migration to this sp that has started and has not ended.
+var runningMigrationStates = []int{
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_QUOTA_INFO_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_REJECT_TX_DONE),
+}
+
 // migrationRunning reports whether state is one of a bucket migration to this sp that has started and has not ended.
 func migrationRunning(state int) bool {
-	switch storetypes.BucketMigrationState(state) {
-	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE,
-		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING,
-		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DONE,
-		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_QUOTA_INFO_DONE,
-		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE,
-		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_REJECT_TX_DONE:
-		return true
-	}
-	return false
+	return slices.Contains(runningMigrationStates, state)
 }
 
 // errSourceSPNotTold is returned while the source sp of a cancelled or rejected migration is still to be told.
@@ -704,8 +707,9 @@ var errSourceSPNotTold = errors.New("the source sp is not told yet how the bucke
 // settle tells the source sp how the migration of a bucket ended: that it is complete, or how much was copied before
 // it was cancelled or rejected, for which the source sp gives back the quota of the rest. A complete migration is
 // told once. A cancelled or rejected one is told again in later rounds of the subscribe loop while the source sp
-// cannot be reached, up to settleMaxRounds; until then settle returns errSourceSPNotTold. Without units, the source sp
-// is the one that has the bucket.
+// cannot be reached, up to settleMaxRounds; until then settle returns errSourceSPNotTold. A source sp that refuses the
+// notice, because the bucket migrates to another sp since, has answered. Without units, the source sp is the one that
+// has the bucket.
 func (s *BucketMigrateScheduler) settle(bucketID uint64, ended storetypes.BucketMigrationState, units []*spdb.MigrateGVGUnitMeta) error {
 	completed := ended == storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE
 	postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID, Finished: completed}
@@ -729,7 +733,7 @@ func (s *BucketMigrateScheduler) settle(bucketID uint64, ended storetypes.Bucket
 		if err == nil {
 			err = s.PostMigrateBucket(postMsg, srcSP)
 		}
-		if told = err == nil; !told {
+		if told = err == nil || errors.Is(err, gfspclient.ErrNoPermission); err != nil {
 			log.Errorw("failed to post migrate bucket", "msg", postMsg, "round", round, "error", err)
 		}
 	}
@@ -850,12 +854,11 @@ func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMi
 
 // confirmCompleted ends the migrations to this sp that the chain has completed. listed is what the index reports for
 // the block that the subscribe loop is at: a bucket stays in it while it migrates to this sp, and after a cancel or a
-// reject, with that event; it leaves it with the block that completes the migration. So a migration whose completing
-// transaction is saved as sent is complete once its bucket is not listed. An end that has begun goes on.
+// reject, with that event; it leaves it with the block that completes the migration. So a running migration is complete
+// once its bucket is not listed, also when the completing transaction is not saved as sent. An end that has begun goes on.
 func (s *BucketMigrateScheduler) confirmCompleted(listed []*types.ListMigrateBucketEvents) error {
-	sent := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE)
-	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(
-		[]int{sent, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE)})
+	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(append(slices.Clone(runningMigrationStates),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE)))
 	if err != nil {
 		return err
 	}
@@ -866,7 +869,7 @@ func (s *BucketMigrateScheduler) confirmCompleted(listed []*types.ListMigrateBuc
 		}
 	}
 	for _, record := range records {
-		if record.MigrateState == sent && migrating[record.BucketID] {
+		if migrationRunning(record.MigrateState) && migrating[record.BucketID] {
 			continue
 		}
 		ended := storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE
@@ -916,8 +919,23 @@ func (s *BucketMigrateScheduler) followMigrations(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// the migrations of this SP that a cancel or a reject can end; the others with such an event are done
+	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(append(slices.Clone(runningMigrationStates),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)))
+	if err != nil {
+		return err
+	}
+	open := make(map[uint64]bool, len(records))
+	for _, record := range records {
+		open[record.BucketID] = true
+	}
 	// make plan, start plan
 	for _, event := range events {
+		stopped := event.CancelEvent != nil || event.RejectEvent != nil
+		if stopped && event.Event != nil && !open[event.Event.BucketId.Uint64()] {
+			continue
+		}
 		log.CtxInfow(ctx, "loop subscribe bucket migrate event", "migration_bucket_event", event, "last_block", lastBlock, "sp_address", s.manager.baseApp.OperatorAddress())
 		if err = s.processEvents(event); err != nil {
 			log.CtxErrorw(ctx, "bucket migrate process error", "migration_bucket_event", event, "error", err)

@@ -3,6 +3,7 @@ package gfspclient
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -559,6 +560,19 @@ func TestGfSpClient_GetSwapOutApproval(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.wantedErrStr)
 				assert.Nil(t, result)
 			}
+		})
+	}
+}
+
+// Only the status for a missing permission is a refusal of the source sp. Every other one is a failure of the request.
+func TestGfSpClient_PostMigrateBucketRefused(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusBadRequest, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+			defer server.Close()
+			_, err := setup(t, context.Background()).PostMigrateBucket(context.Background(), server.URL, &gfsptask.GfSpBucketMigrationInfo{})
+			assert.Error(t, err)
+			assert.Equal(t, status == http.StatusUnauthorized, errors.Is(err, ErrNoPermission))
 		})
 	}
 }

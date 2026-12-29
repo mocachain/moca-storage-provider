@@ -79,6 +79,7 @@ type migrateWorld struct {
 	cancelSeen   bool
 	quotaErr     error // what the source SP answers when it is asked for the quota of the bucket
 	postErr      error // what the source SP answers when it is told how a migration ended
+	completeErr  error // what this SP gets back for the transaction that completes the migration
 	destGVGs     []uint32
 	firstDestGVG uint32 // the id of the first of them, 77 if it is not set
 	preDeducts   int
@@ -214,8 +215,10 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 		}).AnyTimes()
 	client.EXPECT().CompleteMigrateBucket(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, msg *storagetypes.MsgCompleteMigrateBucket) (string, error) {
-			w.set(func() { w.completed = append(w.completed, msg) })
-			return "tx", nil
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.completed = append(w.completed, msg)
+			return "tx", w.completeErr
 		}).AnyTimes()
 	client.EXPECT().PostMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
 		func(_ context.Context, _ string, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
@@ -612,4 +615,98 @@ func TestCancelledBucketMigrationIsNotTakenForCompleted(t *testing.T) {
 	require.Len(t, world.posts, 1)
 	require.False(t, world.posts[0].GetFinished())
 	require.Equal(t, uint64(300), world.posts[0].GetMigratedBytesSize())
+}
+
+// After a cancel the bucket can go to another SP, and the source SP then refuses the notice of this one. The migration
+// to this SP ends all the same, from each step it can be in, also when this SP sees the cancel after a restart. Its
+// record is free for the next migration once the pieces are cleaned up.
+func TestCancelledBucketMigrationEndsAfterTheBucketMovedOn(t *testing.T) {
+	const cleaning = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING)
+	cases := []struct {
+		name string
+		// run brings the migration to a step and returns the state that it has there
+		run func(t *testing.T, world *migrateWorld, process *migrateProcess) storetypes.BucketMigrationState
+	}{
+		{name: "while gvgs are copied", run: func(t *testing.T, world *migrateWorld, process *migrateProcess) storetypes.BucketMigrationState {
+			process.task(t, 18)
+			return storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING
+		}},
+		{name: "after the completing transaction", run: func(t *testing.T, world *migrateWorld, process *migrateProcess) storetypes.BucketMigrationState {
+			whole := process.task(t, 18)
+			whole.SetFinished(true)
+			require.NoError(t, process.manager.HandleMigrateGVGTask(context.Background(), whole))
+			return storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE
+		}},
+		{name: "while the notice waits for the source sp", run: func(t *testing.T, world *migrateWorld, process *migrateProcess) storetypes.BucketMigrationState {
+			process.task(t, 18)
+			world.set(func() { world.cancelSeen, world.postErr = true, errors.New("the source sp does not answer") })
+			process.poll(world)
+			return storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE
+		}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newMigrateStore(t)
+			world := &migrateWorld{
+				bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+				gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+			}
+			process := world.start(t, store)
+			process.poll(world)
+			step := tt.run(t, world, process)
+			// the state of a pushed task is saved after the push
+			require.Eventually(t, func() bool {
+				state, err := store.QueryMigrateBucketState(migrateTestBucket)
+				return err == nil && storetypes.BucketMigrationState(state) == step
+			}, 5*time.Second, 10*time.Millisecond, "the migration is not in the state %s", step)
+			process.kill()
+
+			world.set(func() {
+				world.bucketStatus, world.cancelSeen, world.postErr = storagetypes.BUCKET_STATUS_CREATED, true, gfspclient.ErrNoPermission
+			})
+			process = world.start(t, store)
+			process.poll(world)
+			state, err := store.QueryMigrateBucketState(migrateTestBucket)
+			require.NoError(t, err)
+			require.Equal(t, cleaning, state)
+			units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+			require.NoError(t, err)
+			require.Empty(t, units)
+			require.False(t, world.posts[len(world.posts)-1].GetFinished())
+		})
+	}
+}
+
+// A migration is complete when the chain says so, also when this SP got an error for the completing transaction and has
+// not saved it as sent.
+func TestBucketMigrationEndsWithoutTheAnswerToItsTransaction(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+		gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+		completeErr:  errors.New("no answer"),
+	}
+	process := world.start(t, store)
+	process.poll(world)
+	whole := process.task(t, 18)
+	whole.SetFinished(true)
+	require.Error(t, process.manager.HandleMigrateGVGTask(context.Background(), whole))
+	require.Len(t, world.completeMsgs(), 1)
+	state, err := store.QueryMigrateBucketState(migrateTestBucket)
+	require.NoError(t, err)
+	require.True(t, migrationRunning(state))
+	require.NotEqual(t, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE), state)
+
+	world.set(func() { world.bucketStatus, world.completeSeen = storagetypes.BUCKET_STATUS_CREATED, true })
+	process.poll(world)
+	state, err = store.QueryMigrateBucketState(migrateTestBucket)
+	require.NoError(t, err)
+	require.Equal(t, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED), state)
+	units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+	require.NoError(t, err)
+	require.Empty(t, units)
+	require.Len(t, world.posts, 1)
+	require.True(t, world.posts[0].GetFinished())
+	_, err = process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+	require.Error(t, err)
 }
