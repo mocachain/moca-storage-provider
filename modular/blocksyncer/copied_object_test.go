@@ -57,6 +57,25 @@ func TestCopiedObject(t *testing.T) {
 		object(t, "source", "object")
 		object(t, "target", "first")
 	})
+	t.Run("in a bucket with the name of a deleted one", func(t *testing.T) {
+		require.NoError(t, index.indexBlock(t,
+			&storagetypes.EventDeleteBucket{BucketName: "target", BucketId: sdkmath.NewUint(2), Owner: bob},
+			&storagetypes.EventCreateBucket{BucketName: "target", BucketId: sdkmath.NewUint(6), Owner: alice},
+		))
+		empty := *source
+		empty.ObjectName, empty.ObjectId, empty.PayloadSize = "empty object", sdkmath.NewUint(7), 0
+		copied := copyTo("target", 8)
+		copied.SrcObjectName, copied.SrcObjectId, copied.DstObjectName = empty.ObjectName, empty.ObjectId, "copy of an empty object"
+		require.NoError(t, index.indexBlock(t, &empty, copied))
+		row := object(t, "target", copied.DstObjectName)
+		require.Equal(t, common.HexToHash("6"), row.BucketID)
+		require.Equal(t, common.HexToAddress(alice), row.Owner)
+		var buckets []models.Bucket
+		index.rows(t, bsdb.BucketTableName, &buckets, "bucket_name = ?", "target")
+		require.Len(t, buckets, 1)
+		require.Equal(t, common.HexToHash("6"), buckets[0].BucketID)
+		require.Equal(t, "128000", buckets[0].ChargeSize.String())
+	})
 	t.Run("of an object from the same block", func(t *testing.T) {
 		source.ObjectName, source.ObjectId = "another object", sdkmath.NewUint(4)
 		require.NoError(t, index.indexBlock(t, source, copyTo("source", 5)))
