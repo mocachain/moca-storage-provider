@@ -653,6 +653,15 @@ var retryLoopMethods = []retryLoopMethod{
 			ReadPrice: sdkmath.LegacyNewDec(1), FreeReadQuota: 1, StorePrice: sdkmath.LegacyNewDec(1),
 		})
 	}, func(c *MocaChainSignClient) *uint64 { return &c.operatorAccNonce }},
+	{"SealObjectEvm", SignSeal, func(ctx context.Context, c *MocaChainSignClient) (string, error) {
+		return c.SealObjectEvm(ctx, SignSeal, &storagetypes.MsgSealObject{BucketName: "bucket", ObjectName: "object"})
+	}, func(c *MocaChainSignClient) *uint64 { return &c.sealAccNonce }},
+	{"SealObjectV2Evm", SignSeal, func(ctx context.Context, c *MocaChainSignClient) (string, error) {
+		return c.SealObjectV2Evm(ctx, SignSeal, &storagetypes.MsgSealObjectV2{BucketName: "bucket", ObjectName: "object"})
+	}, func(c *MocaChainSignClient) *uint64 { return &c.sealAccNonce }},
+	{"RejectUnSealObjectEvm", SignSeal, func(ctx context.Context, c *MocaChainSignClient) (string, error) {
+		return c.RejectUnSealObjectEvm(ctx, SignSeal, &storagetypes.MsgRejectSealObject{BucketName: "bucket", ObjectName: "object"})
+	}, func(c *MocaChainSignClient) *uint64 { return &c.sealAccNonce }},
 }
 
 // newStaleNonceScenario builds a client whose nonce cache for m's scope is set

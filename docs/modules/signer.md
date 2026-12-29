@@ -81,9 +81,43 @@ Before signing, the signer asks the node to estimate the exact call
 
 ### Waiting for the block
 
-An account sends its next transaction when the one before it is in a block. The signer asks the node for the
-receipt every `[Chain] EvmReceiptPollIntervalMs` milliseconds (default 300, at most 10000), for the first time one
+An account sends its next transaction when the one before it is in a block, except for seals
+([below](#seals-in-flight)). The signer asks the node for the receipt every
+`[Chain] EvmReceiptPollIntervalMs` milliseconds (default 300, at most 10000), for the first time one
 interval after sending. A longer interval means fewer queries and more time between two transactions.
+
+### Seals in flight
+
+The seal account sends the next seal while earlier ones still wait for their block, at the nonces
+N, N+1, N+2 and so on. `[Chain] EvmSealsInFlight` (default 8, at most 64) is how many may wait at a
+time; 1 sends a seal only after the receipt of the one before.
+
+- Each seal is recorded in the SP DB before it is sent, as a row in state `optimistic`. An object has
+  at most one seal in flight.
+- One loop per signer asks for the receipts, oldest nonce first, every `EvmReceiptPollIntervalMs`. While
+  no block comes that is one query per interval, however many seals wait.
+- A seal that reverts in its block has used its nonce: its request gets the error, and the seals behind
+  it go on.
+- The account stops sending when the node refuses a nonce, when the answer to a send stays unknown, when
+  the oldest seal has no receipt for 10 seconds, when a row was resolved by hand, and after a restart or a
+  new lease with open rows. The signer then settles every open row from its receipt or from the
+  [chain evidence](../signer-evm-disposition.md#automatic-disposition-by-the-signer), or sends the same
+  bytes again, in the order of the nonces. When no row is open it reads the account nonce from the chain
+  and goes on.
+- A rejected seal uses the same account. It waits until no seal is in flight, and new seals wait for it.
+- The transactions go to the first `[Chain] RpcAddress`, which should name one node. A node refuses a
+  nonce until it has the one before, so with several nodes behind the address the account stops and
+  settles its open rows each time a seal reaches another node first.
+- When the oldest seal becomes `blocked_unknown(dropped)`, the seals behind it become
+  `blocked_unknown(nonce_gap)`: up to `EvmSealsInFlight` objects at a time. Each is released when a later
+  transaction of the account has used its nonce, so they stay blocked while the account sends nothing.
+
+The operator and gc accounts always wait for the receipt.
+
+Versions without `EvmSealsInFlight` do not know the state `optimistic`: they refuse to seal the objects
+of such rows again and cannot remove the rows. Before going back to one, set `EvmSealsInFlight = 1`,
+restart, and wait until `moca-sp signer-evm list` shows no optimistic row. If rows are left, a later
+upgrade settles them.
 
 ### Chain requirement and rollout order
 

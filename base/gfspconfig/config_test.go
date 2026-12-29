@@ -67,6 +67,7 @@ func TestDefaultConfigIncludesExplicitEvmGasPriceWei(t *testing.T) {
 	assert.Equal(t, uint64(20_000_000_000), cfg.Chain.MaxEvmGasPriceWei)
 	assert.Equal(t, DefaultEvmGasMarginPercent, cfg.Chain.EvmGasMarginPercent)
 	assert.Equal(t, DefaultEvmReceiptPollIntervalMs, cfg.Chain.EvmReceiptPollIntervalMs)
+	assert.Equal(t, DefaultEvmSealsInFlight, cfg.Chain.EvmSealsInFlight)
 	assert.Equal(t, "required", cfg.Gateway.PeerApprovalAuthMode)
 }
 

@@ -31,6 +31,12 @@ const DefaultEvmReceiptPollIntervalMs uint64 = 300
 // MaxEvmReceiptPollIntervalMs bounds EvmReceiptPollIntervalMs. The wait for a receipt ends after five minutes.
 const MaxEvmReceiptPollIntervalMs uint64 = 10_000
 
+// DefaultEvmSealsInFlight is how many seals may wait for their receipts at a time.
+const DefaultEvmSealsInFlight uint64 = 8
+
+// MaxEvmSealsInFlight bounds EvmSealsInFlight. Every open seal is checked before the account sends again after a stop.
+const MaxEvmSealsInFlight uint64 = 64
+
 // MaxEvmGasMarginPercent bounds EvmGasMarginPercent. Above 100% the fee market's
 // minimum charge (half the gas limit) exceeds the gas the transaction uses.
 const MaxEvmGasMarginPercent uint64 = 100
@@ -167,6 +173,7 @@ type ChainConfig struct {
 	MaxEvmGasPriceWei                    uint64   `comment:"optional; maximum EVM gas price in wei"`
 	EvmGasMarginPercent                  uint64   `comment:"optional; percent added to each EVM transaction's gas estimate, at most 100, default 25"`
 	EvmReceiptPollIntervalMs             uint64   `comment:"optional; milliseconds between two queries for the receipt of a sent EVM transaction, at most 10000, default 300"`
+	EvmSealsInFlight                     uint64   `comment:"optional; how many seals may wait for their receipts at a time, at most 64, 1 sends a seal only after the receipt of the one before, default 8"`
 	SealGasLimit                         uint64   `comment:"optional; upper bound for the estimated gas limit"`
 	SealFeeAmount                        uint64   `comment:"optional"`
 	RejectSealGasLimit                   uint64   `comment:"optional; upper bound for the estimated gas limit"`
@@ -389,6 +396,7 @@ func DefaultConfig() *GfSpConfig {
 			MaxEvmGasPriceWei:        DefaultMaxEvmGasPriceWei,
 			EvmGasMarginPercent:      DefaultEvmGasMarginPercent,
 			EvmReceiptPollIntervalMs: DefaultEvmReceiptPollIntervalMs,
+			EvmSealsInFlight:         DefaultEvmSealsInFlight,
 		},
 		Log: LogConfig{
 			Path: "./logs",

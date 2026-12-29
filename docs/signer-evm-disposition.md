@@ -21,8 +21,13 @@ CometBFT RPC (`[Chain] ChainAddress`), the Cosmos transaction that carried the h
 | C > N, and the transaction is in a block with a non-zero code (for example a node that aborts the execution records only the Cosmos result, with no EVM receipt) | deletes the pending row: the transaction failed and left no state (V1), so the operation may be signed again | `auto_resolved_failed` |
 | C > N, and no transaction carries the hash | turns the row into `blocked_unknown(receipt_missing)` | `auto_blocked_receipt_missing` |
 | C = N, P = C (nothing of this sender in the mempool), and the node refuses the re-sent bytes for a reason other than the nonce (insufficient funds or fee, failed validation) | turns the row into `blocked_unknown(dropped)` | `auto_blocked_dropped` |
-| C < N, P = C, and the node refuses the re-sent bytes as nonce too high | turns the row into `blocked_unknown(nonce_gap)`, as `--accept-gap` does | `auto_blocked_nonce_gap` |
+| C < N, P = C, the node refuses the re-sent bytes as nonce too high, and the signer has no open transaction at nonce C | turns the row into `blocked_unknown(nonce_gap)`, as `--accept-gap` does | `auto_blocked_nonce_gap` |
 | anything else: our transaction waits in the mempool, the original was included without a failure code, an RPC fails or serves another chain, the index is disabled | keeps re-sending the identical bytes; the scope stays blocked | none |
+
+The seal account can have several `optimistic` rows instead of a pending one
+([Seals in flight](modules/signer.md#seals-in-flight)). When it stops sending, the signer
+checks each of them, at most every 10 seconds, in the order of the nonces and by the same
+table. The account goes on when no optimistic row is left.
 
 A `blocked_unknown` outcome blocks only its operation, never re-signs it, and frees the
 scope: the next transaction of the key takes the chain nonce C. For `dropped` and
@@ -78,7 +83,8 @@ moca-sp -c config.toml signer-evm dispose-outcome --outcome-id ID --operator NAM
 ```
 
 Take `--tx-hash`, `--scope` and `--outcome-id` from `moca-sp -c config.toml signer-evm list`. Every
-command accepts `--json`.
+command accepts `--json`. `resolve` takes a pending or an optimistic transaction; the outcome
+commands refuse the id of an optimistic row (exit 3).
 
 ## What a decision rests on
 

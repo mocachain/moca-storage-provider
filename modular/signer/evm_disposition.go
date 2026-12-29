@@ -482,9 +482,24 @@ func (d *evmDisposer) describe(evidence *signedTxEvidence) {
 	d.report.Operation = evidence.Operation.Hex()
 }
 
+// findOpen returns the scope's optimistic row of --tx-hash if there is one,
+// else its pending row.
+func (d *evmDisposer) findOpen(ctx context.Context, scope SignType) (*pendingRecord, error) {
+	optimistic, err := d.store.ListOptimistic(ctx, d.req.ChainID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range optimistic {
+		if row.Scope == scope && row.TxHash == d.req.TxHash {
+			return &row, nil
+		}
+	}
+	return d.store.GetPending(ctx, d.req.ChainID, scope)
+}
+
 func (d *evmDisposer) resolve(ctx context.Context) {
 	scope := SignType(d.req.Scope)
-	pending, err := d.store.GetPending(ctx, d.req.ChainID, scope)
+	pending, err := d.findOpen(ctx, scope)
 	if err != nil {
 		d.fail(EvmDisposeExitError, "failed to read the pending row: %v", err)
 		return
@@ -562,7 +577,7 @@ func (d *evmDisposer) resolve(ctx context.Context) {
 		d.reject(ctx, base, EvmDisposeExitNotProven, "not probed: a dry run never re-sends the bytes, so the nonce gap (branch g) cannot be decided")
 		return
 	default:
-		d.reject(ctx, base, EvmDisposeExitNotProven, "the chain does not decide the pending transaction (%s); it stays pending", sample.Branch)
+		d.reject(ctx, base, EvmDisposeExitNotProven, "the chain does not decide the pending transaction (%s); it stays %s", sample.Branch, pending.state())
 		return
 	}
 
@@ -571,7 +586,7 @@ func (d *evmDisposer) resolve(ctx context.Context) {
 		auditEvent.OutcomeID = uint64Ptr(pending.ID)
 		auditEvent.OutcomeState = result.State
 		auditEvent.OutcomeReason = result.Reason
-		d.report.Action = fmt.Sprintf("turn pending %d into outcome %d (%s", pending.ID, pending.ID, result.State)
+		d.report.Action = fmt.Sprintf("turn %s %d into outcome %d (%s", pending.state(), pending.ID, pending.ID, result.State)
 		if result.Reason != "" {
 			d.report.Action += ", " + result.Reason
 		}
@@ -583,7 +598,7 @@ func (d *evmDisposer) resolve(ctx context.Context) {
 		d.report.State = string(result.State)
 		d.report.Reason = result.Reason
 	} else {
-		d.report.Action = fmt.Sprintf("delete pending %d; the operation may be signed again", pending.ID)
+		d.report.Action = fmt.Sprintf("delete %s %d; the operation may be signed again", pending.state(), pending.ID)
 	}
 	if d.req.DryRun {
 		return
@@ -594,8 +609,7 @@ func (d *evmDisposer) resolve(ctx context.Context) {
 	defer cancel()
 	err = d.store.ManualResolvePending(wctx, *pending, result, auditEvent)
 	if isEvmCommitUnknown(err) {
-		current, readErr := d.store.GetPending(wctx, d.req.ChainID, scope)
-		if readErr == nil && (current == nil || current.ID != pending.ID) {
+		if open, readErr := stillOpen(wctx, d.store, *pending); readErr == nil && !open {
 			if done, readErr := d.store.HasAudit(wctx, d.req.ChainID, event, pending.TxHash, 0); readErr == nil && done {
 				err = nil
 			}

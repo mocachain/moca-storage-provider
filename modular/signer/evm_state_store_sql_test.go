@@ -587,3 +587,181 @@ func TestSignerEvmMySQLRetainRollsBackWithAudit(t *testing.T) {
 		t.Fatal("outcome audit survived rollback")
 	}
 }
+
+// Optimistic rows share a scope with each other, one per operation, and each
+// transition acts on its own row.
+func TestSignerEvmMySQLOptimisticRows(t *testing.T) {
+	env := newMySQLEvmEnv(t, true)
+	user := "sevm_op_" + env.database[len(env.database)-6:]
+	env.exec(t, fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY 'rtpass'", user))
+	t.Cleanup(func() { _, _ = env.root.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", user)) })
+	for _, grant := range signerEvmRuntimeGrants(env.database, user) {
+		env.exec(t, grant)
+	}
+	store := newSQLEvmStateStore(env.open(t, user, "rtpass").DB())
+	ctx := context.Background()
+	fence := env.lease(t, store, "a", time.Minute)
+	record := func(scope SignType, nonce uint64, optimistic bool) pendingRecord {
+		t.Helper()
+		evidence, pending := recordArgs(t, signFakeTx(t, nonce, 1), scope, ethcmn.BigToHash(new(big.Int).SetUint64(nonce)))
+		pending.Optimistic = optimistic
+		recorded, err := store.Record(ctx, fence, evidence, pending)
+		if err != nil {
+			t.Fatalf("record nonce %d: %v", nonce, err)
+		}
+		return recorded
+	}
+	rows := map[uint64]pendingRecord{}
+	for _, nonce := range []uint64{9, 7, 8, 10, 11, 12} {
+		rows[nonce] = record(SignSeal, nonce, true)
+	}
+	reject := record(SignSeal, 20, false)
+	operator := record(SignOperator, 30, false)
+
+	open, err := store.ListOptimistic(ctx, fakeEvmChainID)
+	if err != nil || len(open) != len(rows) {
+		t.Fatalf("optimistic rows: %+v %v", open, err)
+	}
+	for i, row := range open {
+		if row != rows[uint64(7+i)] {
+			t.Fatalf("row %d is %+v, want %+v", i, row, rows[uint64(7+i)])
+		}
+	}
+	if pending, err := store.ListPending(ctx, fakeEvmChainID); err != nil || len(pending) != 2 || pending[0] != reject || pending[1] != operator {
+		t.Fatalf("pending rows: %+v %v", pending, err)
+	}
+	if pending, err := store.GetPending(ctx, fakeEvmChainID, SignSeal); err != nil || pending == nil || pending.ID != reject.ID {
+		t.Fatalf("seal pending: %+v %v", pending, err)
+	}
+	if outcomes, err := store.ListOutcomes(ctx, fakeEvmChainID); err != nil || len(outcomes) != 0 {
+		t.Fatalf("optimistic rows listed as outcomes: %+v %v", outcomes, err)
+	}
+	for _, read := range []func() (*outcomeRecord, error){
+		func() (*outcomeRecord, error) {
+			return store.GetOutcome(ctx, fakeEvmChainID, SignSeal, rows[7].Operation)
+		},
+		func() (*outcomeRecord, error) { return store.GetOutcomeByID(ctx, fakeEvmChainID, rows[7].ID) },
+	} {
+		if row, err := read(); err != nil || row == nil || row.ID != rows[7].ID || row.State != evmOutcomeOptimistic {
+			t.Fatalf("the operation's row: %+v %v", row, err)
+		}
+	}
+	if n := env.count(t, "signer_evm_audit", "event = ? AND detail = 'optimistic'", evmAuditRecorded); n != len(rows) {
+		t.Fatalf("%d recorded audits name the state", n)
+	}
+
+	// The operation has a row: neither state is accepted a second time.
+	for _, optimistic := range []bool{true, false} {
+		evidence, pending := recordArgs(t, signFakeTx(t, 40, 1), SignSeal, rows[7].Operation)
+		pending.Optimistic = optimistic
+		if _, err := store.Record(ctx, fence, evidence, pending); !errors.Is(err, errEvmStateConflict) {
+			t.Fatalf("a second row for the operation (optimistic=%t): %v", optimistic, err)
+		}
+	}
+
+	// A row that is not what the caller decided on stays.
+	wrongHash := rows[7]
+	wrongHash.TxHash = ethcmn.HexToHash("0xbad")
+	if _, err := store.ResolvePending(ctx, fence, wrongHash, pendingTerminal{Kind: terminalFailed}); !errors.Is(err, errEvmStateConflict) {
+		t.Fatalf("another hash: %v", err)
+	}
+	asPending := rows[7]
+	asPending.Optimistic = false
+	if _, err := store.ResolvePending(ctx, fence, asPending, pendingTerminal{Kind: terminalFailed}); !errors.Is(err, errEvmStateConflict) {
+		t.Fatalf("an optimistic row as the pending one: %v", err)
+	}
+	if err := store.ConsumeOutcome(ctx, fence, outcomeRecord{ID: rows[7].ID, ChainID: fakeEvmChainID, Scope: SignSeal,
+		Operation: rows[7].Operation}); !errors.Is(err, errEvmStateConflict) {
+		t.Fatalf("consume of an optimistic row: %v", err)
+	}
+	if err := store.ManualSettleOutcome(ctx, outcomeRecord{ID: rows[7].ID, SignedTxID: rows[7].SignedTxID, ChainID: fakeEvmChainID,
+		Scope: SignSeal, Operation: rows[7].Operation}, []evmOutcomeState{evmOutcomeBlockedUnknown}, nil,
+		evmAuditEvent{Event: evmAuditManualReleaseUnknown}); !errors.Is(err, errEvmStateConflict) {
+		t.Fatalf("release of an optimistic row: %v", err)
+	}
+	if n := env.count(t, "signer_evm_state", "state = 'optimistic'"); n != len(rows) {
+		t.Fatalf("%d optimistic rows left, want %d", n, len(rows))
+	}
+
+	// Every way a row can end.
+	if err := store.MarkAmbiguous(ctx, fence, rows[7]); err != nil {
+		t.Fatal(err)
+	}
+	if n := env.count(t, "signer_evm_state", "ambiguous = 1"); n != 1 {
+		t.Fatalf("%d rows are ambiguous", n)
+	}
+	if _, err := store.ResolvePending(ctx, fence, rows[7], pendingTerminal{Kind: terminalSuccessConsume}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ResolvePending(ctx, fence, rows[7], pendingTerminal{Kind: terminalSuccessConsume}); !errors.Is(err, errEvmRowGone) {
+		t.Fatalf("a row that is gone: %v", err)
+	}
+	kept, err := store.ResolvePending(ctx, fence, rows[8], pendingTerminal{Kind: terminalSuccessKeep, Source: evmOutcomeSourceResolve})
+	if err != nil || kept.ID != rows[8].ID {
+		t.Fatalf("keep: %+v %v", kept, err)
+	}
+	if _, err := store.ResolvePending(ctx, fence, rows[8], pendingTerminal{Kind: terminalFailed}); !errors.Is(err, errEvmRowGone) {
+		t.Fatalf("a row that became an outcome: %v", err)
+	}
+	if _, err := store.ResolvePending(ctx, fence, rows[9], pendingTerminal{Kind: terminalFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AutoResolvePending(ctx, fence, rows[10], autoBlocked(evmReasonDropped), rows[10].audit(evmAuditAutoBlockedDropped)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ManualResolvePending(ctx, rows[11], nil, rows[11].audit(evmAuditManualResolveFailed)); err != nil {
+		t.Fatal(err)
+	}
+	env.failAuditTrigger(t, evmAuditResolvedFailed, rows[12].TxHash)
+	if _, err := store.ResolvePending(ctx, fence, rows[12], pendingTerminal{Kind: terminalFailed}); err == nil {
+		t.Fatal("audit failure must roll back the transition")
+	}
+	if open, err := store.ListOptimistic(ctx, fakeEvmChainID); err != nil || len(open) != 1 || open[0].ID != rows[12].ID {
+		t.Fatalf("optimistic rows at the end: %+v %v", open, err)
+	}
+	if n := env.count(t, "signer_evm_state", "state = 'succeeded'"); n != 1 {
+		t.Fatalf("%d succeeded rows", n)
+	}
+	if n := env.count(t, "signer_evm_state", "state = 'blocked_unknown'"); n != 1 {
+		t.Fatalf("%d blocked rows", n)
+	}
+	if n := env.count(t, "signer_evm_state", "state = 'pending'"); n != 2 {
+		t.Fatalf("%d pending rows", n)
+	}
+}
+
+// Seals are recorded while the results of earlier ones are written.
+func TestSignerEvmMySQLOptimisticConcurrentWrites(t *testing.T) {
+	env := newMySQLEvmEnv(t, true)
+	ctx := context.Background()
+	fence := env.lease(t, env.sql, "a", time.Minute)
+	const workers, each = 8, 10
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range each {
+				nonce := uint64(worker*each + i)
+				evidence, pending := recordArgs(t, signFakeTx(t, nonce, 1), SignSeal, ethcmn.BigToHash(new(big.Int).SetUint64(nonce+1)))
+				pending.Optimistic = true
+				recorded, err := env.sql.Record(ctx, fence, evidence, pending)
+				if err != nil {
+					t.Errorf("record %d: %v", nonce, err)
+					return
+				}
+				if _, err := env.sql.ResolvePending(ctx, fence, recorded, pendingTerminal{Kind: terminalSuccessConsume}); err != nil {
+					t.Errorf("resolve %d: %v", nonce, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := env.count(t, "signer_evm_state", ""); n != 0 {
+		t.Fatalf("%d rows left", n)
+	}
+	if n := env.count(t, "signer_evm_audit", "event = ?", evmAuditOutcomeConsumed); n != workers*each {
+		t.Fatalf("%d results in the audit, want %d", n, workers*each)
+	}
+}

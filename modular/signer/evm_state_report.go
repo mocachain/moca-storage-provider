@@ -12,7 +12,7 @@ import (
 	evmostypes "github.com/mocachain/moca/v2/types"
 )
 
-// EvmStateRow is one pending or active outcome row as 'signer-evm list'
+// EvmStateRow is one pending, optimistic or active outcome row as 'signer-evm list'
 // shows it, with the result of the evidence check V(e).
 type EvmStateRow struct {
 	Kind           string `json:"kind"`
@@ -46,13 +46,14 @@ type EvmStateReport struct {
 	ChainID         string        `json:"chain_id"`
 	EvmChainID      uint64        `json:"evm_chain_id"`
 	Pending         []EvmStateRow `json:"pending"`
+	Optimistic      []EvmStateRow `json:"optimistic"`
 	Outcomes        []EvmStateRow `json:"outcomes"`
 	Lease           *EvmLeaseView `json:"lease,omitempty"`
 	ForeignChainIDs []string      `json:"foreign_chain_ids,omitempty"`
 }
 
-// InspectEvmState reads the pending rows, the active outcomes and the lease
-// of chainID and runs V(e) on every row. It writes nothing.
+// InspectEvmState reads the pending and optimistic rows, the active outcomes
+// and the lease of chainID and runs V(e) on every row. It writes nothing.
 func InspectEvmState(ctx context.Context, db *gorm.DB, chainID string) (*EvmStateReport, error) {
 	evmChainID, err := evmostypes.ParseChainID(chainID)
 	if err != nil {
@@ -65,17 +66,21 @@ func InspectEvmState(ctx context.Context, db *gorm.DB, chainID string) (*EvmStat
 	if report.ForeignChainIDs, err = store.ForeignChainIDs(ctx, chainID); err != nil {
 		return nil, err
 	}
-	pendings, err := store.ListPending(ctx, chainID)
+	open, err := st.listOpen(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range pendings {
-		row := EvmStateRow{Kind: "pending", ID: p.ID, Scope: string(p.Scope), From: p.From.Hex(), Nonce: p.Nonce,
+	for _, p := range open {
+		row := EvmStateRow{Kind: p.state(), ID: p.ID, Scope: string(p.Scope), From: p.From.Hex(), Nonce: p.Nonce,
 			TxHash: p.TxHash.Hex(), Operation: p.Operation.Hex(), Ambiguous: p.Ambiguous, SignedTxID: p.SignedTxID}
 		if err := inspectEvidence(ctx, st, p.ref(), &row); err != nil {
 			return nil, err
 		}
-		report.Pending = append(report.Pending, row)
+		if p.Optimistic {
+			report.Optimistic = append(report.Optimistic, row)
+		} else {
+			report.Pending = append(report.Pending, row)
+		}
 	}
 	outcomes, err := store.ListOutcomes(ctx, chainID)
 	if err != nil {

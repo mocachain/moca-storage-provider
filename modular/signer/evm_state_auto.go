@@ -17,8 +17,9 @@ import (
 //
 // A pending row blocks its scope: nothing else is signed with the key while
 // the recorded bytes may still be included. The checks here end a pending
-// row that has no receipt, or settle a blocked_unknown outcome, when the
-// chain shows how the transaction ended. None of them lets an operation be
+// row (or an optimistic one, evm_optimistic.go) that has no receipt, or
+// settle a blocked_unknown outcome, when the chain shows how the transaction
+// ended. None of them lets an operation be
 // signed again while it may still execute. A row is deleted only when the
 // chain proves the transaction did not run (it was included and failed, or
 // another transaction of this signer used its nonce). Every other automatic
@@ -110,7 +111,6 @@ func (c *evmAutoChain) checkCosmos(ctx context.Context, chainID string) error {
 // evmAutoObservation is the first sighting of a conclusion that waits for a
 // second one at a higher height.
 type evmAutoObservation struct {
-	txHash ethcmn.Hash
 	reason string
 	height uint64
 }
@@ -121,18 +121,17 @@ func (st *evmState) observe(scope SignType, txHash ethcmn.Hash, reason string, h
 	mem := st.memory(scope)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	seen := mem.autoSeen
-	if seen != nil && seen.txHash == txHash && seen.reason == reason {
+	if seen, ok := mem.autoSeen[txHash]; ok && seen.reason == reason {
 		return height > seen.height
 	}
-	mem.autoSeen = &evmAutoObservation{txHash: txHash, reason: reason, height: height}
+	mem.autoSeen[txHash] = evmAutoObservation{reason: reason, height: height}
 	return false
 }
 
-func (st *evmState) forgetObservation(scope SignType) {
+func (st *evmState) forgetObservation(scope SignType, txHash ethcmn.Hash) {
 	mem := st.memory(scope)
 	st.mu.Lock()
-	mem.autoSeen = nil
+	delete(mem.autoSeen, txHash)
 	st.mu.Unlock()
 }
 
@@ -148,10 +147,10 @@ func (st *evmState) outcomeCheckDue(id uint64, now time.Time) bool {
 	return true
 }
 
-// autoDisposePending runs the checks above for a pending row without a
-// receipt. moved means the row is gone (ended here, or by someone else) and
-// the caller reads the state again; sent means the recorded bytes were
-// re-sent here. Without an automatic chain it does nothing.
+// autoDisposePending runs the checks above for a pending or optimistic row
+// without a receipt. moved means the row is gone (ended here, or by someone
+// else) and the caller reads the state again; sent means the recorded bytes
+// were re-sent here. Without an automatic chain it does nothing.
 func (client *MocaChainSignClient) autoDisposePending(ctx context.Context, st *evmState, fence evmFence, scope SignType,
 	pending pendingRecord, signedTx *types.Transaction,
 ) (moved, sent bool, err error) {
@@ -204,7 +203,7 @@ func (client *MocaChainSignClient) autoDisposePending(ctx context.Context, st *e
 			return moved, false, err
 		case view != nil:
 			// Included without a failure code: its receipt decides, wait for it.
-			st.forgetObservation(scope)
+			st.forgetObservation(scope, pending.TxHash)
 			return false, false, nil
 		}
 		if !st.observe(scope, pending.TxHash, evmReasonReceiptMissing, height) {
@@ -224,7 +223,7 @@ func (client *MocaChainSignClient) autoDisposePending(ctx context.Context, st *e
 	}
 	if pendingNonce != chainNonce {
 		// A transaction of this sender waits in the node's mempool.
-		st.forgetObservation(scope)
+		st.forgetObservation(scope, pending.TxHash)
 		return false, false, nil
 	}
 	resendCtx, cancelResend := context.WithTimeout(ctx, evmResendTimeout)
@@ -237,10 +236,11 @@ func (client *MocaChainSignClient) autoDisposePending(ctx context.Context, st *e
 	switch {
 	case chainNonce == pending.Nonce && classified == evmSendRejected:
 		reason, event.Event = evmReasonDropped, evmAuditAutoBlockedDropped
-	case chainNonce < pending.Nonce && classified == evmSendNonceRejected && isEvmNonceHighError(sendErr.Error()):
+	case chainNonce < pending.Nonce && classified == evmSendNonceRejected && isEvmNonceHighError(sendErr.Error()) &&
+		!st.flights.hasNonce(scope, chainNonce): // an open transaction at the chain nonce still closes the gap
 		reason, event.Event = evmReasonNonceGap, evmAuditAutoBlockedNonceGap
 	default:
-		st.forgetObservation(scope)
+		st.forgetObservation(scope, pending.TxHash)
 		return false, true, nil
 	}
 	if !st.observe(scope, pending.TxHash, reason, height) {
@@ -264,8 +264,9 @@ func withCosmosEvidence(event evmAuditEvent, view *CosmosTxView) evmAuditEvent {
 	return event
 }
 
-// applyAutoPending deletes the pending row (result nil) or turns it into the
-// outcome result, then lets the scope sign from nextNonce. moved is true when
+// applyAutoPending deletes the pending or optimistic row (result nil) or turns
+// it into the outcome result, then lets the scope sign from nextNonce; after
+// optimistic rows the next seal reads the nonce itself. moved is true when
 // the row is gone, including when someone else removed it first.
 func (client *MocaChainSignClient) applyAutoPending(ctx context.Context, st *evmState, fence evmFence, scope SignType,
 	pending pendingRecord, result *outcomeRecord, event evmAuditEvent, nextNonce uint64,
@@ -277,8 +278,7 @@ func (client *MocaChainSignClient) applyAutoPending(ctx context.Context, st *evm
 	defer cancel()
 	err := st.store.AutoResolvePending(wctx, fence, pending, result, event)
 	if isEvmCommitUnknown(err) {
-		current, readErr := st.store.GetPending(wctx, st.chainID, scope)
-		if readErr == nil && (current == nil || current.ID != pending.ID) {
+		if open, readErr := stillOpen(wctx, st.store, pending); readErr == nil && !open {
 			if done, readErr := st.store.HasAudit(wctx, st.chainID, event.Event, pending.TxHash, 0); readErr == nil && done {
 				err = nil
 			}
@@ -291,10 +291,10 @@ func (client *MocaChainSignClient) applyAutoPending(ctx context.Context, st *evm
 		return false, fmt.Errorf("failed to record %s for %s: %w", event.Event, pending.TxHash.Hex(), err)
 	}
 	st.clearLastSeen(scope, pending.ID)
-	st.forgetObservation(scope)
+	st.forgetObservation(scope, pending.TxHash)
 	// No transaction of the key is in flight any more: the next one takes the
 	// chain nonce. A row of an earlier key does not touch the current key's.
-	if addr, ok := client.keyAddress(scope); ok && addr == pending.From {
+	if addr, ok := client.keyAddress(scope); ok && addr == pending.From && !pending.Optimistic {
 		if cache := client.nonceCache(scope); cache != nil {
 			*cache = nextNonce
 		}
