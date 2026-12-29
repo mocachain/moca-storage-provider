@@ -207,7 +207,7 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 					copy := persisted
 					return []*spdb.RecoverFailedObject{&copy}, nil
 				}).Times(2)
-				client.EXPECT().GetObjectByID(gomock.Any(), uint64(100)).Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 11}, nil).Times(2)
+				con.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 11}, nil).Times(2)
 				db.EXPECT().GetObjectIntegrity(uint64(100), int32(0)).Return(nil, gorm.ErrRecordNotFound).Times(2)
 				round := 0
 				db.EXPECT().GetReplicatePieceChecksum(uint64(100), uint32(0), int32(0)).DoAndReturn(func(uint64, uint32, int32) ([]byte, error) {

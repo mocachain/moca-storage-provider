@@ -2,7 +2,7 @@ package storage
 
 import (
 	"bytes"
-	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -67,7 +67,7 @@ func Test_checksumReaderRead(t *testing.T) {
 			},
 			buf:       []byte("test"),
 			wantedN:   0,
-			wantedErr: errors.New("failed to verify checksum: 0 != 5"),
+			wantedErr: fmt.Errorf("%w: 0 != 5", ErrChecksumMismatch),
 		},
 	}
 	for _, tt := range cases {

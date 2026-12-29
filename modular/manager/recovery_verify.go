@@ -1,39 +1,62 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"fmt"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mocachain/moca-common/go/hash"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+
+	"github.com/mocachain/moca-storage-provider/store/piecestore/storage"
+	"github.com/mocachain/moca-storage-provider/util"
 )
 
-// Deletion is classified only at the chain-query adapter, never from store/index errors.
+const (
+	// recoveryObjectQueryTimeout bounds one chain query for an object under recovery
+	recoveryObjectQueryTimeout = 10 * time.Second
+	// recoveryPieceReadTimeout bounds one read of a stored piece during verification
+	recoveryPieceReadTimeout = 30 * time.Second
+)
+
+// errRecoveryObjectDeleted means that the chain no longer has the object
 var errRecoveryObjectDeleted = errors.New("recovery object deleted on chain")
 
-func (m *ManageModular) queryRecoveryObject(ctx context.Context, id string) (*storagetypes.ObjectInfo, error) {
-	child, cancel := context.WithTimeout(ctx, 10*time.Second)
+// queryRecoveryObject reads the object from the chain, errRecoveryObjectDeleted if it is gone.
+func (m *ManageModular) queryRecoveryObject(objectID uint64) (*storagetypes.ObjectInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryObjectQueryTimeout)
 	defer cancel()
-	object, err := m.baseApp.Consensus().QueryObjectInfoByID(child, id)
+	object, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(objectID))
+	if err != nil && isNotFound(err) {
+		return nil, errRecoveryObjectDeleted
+	}
+	return object, err
+}
+
+// holdsPiece reports whether the stored piece has the expected checksum. A missing or damaged piece
+// is not held; any other piece store error is returned.
+func (m *ManageModular) holdsPiece(key string, checksum []byte) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryPieceReadTimeout)
+	defer cancel()
+	data, err := m.baseApp.PieceStore().GetPiece(ctx, key, 0, -1)
 	if err != nil {
-		// Preserve the repository's chain-query contract until target-chain RPC
-		// evidence supports a typed mapping. Transport failures are never deletion.
-		code := status.Code(err)
-		transport := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || code == codes.Canceled || code == codes.DeadlineExceeded || code == codes.Unavailable
-		if child.Err() == nil && !transport && (errors.Is(err, storagetypes.ErrNoSuchObject) || strings.Contains(err.Error(), "No such object")) {
-			return nil, errRecoveryObjectDeleted
+		if isPieceLost(err) {
+			return false, nil
 		}
-		return nil, err
+		return false, err
 	}
-	if child.Err() != nil {
-		return nil, child.Err()
-	}
-	if object == nil || object.Id.IsNil() || object.Id.String() != id {
-		return nil, fmt.Errorf("invalid chain object response")
-	}
-	return object, nil
+	return bytes.Equal(hash.GenerateChecksum(data), checksum), nil
+}
+
+// isPieceLost reports whether a piece store error means that the piece is missing or damaged.
+func isPieceLost(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, storage.ErrNoSuchObject) ||
+		errors.Is(err, storage.ErrInvalidChecksum) ||
+		errors.Is(err, storage.ErrChecksumMismatch) ||
+		strings.Contains(err.Error(), s3.ErrCodeNoSuchKey)
 }

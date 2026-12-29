@@ -17,7 +17,6 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
-	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/x/storage/types"
 	types2 "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"gorm.io/gorm"
@@ -558,7 +557,14 @@ func (s *RecoverFailedObjectScheduler) Start() {
 		log.Debugw("retrieved recover failed object", "recoverFailedObjects", recoverFailedObjects)
 	out:
 		for _, o := range recoverFailedObjects {
-			objectInfo, err := s.manager.baseApp.GfSpClient().GetObjectByID(context.Background(), o.ObjectID)
+			objectInfo, err := s.manager.queryRecoveryObject(o.ObjectID)
+			if errors.Is(err, errRecoveryObjectDeleted) {
+				log.Infow("the object has been deleted from chain", "object_id", o.ObjectID)
+				if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(o.ObjectID); err != nil {
+					log.Errorw("failed to delete recover failed object entry", "object_id", o.ObjectID, "error", err)
+				}
+				continue
+			}
 			if err != nil {
 				log.Errorw("failed to get object info", "object_id", o.ObjectID, "err", err)
 				continue
@@ -720,18 +726,19 @@ func (s *VerifyGVGScheduler) Start() {
 					continue
 				}
 				// the object might have been deleted or discontinued
-				_, err = s.manager.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(objectID))
+				objectInfo, err := s.manager.queryRecoveryObject(objectID)
+				if errors.Is(err, errRecoveryObjectDeleted) {
+					log.Infow("the object has been deleted from chain", "object_id", objectID)
+					if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID); err != nil {
+						log.Errorw("failed to delete recover failed object record from DB", "object_id", objectID, "error", err)
+						continue
+					}
+					delete(s.verifyFailedObjects, objectID)
+					recoverFailedObjectsCount--
+					continue
+				}
 				if err != nil {
 					log.Errorw("failed to get object info from chain", "object_id", objectID, "error", err)
-					if strings.Contains(err.Error(), "No such object") {
-						log.Infow("the object has been deleted from chain")
-						err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID)
-						if err != nil {
-							log.Errorw("failed to delete recover failed object record from DB", "error", err)
-						}
-						delete(s.verifyFailedObjects, objectID)
-						recoverFailedObjectsCount--
-					}
 					continue
 				}
 
@@ -740,16 +747,10 @@ func (s *VerifyGVGScheduler) Start() {
 					continue
 				}
 				// if an object exceeds the max recover retry, will not process further, the SP should manually trigger the discontinue object tx.
-				objectMeta, err := s.manager.baseApp.GfSpClient().GetObjectByID(context.Background(), objectID)
-				if err != nil {
-					log.Errorw("failed to get object by id from meta", "object", objectMeta, "error", err)
-					continue
-				}
-
 				// confirm the object is not recovered.
-				verified, err := verifyIntegrity(s.manager, objectMeta, s.redundancyIndex)
+				verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
 				if err != nil {
-					log.Errorw("failed to verify integrity and piece hash", "object", objectMeta, "error", err)
+					log.Errorw("failed to verify integrity and piece hash", "object", objectInfo, "error", err)
 					continue
 				}
 				if verified {
@@ -777,42 +778,53 @@ func (s *VerifyGVGScheduler) Start() {
 				log.Errorw("remaining objects need to be discontinue", "objects_count", needDiscontinueCount)
 				return
 			}
-		} else {
-			s.curStartAfter = objects[len(objects)-1].Object.ObjectInfo.Id.Uint64()
 		}
 
 		for _, o := range objects {
-			objectInfo := o.Object.ObjectInfo
-			objectID := objectInfo.Id.Uint64()
-			_, ok := s.verifySuccessObjects[objectID]
-			if ok {
-				log.Debugw("the object has been verified previously", "object", objectID)
-				continue
-			}
-			verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
-			if err != nil {
-				log.Errorw("failed to verify integrity", "object", objectInfo, "error", err)
+			objectID := o.Object.ObjectInfo.Id.Uint64()
+			if err = s.verifyObject(objectID); err != nil {
+				log.Errorw("failed to verify object", "object_id", objectID, "error", err)
 				break
 			}
-			if !verified {
-				s.verifyFailedObjects[objectID] = struct{}{}
-				log.Errorw("verified object has not been recovered yet", "object", objectInfo)
-				failedObject := &spdb.RecoverFailedObject{
-					ObjectID:        objectID,
-					VirtualGroupID:  s.gvgID,
-					RedundancyIndex: s.redundancyIndex,
-				}
-				if err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
-					log.Errorw("failed to insert recover_failed_object", "object_id", objectID, "error", err)
-					break
-				}
-				continue
-			}
-			s.verifySuccessObjects[o.Object.ObjectInfo.Id.Uint64()] = struct{}{}
+			s.curStartAfter = objectID
 		}
 	}
 }
 
+// verifyObject checks one object of the GVG and records it as failed if this SP does not hold it.
+// An object that is gone from the chain only loses its failed record.
+func (s *VerifyGVGScheduler) verifyObject(objectID uint64) error {
+	if _, ok := s.verifySuccessObjects[objectID]; ok {
+		log.Debugw("the object has been verified previously", "object_id", objectID)
+		return nil
+	}
+	objectInfo, err := s.manager.queryRecoveryObject(objectID)
+	if errors.Is(err, errRecoveryObjectDeleted) {
+		log.Infow("the object has been deleted from chain", "object_id", objectID)
+		return s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID)
+	}
+	if err != nil {
+		return err
+	}
+	verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if verified {
+		s.verifySuccessObjects[objectID] = struct{}{}
+		return nil
+	}
+	log.Errorw("verified object has not been recovered yet", "object", objectInfo)
+	s.verifyFailedObjects[objectID] = struct{}{}
+	return s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(&spdb.RecoverFailedObject{
+		ObjectID:        objectID,
+		VirtualGroupID:  s.gvgID,
+		RedundancyIndex: s.redundancyIndex,
+	})
+}
+
+// verifyIntegrity reports whether this SP holds the object, as read from the chain: the integrity
+// record matches the chain checksum and every stored piece matches the record.
 func verifyIntegrity(m *ManageModular, object *types.ObjectInfo, redundancyIndex int32) (bool, error) {
 	integrityMeta, err := m.baseApp.GfSpDB().GetObjectIntegrity(object.Id.Uint64(), redundancyIndex)
 	if err != nil {
@@ -832,6 +844,18 @@ func verifyIntegrity(m *ManageModular, object *types.ObjectInfo, redundancyIndex
 	if !bytes.Equal(actualChecksum, object.GetChecksums()[checksumIndex]) {
 		log.Errorw("failed to verify the integrity, checksum mismatch", "object_id", object.Id, "redundancy_index", redundancyIndex)
 		return false, nil
+	}
+	for segmentIdx, checksum := range integrityMeta.PieceChecksumList {
+		key := m.baseApp.PieceOp().ChallengePieceKey(object.Id.Uint64(), uint32(segmentIdx), redundancyIndex, object.GetVersion())
+		held, err := m.holdsPiece(key, checksum)
+		if err != nil {
+			log.Errorw("failed to read the stored piece", "object_id", object.Id, "piece_key", key, "error", err)
+			return false, err
+		}
+		if !held {
+			log.Errorw("failed to verify the integrity, stored piece missing or damaged", "object_id", object.Id, "piece_key", key)
+			return false, nil
+		}
 	}
 	return true, nil
 }

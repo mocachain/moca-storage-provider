@@ -1,0 +1,37 @@
+package manager
+
+import (
+	"testing"
+
+	sdkmath "cosmossdk.io/math"
+	"github.com/mocachain/moca-common/go/hash"
+	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+)
+
+func TestVerifyObjectRejectsMatchingRowWhenChainDiffers(t *testing.T) {
+	m := setup(t)
+	ctrl := gomock.NewController(t)
+	checksums := [][]byte{hash.GenerateChecksum([]byte("indexed data"))}
+	db := spdb.NewMockSPDB(ctrl)
+	db.EXPECT().GetObjectIntegrity(uint64(701), int32(-1)).Return(&spdb.IntegrityMeta{
+		PieceChecksumList: checksums,
+	}, nil).AnyTimes()
+	m.baseApp.SetGfSpDB(db)
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "701").Return(&storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(701), PayloadSize: 12,
+		Checksums: [][]byte{[]byte("different sealed checksum")},
+	}, nil).AnyTimes()
+	m.baseApp.SetConsensus(chain)
+
+	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 701, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
+	scheduler, err := NewVerifyGVGScheduler(m, 7, -1)
+	require.NoError(t, err)
+
+	require.NoError(t, scheduler.verifyObject(701))
+	require.NotContains(t, scheduler.verifySuccessObjects, uint64(701), "matching SPDB rows must not override the chain checksum")
+}

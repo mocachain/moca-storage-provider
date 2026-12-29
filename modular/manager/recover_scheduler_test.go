@@ -12,6 +12,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
@@ -179,13 +180,16 @@ func TestRecoverFailedObjectSchedulerSeedFailedObjectStats_DoesNotResetInProgres
 func TestVerifyIntegrityAcceptsMatchingChainChecksum(t *testing.T) {
 	m := setup(t)
 	ctrl := gomock.NewController(t)
-	pieceChecksums := [][]byte{[]byte("piece-checksum")}
+	piece := []byte("piece")
+	pieceChecksums := [][]byte{hash.GenerateChecksum(piece)}
 
 	db := spdb.NewMockSPDB(ctrl)
 	db.EXPECT().GetObjectIntegrity(uint64(1), int32(0)).Return(&spdb.IntegrityMeta{
 		PieceChecksumList: pieceChecksums,
 	}, nil).Times(1)
 	m.baseApp.SetGfSpDB(db)
+	m.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	m.baseApp.SetPieceStore(&recoveryMemoryStore{pieces: map[string][]byte{"e1_s0_p0": piece}})
 
 	verified, err := verifyIntegrity(m, &types0.ObjectInfo{
 		Id:        sdkmath.NewUint(1),
@@ -400,8 +404,7 @@ func TestVerifyGVGScheduler_Start(t *testing.T) {
 	}, nil).AnyTimes()
 	con := consensus.NewMockConsensus(ctrl)
 	m.baseApp.SetConsensus(con)
-	con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-	spClient.EXPECT().GetObjectByID(gomock.Any(), gomock.Any()).Return(&types0.ObjectInfo{
+	con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).Return(&types0.ObjectInfo{
 		Id: sdkmath.NewUint(1),
 	}, nil).AnyTimes()
 	db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{}, nil).AnyTimes()
