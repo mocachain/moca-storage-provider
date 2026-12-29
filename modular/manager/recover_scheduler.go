@@ -257,30 +257,13 @@ func NewRecoverGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int3
 
 func (s *RecoverGVGScheduler) Start() {
 	defer s.manager.recoverProcessCount.Add(-1)
-	storageParams, err := s.manager.baseApp.Consensus().QueryStorageParams(context.Background())
-	if err != nil {
-		log.Errorw("failed to get storage params", "err", err)
-		return
-	}
-	maxSegmentSize := storageParams.GetMaxSegmentSize()
-
-	gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
-	if err != nil {
-		log.Errorw("failed to get gvg stats", "err", err)
-		return
-	}
-	if gvgStats.Status != spdb.Processing {
-		log.Infow("the gvg is already processed")
-		return
-	}
 	recoverTicker := time.NewTicker(recoverInterval)
 	defer recoverTicker.Stop()
-	limit := gvgStats.Limit
 
 	recoveryCompacity := s.manager.recoveryQueue.Cap()
 
 	for range recoverTicker.C {
-		gvgStats, err = s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
+		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			log.Infow("the gvg recovery is released", "gvg_id", s.gvgID)
 			return
@@ -294,6 +277,7 @@ func (s *RecoverGVGScheduler) Start() {
 			return
 		}
 
+		limit := gvgStats.Limit
 		objects, err := s.manager.baseApp.GfSpClient().ListObjectsInGVG(context.Background(), gvgStats.VirtualGroupID, gvgStats.StartAfter, uint32(limit))
 		if err != nil {
 			log.Errorw("failed to list objects in gvg", "start_after_object_id", gvgStats.StartAfter, "limit", limit)
@@ -329,15 +313,16 @@ func (s *RecoverGVGScheduler) Start() {
 		for _, object := range objects {
 			objectInfo := object.Object.ObjectInfo
 			objectID := objectInfo.Id.Uint64()
-			segmentCount, err := segmentPieceCount(objectInfo.PayloadSize, maxSegmentSize)
-			if err != nil {
-				log.Errorw("invalid max segment size from storage params", "object_id", objectID, "max_segment_size", maxSegmentSize, "err", err)
-				continue
-			}
 			_, ok := s.currentBatchObjectIDs[objectVersion{objectID: objectID, version: objectInfo.Version}]
 			if ok {
-				log.Infow("the object is in processing", "object_id", objectID, "segment_count", segmentCount)
+				log.Infow("the object is in processing", "object_id", objectID)
 				continue
+			}
+			storageParams, segmentCount, err := s.manager.recoveryParams(objectInfo)
+			if err != nil {
+				log.Errorw("failed to get the storage params of the object", "object_id", objectID, "err", err)
+				exceedLimit = true
+				break
 			}
 
 			log.Infow("starting to recover object", "object_id", objectID, "segment_count", segmentCount)
@@ -364,7 +349,7 @@ func (s *RecoverGVGScheduler) Start() {
 				break
 			}
 
-			if !s.queueRecoveryObject(objectInfo, storageParams, maxSegmentSize, segmentCount) {
+			if !s.queueRecoveryObject(objectInfo, storageParams, storageParams.GetMaxSegmentSize(), segmentCount) {
 				failedObject := &spdb.RecoverFailedObject{
 					ObjectID:        objectID,
 					VirtualGroupID:  object.Gvg.Id,
@@ -505,11 +490,7 @@ func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32, veri
 
 func (s *RecoverFailedObjectScheduler) Start() {
 	defer s.manager.recoverProcessCount.Add(-1)
-	storageParams, err := s.manager.baseApp.Consensus().QueryStorageParams(context.Background())
-	if err != nil {
-		return
-	}
-	maxSegmentSize := storageParams.GetMaxSegmentSize()
+	var err error
 	if s.reservedAt, err = s.manager.listRecoverGVGStats(s.vgfID, s.gvgID); err != nil {
 		log.Errorw("failed to list recover gvg stats", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
 	}
@@ -567,9 +548,9 @@ func (s *RecoverFailedObjectScheduler) Start() {
 				log.Errorw("failed to get object info", "object_id", o.ObjectID, "err", err)
 				continue
 			}
-			segmentCount, err := segmentPieceCount(objectInfo.PayloadSize, maxSegmentSize)
+			storageParams, segmentCount, err := s.manager.recoveryParams(objectInfo)
 			if err != nil {
-				log.Errorw("invalid max segment size from storage params", "object_id", o.ObjectID, "max_segment_size", maxSegmentSize, "err", err)
+				log.Errorw("failed to get the storage params of the object", "object_id", o.ObjectID, "err", err)
 				continue
 			}
 
@@ -591,7 +572,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 
 			s.seedFailedObjectStats(objectInfo, segmentCount)
 
-			if !s.queueFailedObjectRecovery(objectInfo, storageParams, o, maxSegmentSize, segmentCount) {
+			if !s.queueFailedObjectRecovery(objectInfo, storageParams, o, storageParams.GetMaxSegmentSize(), segmentCount) {
 				break out
 			}
 			o.RetryTime++
@@ -986,6 +967,16 @@ func verifyIntegrity(m *ManageModular, object *types.ObjectInfo, redundancyIndex
 		}
 	}
 	return true, nil
+}
+
+// recoveryParams returns the storage params that the object was stored with and its number of segments.
+func (m *ManageModular) recoveryParams(object *types.ObjectInfo) (*types.Params, uint32, error) {
+	params, err := m.baseApp.Consensus().QueryStorageParamsByTimestamp(context.Background(), object.GetLatestUpdatedTime())
+	if err != nil {
+		return nil, 0, err
+	}
+	segmentCount, err := segmentPieceCount(object.GetPayloadSize(), params.GetMaxSegmentSize())
+	return params, segmentCount, err
 }
 
 func segmentPieceCount(payloadSize uint64, maxSegmentSize uint64) (uint32, error) {

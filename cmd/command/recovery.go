@@ -291,7 +291,7 @@ func getChainInfo(bucketName, objectName string, cfg *gfspconfig.GfSpConfig) (*t
 		return nil, nil, nil, err
 	}
 
-	storageParams, err := chain.QueryStorageParams(context.Background())
+	storageParams, err := chain.QueryStorageParamsByTimestamp(context.Background(), objectInfo.GetLatestUpdatedTime())
 	if err != nil {
 		return nil, nil, nil, err
 	}

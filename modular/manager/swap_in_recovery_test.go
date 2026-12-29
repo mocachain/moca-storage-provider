@@ -12,7 +12,6 @@ import (
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
-	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,7 +74,6 @@ func newSwapInRun(t *testing.T, m *ManageModular, vgfID, gvgID uint32) *swapInRu
 		run.failed[uint64(g.VirtualGroupID)] = g.VirtualGroupID
 	}
 
-	con.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{}, nil).AnyTimes()
 	con.EXPECT().QuerySwapInInfo(gomock.Any(), vgfID, gvgID).DoAndReturn(func(context.Context, uint32, uint32) (*virtualgrouptypes.SwapInInfo, error) {
 		run.mu.Lock()
 		defer run.mu.Unlock()
@@ -472,13 +470,8 @@ func TestGVGSchedulers_StopWhenRecoveryIsReleased(t *testing.T) {
 				db := spdb.NewMockSPDB(ctrl)
 				m.baseApp.SetConsensus(con)
 				m.baseApp.SetGfSpDB(db)
-				con.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{}, nil).AnyTimes()
-				started, reads := time.Now(), 0
+				started := time.Now()
 				db.EXPECT().GetRecoverGVGStats(uint32(9)).DoAndReturn(func(uint32) (*spdb.RecoverGVGStats, error) {
-					reads++
-					if reads == 1 && name == "recover" {
-						return &spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Limit: recoverBatchSize}, nil
-					}
 					if time.Since(started) > deadline {
 						return &spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Status: spdb.Completed}, nil
 					}

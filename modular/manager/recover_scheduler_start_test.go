@@ -51,6 +51,22 @@ func TestRecoverGVGSchedulerStart_BatchProgress(t *testing.T) {
 	}
 }
 
+// The first read of the progress fails.
+func TestRecoverGVGSchedulerStart_ReadsTheProgressAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := setup(t)
+		ctrl := gomock.NewController(t)
+		db, client := spdb.NewMockSPDB(ctrl), gfspclient.NewMockGfSpClientAPI(ctrl)
+		m.baseApp.SetGfSpDB(db)
+		m.baseApp.SetGfSpClient(client)
+		failed := db.EXPECT().GetRecoverGVGStats(uint32(1)).Return(nil, errors.New("database unavailable"))
+		db.EXPECT().GetRecoverGVGStats(uint32(1)).Return(&spdb.RecoverGVGStats{VirtualGroupID: 1, Limit: 10}, nil).After(failed)
+		client.EXPECT().ListObjectsInGVG(gomock.Any(), uint32(1), uint64(0), uint32(10)).Return(nil, nil)
+		db.EXPECT().UpdateRecoverGVGStats(&spdb.RecoverGVGStats{VirtualGroupID: 1, Limit: 10, Status: spdb.Processed}).Return(nil)
+		NewRecoverGVGScheduler(m, 1, 0).Start()
+	})
+}
+
 func runRecoveryBatch(t *testing.T, tc recoveryBatchCase) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -65,7 +81,7 @@ func runRecoveryBatch(t *testing.T, tc recoveryBatchCase) {
 		m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", 10)
 		m.recoverObjectStats = NewObjectsSegmentsStats()
 		params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}
-		con.EXPECT().QueryStorageParams(gomock.Any()).Return(params, nil)
+		con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), int64(7)).Return(params, nil).AnyTimes()
 		persisted := spdb.RecoverGVGStats{VirtualGroupID: 1, StartAfter: 10, NextStartAfter: 100, Limit: 10, Status: spdb.Processing}
 		cursorGetFailed, cursorUpdateFailed := false, false
 		started := time.Now()
@@ -91,9 +107,9 @@ func runRecoveryBatch(t *testing.T, tc recoveryBatchCase) {
 			if cursor == 100 {
 				return nil, nil
 			}
-			objects := []*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 1}}, Gvg: &virtualgrouptypes.GlobalVirtualGroup{Id: 1}}}
+			objects := []*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 1, UpdatedAt: 7}}, Gvg: &virtualgrouptypes.GlobalVirtualGroup{Id: 1}}}
 			if tc.mixed {
-				objects = append([]*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(99), Version: 2, PayloadSize: 1}}, Gvg: &virtualgrouptypes.GlobalVirtualGroup{Id: 1}}}, objects...)
+				objects = append([]*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(99), Version: 2, PayloadSize: 1, UpdatedAt: 7}}, Gvg: &virtualgrouptypes.GlobalVirtualGroup{Id: 1}}}, objects...)
 			}
 			return objects, nil
 		}).AnyTimes()
@@ -200,14 +216,14 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 				m.baseApp.SetGfSpClient(client)
 				m.recoveryQueue = queue
 				m.recoverObjectStats = NewObjectsSegmentsStats()
-				con.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil)
+				con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), int64(7)).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil).AnyTimes()
 				completeSwapIn := reservedSwapIn(con, db, 1)
 				persisted := spdb.RecoverFailedObject{ObjectID: 100, VirtualGroupID: 1, RetryTime: 2}
 				db.EXPECT().GetRecoverFailedObjects(uint32(maxRecoveryRetry), uint32(recoverBatchSize)).DoAndReturn(func(uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
 					copy := persisted
 					return []*spdb.RecoverFailedObject{&copy}, nil
 				}).Times(2)
-				con.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 11}, nil).Times(2)
+				con.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 11, UpdatedAt: 7}, nil).Times(2)
 				db.EXPECT().GetObjectIntegrity(uint64(100), int32(0)).Return(nil, gorm.ErrRecordNotFound).Times(2)
 				round := 0
 				db.EXPECT().GetReplicatePieceChecksum(uint64(100), uint32(0), int32(0)).DoAndReturn(func(uint64, uint32, int32) ([]byte, error) {

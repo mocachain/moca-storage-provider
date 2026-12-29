@@ -143,10 +143,9 @@ func TestVerifyGVGSchedulerStart_RetriesObjectAfterVerifyError(t *testing.T) {
 
 func TestRecoverFailedObjectSchedulerStart_RemovesDeletedObjectRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m, _, params, db, _, _, _ := recoveryFixture(t, -1)
+		m, _, _, db, _, _, _ := recoveryFixture(t, -1)
 		chain := consensus.NewMockConsensus(gomock.NewController(t))
 		m.baseApp.SetConsensus(chain)
-		chain.EXPECT().QueryStorageParams(gomock.Any()).Return(params, nil)
 		chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "91").Return(nil, status.Error(codes.Unknown, "No such object"))
 		completeSwapIn := reservedSwapIn(chain, db, 7)
 		db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).
