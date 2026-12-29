@@ -25,6 +25,10 @@ const (
 	evmOutcomeSucceeded         evmOutcomeState = "succeeded"
 	evmOutcomeExecutedElsewhere evmOutcomeState = "executed_elsewhere"
 	evmOutcomeBlockedUnknown    evmOutcomeState = "blocked_unknown"
+	// evmOutcomeOptimistic is no conclusion: the operation's transaction is
+	// sent and has no result yet. A scope can have several such rows, one per
+	// operation (evm_optimistic.go).
+	evmOutcomeOptimistic evmOutcomeState = "optimistic"
 )
 
 // Audit events written by the signer.
@@ -119,7 +123,9 @@ type signedTxEvidence struct {
 	LeaseEpoch    uint64
 }
 
-// pendingRecord is the at most one unresolved transaction of a scope.
+// pendingRecord is an unresolved transaction: the at most one pending
+// transaction of a scope or, with Optimistic set, the at most one optimistic
+// transaction of an operation.
 type pendingRecord struct {
 	ID         uint64
 	ChainID    string
@@ -130,7 +136,16 @@ type pendingRecord struct {
 	TxHash     ethcmn.Hash
 	Operation  ethcmn.Hash
 	Ambiguous  bool
+	Optimistic bool
 	LeaseEpoch uint64
+}
+
+// state is the value of the row's state column.
+func (p pendingRecord) state() string {
+	if p.Optimistic {
+		return string(evmOutcomeOptimistic)
+	}
+	return "pending"
 }
 
 // outcomeRecord is an active conclusion for an operation.
@@ -185,6 +200,15 @@ func (p pendingRecord) audit(event string) evmAuditEvent {
 		Event: event, Scope: p.Scope, From: p.From, Nonce: uint64Ptr(p.Nonce), TxHash: p.TxHash,
 		Operation: p.Operation, SignedTxID: uint64Ptr(p.SignedTxID),
 	}
+}
+
+// recordedAudit is the audit event of a new row.
+func (p pendingRecord) recordedAudit() evmAuditEvent {
+	event := p.audit(evmAuditRecorded)
+	if p.Optimistic {
+		event.Detail = p.state()
+	}
+	return event
 }
 
 func (o outcomeRecord) audit(event string) evmAuditEvent {
@@ -265,6 +289,10 @@ type evmStateStore interface {
 
 	GetPending(ctx context.Context, chainID string, scope SignType) (*pendingRecord, error)
 	ListPending(ctx context.Context, chainID string) ([]pendingRecord, error)
+	// ListOptimistic lists the optimistic rows in the order of their nonces.
+	ListOptimistic(ctx context.Context, chainID string) ([]pendingRecord, error)
+	// GetOutcome reads the operation's row that is not pending: an outcome,
+	// or its optimistic transaction. GetOutcomeByID does so by id.
 	GetOutcome(ctx context.Context, chainID string, scope SignType, operation ethcmn.Hash) (*outcomeRecord, error)
 	ListOutcomes(ctx context.Context, chainID string) ([]outcomeRecord, error)
 	GetSignedTx(ctx context.Context, id uint64) (*signedTxEvidence, error)
@@ -272,13 +300,14 @@ type evmStateStore interface {
 	ForeignChainIDs(ctx context.Context, chainID string) ([]string, error)
 
 	// Record inserts the evidence (or reuses an identical evidence row), the
-	// pending row and the recorded audit. It fails with errEvmStateConflict
-	// when the operation has an active outcome or the scope a pending row.
+	// pending or optimistic row and the recorded audit. It fails with
+	// errEvmStateConflict when the operation has an active outcome or an
+	// optimistic row, and for a pending row when the scope has one already.
 	Record(ctx context.Context, fence evmFence, evidence signedTxEvidence, pending pendingRecord) (pendingRecord, error)
 	MarkAmbiguous(ctx context.Context, fence evmFence, pending pendingRecord) error
-	// ResolvePending deletes the pending row matching pending.ID and
-	// pending.TxHash, inserts a succeeded outcome for terminalSuccessKeep,
-	// and writes the audit rows.
+	// ResolvePending deletes the pending or optimistic row matching
+	// pending.ID and pending.TxHash, inserts a succeeded outcome for
+	// terminalSuccessKeep, and writes the audit rows.
 	ResolvePending(ctx context.Context, fence evmFence, pending pendingRecord, terminal pendingTerminal) (*outcomeRecord, error)
 	// ConsumeOutcome deletes a succeeded outcome by id.
 	ConsumeOutcome(ctx context.Context, fence evmFence, outcome outcomeRecord) error
@@ -292,9 +321,9 @@ type evmStateStore interface {
 	// errEvmStateConflict.
 	GetSignedTxByHash(ctx context.Context, chainID string, txHash ethcmn.Hash) (*signedTxEvidence, error)
 	GetOutcomeByID(ctx context.Context, chainID string, id uint64) (*outcomeRecord, error)
-	// ManualResolvePending deletes the pending row matching pending.ID and
-	// pending.TxHash, or, when result is non-nil, turns it into the active
-	// outcome result (same id, same evidence), and writes event.
+	// ManualResolvePending deletes the pending or optimistic row matching
+	// pending.ID and pending.TxHash, or, when result is non-nil, turns it into
+	// the active outcome result (same id, same evidence), and writes event.
 	ManualResolvePending(ctx context.Context, pending pendingRecord, result *outcomeRecord, event evmAuditEvent) error
 	// ManualSettleOutcome deletes the outcome row outcome.ID, or updates it
 	// to the state and result of to, provided the row still belongs to the

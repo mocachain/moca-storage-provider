@@ -55,3 +55,17 @@ func TestDefaultSignerOptions_ReceiptPollInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultSignerOptions_DefaultsEvmSealsInFlight(t *testing.T) {
+	clearSignerKeyEnvironment(t)
+	for configured, want := range map[uint64]uint64{0: gfspconfig.DefaultEvmSealsInFlight, 1: 1, 64: 64} {
+		cfg := signerConfigWithChain()
+		cfg.Chain.EvmSealsInFlight = configured
+		// The call fails later on the missing keys; the limit is checked before that.
+		require.NotContains(t, DefaultSignerOptions(&SignModular{}, cfg).Error(), "EvmSealsInFlight")
+		require.Equal(t, want, cfg.Chain.EvmSealsInFlight)
+	}
+	cfg := signerConfigWithChain()
+	cfg.Chain.EvmSealsInFlight = gfspconfig.MaxEvmSealsInFlight + 1
+	require.ErrorContains(t, DefaultSignerOptions(&SignModular{}, cfg), "EvmSealsInFlight 65 is above 64")
+}

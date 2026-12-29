@@ -154,6 +154,8 @@ type MocaChainSignClient struct {
 	maxEvmGasPrice *big.Int
 	// evmGasMarginPercent is added to every EVM transaction's gas estimate.
 	evmGasMarginPercent uint64
+	// sealsInFlight is how many seals may wait for their receipts at a time (evm_optimistic.go).
+	sealsInFlight uint64
 	// evmReceiptPollInterval is the time between two queries for the receipt of a sent EVM transaction.
 	evmReceiptPollInterval time.Duration
 	mocaClients            map[SignType]*client.MocaClient
@@ -394,8 +396,11 @@ func (client *MocaChainSignClient) SealObjectEvm(ctx context.Context, scope Sign
 		return "", err
 	}
 
-	client.sealLock.Lock()
-	defer client.sealLock.Unlock()
+	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), client.sealsInFlight)
+	if err != nil {
+		return "", failedWith(ErrSealObjectOnChain, err)
+	}
+	defer turn.release()
 
 	msgSealObject := storagetypes.NewMsgSealObject(km.GetAddr(),
 		sealObject.GetBucketName(), sealObject.GetObjectName(), sealObject.GetGlobalVirtualGroupId(),
@@ -404,22 +409,19 @@ func (client *MocaChainSignClient) SealObjectEvm(ctx context.Context, scope Sign
 	if err != nil {
 		return "", err
 	}
-	if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
-		if resolveErr != nil {
-			ErrSealObjectOnChain.SetError(resolveErr)
-			return pendingHash, ErrSealObjectOnChain
-		}
-		return pendingHash, nil
-	}
 
 	var (
 		txHash       string
-		nonce        uint64
-		nonceErr     error
 		broadcastErr error
 	)
 	for i := 0; i < BroadcastTxRetry; i++ {
-		nonce = client.sealAccNonce
+		if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
+			if resolveErr != nil {
+				return pendingHash, failedWith(ErrSealObjectOnChain, resolveErr)
+			}
+			return pendingHash, nil
+		}
+		nonce := client.sealAccNonce
 
 		txOpts, err := CreateTxOpts(ctx, client.evmClient, client.evmPrivateKeys[scope], chainId, client.gasInfo[Seal].GasLimit, client.evmGasMarginPercent, nonce, client.maxEvmGasPrice)
 		if err != nil {
@@ -443,44 +445,35 @@ func (client *MocaChainSignClient) SealObjectEvm(ctx context.Context, scope Sign
 
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to sign EVM tx", "error", err)
-			ErrSealObjectOnChain.SetError(fmt.Errorf("failed to sign EVM tx: %w", err))
-			return "", ErrSealObjectOnChain
+			return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("failed to sign EVM tx: %w", err))
 		}
-		txHash, err = client.submitEvmTx(ctx, scope, operation, nonce, signedTx)
+		txHash, err = client.submitSealEvmTx(ctx, turn, operation, nonce, signedTx)
 		if txHash == "" && err != nil {
 			if !isEvmNonceRejection(err) {
 				log.CtxErrorw(ctx, "EVM tx rejected by node", "error", err)
-				ErrSealObjectOnChain.SetError(fmt.Errorf("EVM tx rejected by node: %w", err))
-				return "", ErrSealObjectOnChain
+				return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("EVM tx rejected by node: %w", err))
 			}
-			// if nonce mismatch, wait for next block, reset nonce by querying the nonce on chain
-			nonce, nonceErr = client.getNonceOnChain(ctx, client.mocaClients[scope])
-			if nonceErr != nil {
-				log.CtxErrorw(ctx, "failed to get seal account nonce", "error", nonceErr)
-				ErrSealObjectOnChain.SetError(fmt.Errorf("failed to get seal account nonce, error: %v", nonceErr))
-				return "", ErrSealObjectOnChain
+			// if nonce mismatch, wait for the open transactions, then for the next block, and reset the nonce from the chain
+			if nonceErr := turn.refreshNonce(ctx); nonceErr != nil {
+				log.CtxErrorw(ctx, "failed to refresh the seal account nonce", "error", nonceErr)
+				return "", failedWith(ErrSealObjectOnChain, nonceErr)
 			}
-			client.sealAccNonce = nonce
 
 			log.CtxErrorw(ctx, "failed to broadcast seal object tx", "retry_number", i, "error", err)
 			broadcastErr = err
 			continue
 		}
 
-		client.sealAccNonce = nonce + 1
-
 		if err != nil {
 			log.CtxErrorw(ctx, "EVM tx submitted but unconfirmed", "tx_hash", txHash, "error", err)
-			ErrSealObjectOnChain.SetError(fmt.Errorf("transaction failed: %w", err))
-			return txHash, ErrSealObjectOnChain
+			return txHash, failedWith(ErrSealObjectOnChain, fmt.Errorf("transaction failed: %w", err))
 		}
 
 		return txHash, nil
 	}
 
 	// failed to broadcast tx
-	ErrSealObjectOnChain.SetError(fmt.Errorf("failed to broadcast seal object tx, error: %v", broadcastErr))
-	return "", ErrSealObjectOnChain
+	return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("failed to broadcast seal object tx, error: %v", broadcastErr))
 }
 
 // RejectUnSealObject reject seal object on the moca chain.
@@ -549,31 +542,31 @@ func (client *MocaChainSignClient) RejectUnSealObjectEvm(ctx context.Context, sc
 		return "", err
 	}
 
-	client.sealLock.Lock()
-	defer client.sealLock.Unlock()
+	turn, err := client.takeSealTurn(ctx, scope, rejectObject.GetBucketName(), rejectObject.GetObjectName(), 1)
+	if err != nil {
+		return "", failedWith(ErrRejectUnSealObjectOnChain, err)
+	}
+	defer turn.release()
 
 	msgRejectUnSealObject := storagetypes.NewMsgRejectUnsealedObject(km.GetAddr(), rejectObject.GetBucketName(), rejectObject.GetObjectName())
 	operation, err := evmOperationFingerprint(msgRejectUnSealObject)
 	if err != nil {
 		return "", err
 	}
-	if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
-		if resolveErr != nil {
-			ErrRejectUnSealObjectOnChain.SetError(resolveErr)
-			return pendingHash, ErrRejectUnSealObjectOnChain
-		}
-		return pendingHash, nil
-	}
 
 	var (
 		txHash       string
-		nonce        uint64
-		nonceErr     error
 		broadcastErr error
 	)
 
 	for i := 0; i < BroadcastTxRetry; i++ {
-		nonce = client.sealAccNonce
+		if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
+			if resolveErr != nil {
+				return pendingHash, failedWith(ErrRejectUnSealObjectOnChain, resolveErr)
+			}
+			return pendingHash, nil
+		}
+		nonce := client.sealAccNonce
 		txOpts, err := CreateTxOpts(ctx, client.evmClient, client.evmPrivateKeys[scope], chainId, client.gasInfo[RejectSeal].GasLimit, client.evmGasMarginPercent, nonce, client.maxEvmGasPrice)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to create tx opts", "error", err)
@@ -593,43 +586,34 @@ func (client *MocaChainSignClient) RejectUnSealObjectEvm(ctx context.Context, sc
 		)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to sign EVM tx", "error", err)
-			ErrRejectUnSealObjectOnChain.SetError(fmt.Errorf("failed to sign EVM tx: %w", err))
-			return "", ErrRejectUnSealObjectOnChain
+			return "", failedWith(ErrRejectUnSealObjectOnChain, fmt.Errorf("failed to sign EVM tx: %w", err))
 		}
-		txHash, err = client.submitEvmTx(ctx, scope, operation, nonce, signedTx)
+		txHash, err = client.submitSealEvmTx(ctx, turn, operation, nonce, signedTx)
 		if txHash == "" && err != nil {
 			if !isEvmNonceRejection(err) {
 				log.CtxErrorw(ctx, "EVM tx rejected by node", "error", err)
-				ErrRejectUnSealObjectOnChain.SetError(fmt.Errorf("EVM tx rejected by node: %w", err))
-				return "", ErrRejectUnSealObjectOnChain
+				return "", failedWith(ErrRejectUnSealObjectOnChain, fmt.Errorf("EVM tx rejected by node: %w", err))
 			}
-			// if nonce mismatch, wait for next block, reset nonce by querying the nonce on chain
-			nonce, nonceErr = client.getNonceOnChain(ctx, client.mocaClients[scope])
-			if nonceErr != nil {
-				log.CtxErrorw(ctx, "failed to get seal account nonce", "error", nonceErr)
-				ErrRejectUnSealObjectOnChain.SetError(fmt.Errorf("failed to get seal account nonce, error: %v", nonceErr))
-				return "", ErrRejectUnSealObjectOnChain
+			// if nonce mismatch, wait for the open transactions, then for the next block, and reset the nonce from the chain
+			if nonceErr := turn.refreshNonce(ctx); nonceErr != nil {
+				log.CtxErrorw(ctx, "failed to refresh the seal account nonce", "error", nonceErr)
+				return "", failedWith(ErrRejectUnSealObjectOnChain, nonceErr)
 			}
-			client.sealAccNonce = nonce
 
 			log.CtxErrorw(ctx, "failed to broadcast reject unseal object", "retry_number", i, "error", err)
 			broadcastErr = err
 			continue
 		}
 
-		client.sealAccNonce = nonce + 1
-
 		if err != nil {
 			log.CtxErrorw(ctx, "EVM tx submitted but unconfirmed", "tx_hash", txHash, "error", err)
-			ErrRejectUnSealObjectOnChain.SetError(fmt.Errorf("transaction failed: %w", err))
-			return txHash, ErrRejectUnSealObjectOnChain
+			return txHash, failedWith(ErrRejectUnSealObjectOnChain, fmt.Errorf("transaction failed: %w", err))
 		}
 
 		return txHash, nil
 	}
 	// failed to broadcast tx
-	ErrRejectUnSealObjectOnChain.SetError(fmt.Errorf("failed to broadcast reject unseal object tx, error: %v", broadcastErr))
-	return "", ErrRejectUnSealObjectOnChain
+	return "", failedWith(ErrRejectUnSealObjectOnChain, fmt.Errorf("failed to broadcast reject unseal object tx, error: %v", broadcastErr))
 }
 
 // DiscontinueBucket stops serving the bucket on the moca chain.
@@ -2710,7 +2694,7 @@ func (client *MocaChainSignClient) broadcastTxOnce(ctx context.Context, gnfdClie
 }
 
 func (svc *MocaChainSignClient) waitForTransactionReceipt(ctx context.Context, txHash ethcmn.Hash) (*types.Receipt, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	waitCtx, cancel := context.WithTimeout(ctx, evmReceiptWait)
 	defer cancel()
 
 	receipt, err := waitForEvmTxFn(waitCtx, svc.evmClient, svc.evmReceiptPollInterval, txHash)
@@ -2780,9 +2764,6 @@ func completeSPExitEvmFingerprint(msg *virtualgrouptypes.MsgCompleteStorageProvi
 func (client *MocaChainSignClient) submitEvmTx(ctx context.Context, scope SignType, operation ethcmn.Hash,
 	nonce uint64, signedTx *types.Transaction,
 ) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	st := client.evm
 	if st == nil {
 		return "", errEvmStateNotConfigured
@@ -2791,51 +2772,11 @@ func (client *MocaChainSignClient) submitEvmTx(ctx context.Context, scope SignTy
 	if !ok {
 		return "", errEvmLeaseNotHeld
 	}
-	raw, err := signedTx.MarshalBinary()
-	if err != nil {
-		return "", fmt.Errorf("failed to encode EVM transaction: %w", err)
-	}
-	txHash := signedTx.Hash()
-
-	pending, err := client.recordPendingEvmTx(ctx, st, fence, scope, operation, signedTx, raw)
+	pending, _, err := client.recordAndSendEvmTx(ctx, st, fence, scope, operation, nonce, signedTx, false)
 	if err != nil {
 		return "", err
 	}
-	sendErr := sendEvmTxFn(ctx, client.evmClient, signedTx)
-	switch classifyEvmSendError(ctx, sendErr) {
-	case evmSendNonceRejected:
-		kind := terminalNotAdmittedNonceLow
-		if isEvmNonceHighError(sendErr.Error()) {
-			kind = terminalNotAdmittedNonceHigh
-		}
-		if err := client.finishPendingEvmTx(ctx, st, fence, pending, pendingTerminal{Kind: kind, Detail: sendErr.Error()}); err != nil {
-			// Not evmNonceRejectedError: the caller must not re-sign while
-			// the refused bytes are still recorded as pending.
-			return "", fmt.Errorf("EVM tx refused for its nonce (%v), but the refusal could not be recorded: %w", sendErr, err)
-		}
-		return "", &evmNonceRejectedError{err: sendErr}
-	case evmSendRejected:
-		if err := client.finishPendingEvmTx(ctx, st, fence, pending,
-			pendingTerminal{Kind: terminalNotAdmittedRejected, Detail: sendErr.Error()}); err != nil {
-			return "", fmt.Errorf("EVM tx refused by node (%v), but the refusal could not be recorded: %w", sendErr, err)
-		}
-		return "", sendErr
-	case evmSendAmbiguous:
-		client.markPendingEvmTxAmbiguous(ctx, st, fence, pending)
-		log.CtxWarnw(ctx, "EVM tx submit outcome unknown; re-broadcasting the same signed bytes",
-			"scope", scope, "nonce", nonce, "tx_hash", txHash.Hex(), "error", sendErr)
-		// No response from here on may clear the entry: a refusal of a
-		// re-send can mean the first send was admitted.
-		for attempt := 1; attempt < BroadcastTxRetry && ctx.Err() == nil; attempt++ {
-			resendCtx, cancel := context.WithTimeout(ctx, evmResendTimeout)
-			resendErr := sendEvmTxFn(resendCtx, client.evmClient, signedTx)
-			cancel()
-			log.CtxWarnw(ctx, "re-broadcast EVM tx", "tx_hash", txHash.Hex(), "attempt", attempt, "error", resendErr)
-			if evmNodeAnswered(ctx, resendErr) {
-				break
-			}
-		}
-	}
+	txHash := pending.TxHash
 
 	receipt, err := client.waitForTransactionReceipt(ctx, txHash)
 	if err != nil {
@@ -2850,6 +2791,65 @@ func (client *MocaChainSignClient) submitEvmTx(ctx context.Context, scope SignTy
 	}
 	log.CtxDebugw(ctx, "transaction confirmed", "tx_hash", txHash.Hex(), "block", receipt.BlockNumber.Uint64())
 	return txHash.String(), nil
+}
+
+// recordAndSendEvmTx commits the evidence and the pending or optimistic row of
+// a transaction signed with NoSend, then sends it. An error means that nothing
+// may have been admitted, as for submitEvmTx. confirmed is false when the
+// node's answer stays unknown.
+func (client *MocaChainSignClient) recordAndSendEvmTx(ctx context.Context, st *evmState, fence evmFence, scope SignType,
+	operation ethcmn.Hash, nonce uint64, signedTx *types.Transaction, optimistic bool,
+) (row pendingRecord, confirmed bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return pendingRecord{}, false, err
+	}
+	raw, err := signedTx.MarshalBinary()
+	if err != nil {
+		return pendingRecord{}, false, fmt.Errorf("failed to encode EVM transaction: %w", err)
+	}
+	txHash := signedTx.Hash()
+
+	pending, err := client.recordPendingEvmTx(ctx, st, fence, scope, operation, signedTx, raw, optimistic)
+	if err != nil {
+		return pendingRecord{}, false, err
+	}
+	sendErr := sendEvmTxFn(ctx, client.evmClient, signedTx)
+	switch classifyEvmSendError(ctx, sendErr) {
+	case evmSendNonceRejected:
+		kind := terminalNotAdmittedNonceLow
+		if isEvmNonceHighError(sendErr.Error()) {
+			kind = terminalNotAdmittedNonceHigh
+		}
+		if err := client.finishPendingEvmTx(ctx, st, fence, pending, pendingTerminal{Kind: kind, Detail: sendErr.Error()}); err != nil {
+			// Not evmNonceRejectedError: the caller must not re-sign while
+			// the refused bytes are still recorded as pending.
+			return pendingRecord{}, false, fmt.Errorf("EVM tx refused for its nonce (%v), but the refusal could not be recorded: %w", sendErr, err)
+		}
+		return pendingRecord{}, false, &evmNonceRejectedError{err: sendErr}
+	case evmSendRejected:
+		if err := client.finishPendingEvmTx(ctx, st, fence, pending,
+			pendingTerminal{Kind: terminalNotAdmittedRejected, Detail: sendErr.Error()}); err != nil {
+			return pendingRecord{}, false, fmt.Errorf("EVM tx refused by node (%v), but the refusal could not be recorded: %w", sendErr, err)
+		}
+		return pendingRecord{}, false, sendErr
+	case evmSendAmbiguous:
+		client.markPendingEvmTxAmbiguous(ctx, st, fence, pending)
+		log.CtxWarnw(ctx, "EVM tx submit outcome unknown; re-broadcasting the same signed bytes",
+			"scope", scope, "nonce", nonce, "tx_hash", txHash.Hex(), "error", sendErr)
+		// No response from here on may clear the entry: a refusal of a
+		// re-send can mean the first send was admitted.
+		for attempt := 1; attempt < BroadcastTxRetry && ctx.Err() == nil; attempt++ {
+			resendCtx, cancel := context.WithTimeout(ctx, evmResendTimeout)
+			resendErr := sendEvmTxFn(resendCtx, client.evmClient, signedTx)
+			cancel()
+			log.CtxWarnw(ctx, "re-broadcast EVM tx", "tx_hash", txHash.Hex(), "attempt", attempt, "error", resendErr)
+			if evmNodeAnswered(ctx, resendErr) {
+				return pending, resendErr == nil, nil
+			}
+		}
+		return pending, false, nil
+	}
+	return pending, true, nil
 }
 
 func (client *MocaChainSignClient) ReserveSwapIn(ctx context.Context, scope SignType,
@@ -3335,8 +3335,11 @@ func (client *MocaChainSignClient) SealObjectV2Evm(ctx context.Context, scope Si
 		return "", err
 	}
 
-	client.sealLock.Lock()
-	defer client.sealLock.Unlock()
+	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), client.sealsInFlight)
+	if err != nil {
+		return "", failedWith(ErrSealObjectOnChain, err)
+	}
+	defer turn.release()
 
 	msgSealObject := storagetypes.NewMsgSealObjectV2(km.GetAddr(),
 		sealObject.GetBucketName(), sealObject.GetObjectName(), sealObject.GetGlobalVirtualGroupId(),
@@ -3345,22 +3348,19 @@ func (client *MocaChainSignClient) SealObjectV2Evm(ctx context.Context, scope Si
 	if err != nil {
 		return "", err
 	}
-	if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
-		if resolveErr != nil {
-			ErrSealObjectOnChain.SetError(resolveErr)
-			return pendingHash, ErrSealObjectOnChain
-		}
-		return pendingHash, nil
-	}
 
 	var (
 		txHash       string
-		nonce        uint64
-		nonceErr     error
 		broadcastErr error
 	)
 	for i := 0; i < BroadcastTxRetry; i++ {
-		nonce = client.sealAccNonce
+		if pendingHash, handled, resolveErr := client.resolvePendingEvmTx(ctx, scope, operation); handled {
+			if resolveErr != nil {
+				return pendingHash, failedWith(ErrSealObjectOnChain, resolveErr)
+			}
+			return pendingHash, nil
+		}
+		nonce := client.sealAccNonce
 		txOpts, err := CreateTxOpts(ctx, client.evmClient, client.evmPrivateKeys[scope], chainId, client.gasInfo[Seal].GasLimit, client.evmGasMarginPercent, nonce, client.maxEvmGasPrice)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to create tx opts", "error", err)
@@ -3389,41 +3389,32 @@ func (client *MocaChainSignClient) SealObjectV2Evm(ctx context.Context, scope Si
 
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to sign EVM tx", "error", err)
-			ErrSealObjectOnChain.SetError(fmt.Errorf("failed to sign EVM tx: %w", err))
-			return "", ErrSealObjectOnChain
+			return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("failed to sign EVM tx: %w", err))
 		}
-		txHash, err = client.submitEvmTx(ctx, scope, operation, nonce, signedTx)
+		txHash, err = client.submitSealEvmTx(ctx, turn, operation, nonce, signedTx)
 		if txHash == "" && err != nil {
 			if !isEvmNonceRejection(err) {
 				log.CtxErrorw(ctx, "EVM tx rejected by node", "error", err)
-				ErrSealObjectOnChain.SetError(fmt.Errorf("EVM tx rejected by node: %w", err))
-				return "", ErrSealObjectOnChain
+				return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("EVM tx rejected by node: %w", err))
 			}
-			// if nonce mismatch, wait for next block, reset nonce by querying the nonce on chain
-			nonce, nonceErr = client.getNonceOnChain(ctx, client.mocaClients[scope])
-			if nonceErr != nil {
-				log.CtxErrorw(ctx, "failed to get seal account nonce", "error", nonceErr)
-				ErrSealObjectOnChain.SetError(fmt.Errorf("failed to get seal account nonce, error: %v", nonceErr))
-				return "", ErrSealObjectOnChain
+			// if nonce mismatch, wait for the open transactions, then for the next block, and reset the nonce from the chain
+			if nonceErr := turn.refreshNonce(ctx); nonceErr != nil {
+				log.CtxErrorw(ctx, "failed to refresh the seal account nonce", "error", nonceErr)
+				return "", failedWith(ErrSealObjectOnChain, nonceErr)
 			}
-			client.sealAccNonce = nonce
 
 			log.CtxErrorw(ctx, "failed to broadcast seal object tx", "retry_number", i, "error", err)
 			broadcastErr = err
 			continue
 		}
-		client.sealAccNonce = nonce + 1
-
 		if err != nil {
 			log.CtxErrorw(ctx, "EVM tx submitted but unconfirmed", "tx_hash", txHash, "error", err)
-			ErrSealObjectOnChain.SetError(fmt.Errorf("transaction failed: %w", err))
-			return txHash, ErrSealObjectOnChain
+			return txHash, failedWith(ErrSealObjectOnChain, fmt.Errorf("transaction failed: %w", err))
 		}
 
 		return txHash, nil
 	}
 
 	// failed to broadcast tx
-	ErrSealObjectOnChain.SetError(fmt.Errorf("failed to broadcast seal object tx, error: %v", broadcastErr))
-	return "", ErrSealObjectOnChain
+	return "", failedWith(ErrSealObjectOnChain, fmt.Errorf("failed to broadcast seal object tx, error: %v", broadcastErr))
 }

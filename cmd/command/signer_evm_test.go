@@ -356,6 +356,20 @@ VALUES ('moca_5151-1', LAST_INSERT_ID(), 'operator', ?, 7, ?, ?, 1, 0, 0)`,
 		!strings.Contains(out, `"evidence_valid": false`) || !strings.Contains(out, "does not decode") {
 		t.Fatalf("list must flag the corrupt row with exit code 2: %v\n%s", err, out)
 	}
+
+	// an optimistic row is listed apart from the pending one, and checked too
+	if _, err := db.Exec(`UPDATE signer_evm_state SET state = 'optimistic'`); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runSignerEvmApp(t, "-c", configPath, "signer-evm", "list", "--json")
+	if exitCodeOf(err) != signerEvmExitNotSatisfied || !strings.Contains(out, `"kind": "optimistic"`) ||
+		!strings.Contains(out, `"pending": null`) || !strings.Contains(out, `"outcomes": null`) {
+		t.Fatalf("list must show the row as optimistic with exit code 2: %v\n%s", err, out)
+	}
+	out, _ = runSignerEvmApp(t, "-c", configPath, "signer-evm", "list")
+	if _, table, ok := strings.Cut(out, "OPTIMISTIC"); !ok || !strings.Contains(table, ethcmn.HexToHash("0x02").Hex()) {
+		t.Fatalf("list must print the optimistic table:\n%s", out)
+	}
 }
 
 func exitCodeOf(err error) int {

@@ -45,8 +45,9 @@ type memAudit struct {
 // "manual_resolve", "manual_settle", "auto_resolve", "auto_settle",
 // "audit" for any audit insert inside a transition, "append_audit",
 // "acquire", "renew", and reads "get_pending", "get_outcome",
-// "get_signed_tx", "list_pending", "list_outcomes", "has_audit",
-// "list_signed_at_nonce").
+// "get_signed_tx", "list_pending", "list_optimistic", "list_outcomes",
+// "has_audit", "list_signed_at_nonce"). pending holds the pending and the
+// optimistic rows.
 type memEvmStateStore struct {
 	mu       sync.Mutex
 	now      func() time.Time
@@ -213,7 +214,7 @@ func (m *memEvmStateStore) GetPending(_ context.Context, chainID string, scope S
 		return nil, err
 	}
 	for _, p := range m.pending {
-		if p.ChainID == chainID && p.Scope == scope {
+		if !p.Optimistic && p.ChainID == chainID && p.Scope == scope {
 			copied := p
 			return &copied, nil
 		}
@@ -229,12 +230,38 @@ func (m *memEvmStateStore) ListPending(_ context.Context, chainID string) ([]pen
 	}
 	var out []pendingRecord
 	for _, p := range m.pending {
-		if p.ChainID == chainID {
+		if !p.Optimistic && p.ChainID == chainID {
 			out = append(out, p)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func (m *memEvmStateStore) ListOptimistic(_ context.Context, chainID string) ([]pendingRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.read("list_optimistic"); err != nil {
+		return nil, err
+	}
+	var out []pendingRecord
+	for _, p := range m.pending {
+		if p.Optimistic && p.ChainID == chainID {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Nonce < out[j].Nonce || (out[i].Nonce == out[j].Nonce && out[i].ID < out[j].ID)
+	})
+	return out, nil
+}
+
+// optimisticOutcome is an optimistic row as a query for outcome rows reads it.
+func optimisticOutcome(p pendingRecord) *outcomeRecord {
+	return &outcomeRecord{
+		ID: p.ID, SignedTxID: p.SignedTxID, ChainID: p.ChainID, Scope: p.Scope, Operation: p.Operation,
+		From: p.From, Nonce: p.Nonce, TxHash: p.TxHash, State: evmOutcomeOptimistic,
+	}
 }
 
 func (m *memEvmStateStore) GetOutcome(_ context.Context, chainID string, scope SignType, operation ethcmn.Hash) (*outcomeRecord, error) {
@@ -247,6 +274,11 @@ func (m *memEvmStateStore) GetOutcome(_ context.Context, chainID string, scope S
 		if o.ChainID == chainID && o.Scope == scope && o.Operation == operation {
 			copied := o
 			return &copied, nil
+		}
+	}
+	for _, p := range m.pending {
+		if p.Optimistic && p.ChainID == chainID && p.Scope == scope && p.Operation == operation {
+			return optimisticOutcome(p), nil
 		}
 	}
 	return nil, nil
@@ -361,7 +393,13 @@ func (m *memEvmStateStore) Record(_ context.Context, fence evmFence, evidence si
 			}
 		}
 		for _, p := range m.pending {
-			if p.ChainID == pending.ChainID && p.Scope == pending.Scope {
+			if p.ChainID != pending.ChainID || p.Scope != pending.Scope {
+				continue
+			}
+			if p.Optimistic && p.Operation == pending.Operation {
+				return fmt.Errorf("%w: operation has optimistic row %d", errEvmStateConflict, p.ID)
+			}
+			if !p.Optimistic && !pending.Optimistic {
 				return fmt.Errorf("%w: scope already has a pending transaction", errEvmStateConflict)
 			}
 		}
@@ -378,7 +416,7 @@ func (m *memEvmStateStore) Record(_ context.Context, fence evmFence, evidence si
 		pending.ID = m.id()
 		pending.LeaseEpoch = fence.Epoch
 		m.pending[pending.ID] = pending
-		m.addAudit(pending.ChainID, fence.Epoch, pending.audit(evmAuditRecorded))
+		m.addAudit(pending.ChainID, fence.Epoch, pending.recordedAudit())
 	})
 	if err != nil {
 		return pendingRecord{}, err
@@ -387,8 +425,18 @@ func (m *memEvmStateStore) Record(_ context.Context, fence evmFence, evidence si
 }
 
 func (m *memEvmStateStore) lockPending(pending pendingRecord) error {
+	if pending.Optimistic {
+		p, ok := m.pending[pending.ID]
+		if !ok || !p.Optimistic {
+			return errEvmRowGone
+		}
+		if p.TxHash != pending.TxHash {
+			return fmt.Errorf("%w: optimistic row is %s", errEvmStateConflict, p.TxHash.Hex())
+		}
+		return nil
+	}
 	for _, p := range m.pending {
-		if p.ChainID == pending.ChainID && p.Scope == pending.Scope {
+		if !p.Optimistic && p.ChainID == pending.ChainID && p.Scope == pending.Scope {
 			if p.ID != pending.ID || p.TxHash != pending.TxHash {
 				return fmt.Errorf("%w: scope pending is %s", errEvmStateConflict, p.TxHash.Hex())
 			}
@@ -524,6 +572,9 @@ func (m *memEvmStateStore) GetOutcomeByID(_ context.Context, chainID string, id 
 	if err := m.read("get_outcome"); err != nil {
 		return nil, err
 	}
+	if p, ok := m.pending[id]; ok && p.Optimistic && p.ChainID == chainID {
+		return optimisticOutcome(p), nil
+	}
 	o, ok := m.outcomes[id]
 	if !ok || o.ChainID != chainID {
 		return nil, nil
@@ -650,12 +701,18 @@ func (m *memEvmStateStore) ListSignedTxAtNonce(_ context.Context, chainID string
 
 // Test helpers that act on the tables directly, as the CLI or an operator would.
 
-func (m *memEvmStateStore) pendingRows() []pendingRecord {
+func (m *memEvmStateStore) pendingRows() []pendingRecord { return m.openRows(false) }
+
+func (m *memEvmStateStore) optimisticRows() []pendingRecord { return m.openRows(true) }
+
+func (m *memEvmStateStore) openRows(optimistic bool) []pendingRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []pendingRecord
 	for _, p := range m.pending {
-		out = append(out, p)
+		if p.Optimistic == optimistic {
+			out = append(out, p)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
