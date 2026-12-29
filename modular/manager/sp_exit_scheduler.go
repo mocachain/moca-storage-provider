@@ -304,6 +304,11 @@ func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgS
 		}
 	}
 
+	// added before its gvgs, which can finish as soon as they are added
+	if err = s.taskRunner.AddNewSwapOut(swapOut); err != nil {
+		log.Errorw("failed to add swap out to task runner", "swap_out", swapOut, "error", err)
+		return err
+	}
 	for _, gvg := range gvgList {
 		redundancyIndex, _ := util.GetSecondarySPIndexFromGVG(gvg, srcSP.GetId())
 		gUnit := &SPExitGVGExecuteUnit{}
@@ -319,7 +324,7 @@ func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgS
 		}
 		log.Infow("succeed to add gvg unit to task runner", "gvg_unit", gUnit)
 	}
-	return s.taskRunner.AddNewSwapOut(swapOut)
+	return nil
 }
 
 func (s *SPExitScheduler) subscribeEvents() {
@@ -484,9 +489,7 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 		}
 
 		sUnit := &SwapOutUnit{
-			isFamily:     false,
 			isConflicted: false,
-			isSecondary:  true,
 			swapOut:      swapOut,
 		}
 		plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
@@ -543,10 +546,8 @@ func (s *SPExitScheduler) listSecondaryGVGsFromChain() ([]*virtualgrouptypes.Glo
 
 // SwapOutUnit is used by swap out plan and task runner.
 type SwapOutUnit struct {
-	isFamily           bool                          // is used by src sp.
 	isConflicted       bool                          // is used by src sp.
 	conflictedFamilyID uint32                        // is meaningful when swap out is conflicted
-	isSecondary        bool                          // is used by src sp.
 	swapOut            *virtualgrouptypes.MsgSwapOut // is used by srd/dest sp.
 
 	// check completed swap out's gvg, and send tx
@@ -571,10 +572,9 @@ func (s *SwapOutUnit) CheckAndSendCompleteSwapOutTx(gUnit *SPExitGVGExecuteUnit,
 	}
 
 	needCompleted := make([]uint32, 0)
-	if s.isFamily {
-		familyGVGs, err := runner.manager.baseApp.Consensus().ListGlobalVirtualGroupsByFamilyID(context.Background(), s.swapOut.GetGlobalVirtualGroupFamilyId())
+	if s.swapOut.GetGlobalVirtualGroupFamilyId() != virtualgrouptypes.NoSpecifiedFamilyID {
+		familyGVGs, err := listFamilyGVGsWithRetry(runner.manager.baseApp.Consensus(), s.swapOut.GetGlobalVirtualGroupFamilyId())
 		if err != nil {
-			log.Errorw("failed to query family gvg", "family_id", s.swapOut.GetGlobalVirtualGroupFamilyId(), "error", err)
 			return err
 		}
 		for _, g := range familyGVGs {
@@ -600,6 +600,18 @@ func (s *SwapOutUnit) CheckAndSendCompleteSwapOutTx(gUnit *SPExitGVGExecuteUnit,
 	err := SendAndConfirmCompleteSwapOutTx(runner.manager.baseApp, msg)
 	log.Infow("send complete swap out tx", "complete_swap_out", msg, "error", err)
 	return err
+}
+
+// listFamilyGVGsWithRetry returns the gvgs that a family has on chain. A failed query is tried as often as a tx.
+func listFamilyGVGsWithRetry(chainClient consensus.Consensus, familyID uint32) (gvgs []*virtualgrouptypes.GlobalVirtualGroup, err error) {
+	for i := 0; i < confirmRetryNumber; i++ {
+		time.Sleep(sendAndConfirmBackoff(i))
+		if gvgs, err = chainClient.ListGlobalVirtualGroupsByFamilyID(context.Background(), familyID); err == nil {
+			return gvgs, nil
+		}
+		log.Errorw("failed to query family gvg", "family_id", familyID, "error", err)
+	}
+	return nil, err
 }
 
 // SrcSPSwapOutPlan is used to record the execution of swap out.
@@ -660,9 +672,7 @@ func (plan *SrcSPSwapOutPlan) recheckConflictAndAddFamilySwapOut(s *SwapOutUnit)
 		return err
 	}
 	sUnit := &SwapOutUnit{
-		isFamily:     true,
 		isConflicted: false,
-		isSecondary:  false,
 		swapOut:      swapOut,
 	}
 
@@ -1179,10 +1189,8 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 					}
 
 					swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-						isFamily:           false,
 						isConflicted:       true,
 						conflictedFamilyID: checker.vgf.GetId(),
-						isSecondary:        true,
 						swapOut:            swapOut,
 					})
 				}
@@ -1212,9 +1220,7 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 			}
 
 			swapOutUnits = append(swapOutUnits, &SwapOutUnit{
-				isFamily:     true,
 				isConflicted: false,
-				isSecondary:  false,
 				swapOut:      swapOut,
 			})
 		}

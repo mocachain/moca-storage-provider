@@ -41,7 +41,11 @@ var (
 	ErrNotifyMigrateSwapOut = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60006, "failed to notify swap out start")
 )
 
-const bucketMigrationGCWaitTime = 10 * time.Second
+const (
+	bucketMigrationGCWaitTime = 10 * time.Second
+	// refusedTaskWaitTime is the time until a task that did not fit an executor is offered again.
+	refusedTaskWaitTime = time.Second
+)
 
 func ErrGfSpDBWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.ManageModularName, http.StatusInternalServerError, 65201, detail)
@@ -57,10 +61,10 @@ func (m *ManageModular) DispatchTask(ctx context.Context, limit rcmgr.Limit) (ta
 			atomic.AddInt64(&m.backupTaskNum, -1)
 			if !limit.NotLess(dispatchTask.EstimateLimit()) {
 				log.CtxErrorw(ctx, "resource exceed", "executor_limit", limit.String(), "task_limit", dispatchTask.EstimateLimit().String(), "task_info", dispatchTask.Info())
-				go func() {
+				time.AfterFunc(refusedTaskWaitTime, func() {
 					m.taskCh <- dispatchTask
 					atomic.AddInt64(&m.backupTaskNum, 1)
-				}()
+				})
 				continue
 			}
 			dispatchTask.IncRetry()
@@ -813,9 +817,26 @@ func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucke
 		if gcBucketMigrationTask.GetFinished() {
 			log.CtxInfow(ctx, "succeed to finish the gc bucket migration task", "task_info", gcBucketMigrationTask.Info())
 			m.gcBucketMigrationQueue.PopByKey(gcBucketMigrationTask.Key())
+			return nil
 		}
-
+		// a run that still reports isn't handed out again
+		m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
+			if qTask.Key() == gcBucketMigrationTask.Key() {
+				qTask.SetUpdateTime(time.Now().Unix())
+			}
+		})
 		return nil
+	}
+	// only the run that was handed out last can end or repeat the task with an error
+	olderRun := false
+	m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
+		if qTask.Key() == gcBucketMigrationTask.Key() {
+			olderRun = gcBucketMigrationTask.GetRetry() < qTask.GetRetry()
+		}
+	})
+	if olderRun {
+		log.CtxErrorw(ctx, "an older run of the gc bucket migration task failed", "report_info", gcBucketMigrationTask.Info())
+		return ErrCanceledTask
 	}
 	gcBucketMigrationTask.SetUpdateTime(time.Now().Unix())
 	gcBucketMigrationTask.SetError(nil)

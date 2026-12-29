@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 
@@ -80,8 +82,7 @@ func TestSPExitSchedulerProduceSwapOutPlanLoadsSecondaryGVGsFromChain(t *testing
 
 	unit, ok := plan.swapOutUnitMap[makeSwapOutKey(expectedSwapOut)]
 	require.True(t, ok)
-	require.True(t, unit.isSecondary)
-	require.False(t, unit.isFamily)
+	require.Zero(t, unit.swapOut.GetGlobalVirtualGroupFamilyId())
 	require.False(t, unit.isConflicted)
 	require.Equal(t, []uint32{uint32(18)}, unit.swapOut.GetGlobalVirtualGroupIds())
 	require.Equal(t, uint32(9), unit.swapOut.GetSuccessorSpId())
@@ -162,6 +163,171 @@ func TestSPExitSchedulerUpdateMigrateProgressPersistsCompletedMigration(t *testi
 	require.NoError(t, scheduler.UpdateMigrateProgress(task))
 	require.Equal(t, uint64(99), unit.LastMigratedObjectID)
 	require.Equal(t, Migrated, unit.MigrateStatus)
+}
+
+// A family swap out is completed once, after every gvg that the family has on chain is copied.
+func TestDestSPTaskRunnerCompletesFamilySwapOutAfterLastGVG(t *testing.T) {
+	const familyID = uint32(7)
+	swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-2", GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1}
+	swapOutKey := makeSwapOutKey(swapOut)
+
+	for name, addSwapOut := range map[string]func(*DestSPTaskRunner, *spdb.MockSPDB, *consensus.MockConsensus) error{
+		"new swap out": func(runner *DestSPTaskRunner, db *spdb.MockSPDB, _ *consensus.MockConsensus) error {
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			return runner.AddNewSwapOut(swapOut)
+		},
+		"swap out loaded after a restart, gvgs come with the next notice": func(runner *DestSPTaskRunner, db *spdb.MockSPDB, chain *consensus.MockConsensus) error {
+			db.EXPECT().ListDestSPSwapOutUnits().Return([]*spdb.SwapOutMeta{{SwapOutKey: swapOutKey, SwapOutMsg: swapOut}}, nil)
+			chain.EXPECT().QuerySP(gomock.Any(), "operator-2").Return(&sptypes.StorageProvider{Id: 2}, nil)
+			return runner.LoadFromDB()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+
+			runner := NewDestSPTaskRunner(manager, nil)
+			require.NoError(t, addSwapOut(runner, db, chain))
+
+			gvgs := []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: familyID}, {Id: 19, FamilyId: familyID}}
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).Return(gvgs, nil).AnyTimes()
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(nil).Times(len(gvgs))
+			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(swapOutKey, gomock.Any()).Return(nil).Times(len(gvgs))
+			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(nil).Times(len(gvgs))
+
+			completed := 0
+			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, msg *virtualgrouptypes.MsgCompleteSwapOut) (string, error) {
+					require.Equal(t, familyID, msg.GetGlobalVirtualGroupFamilyId())
+					completed++
+					return "", nil
+				}).AnyTimes()
+
+			for i, gvg := range gvgs {
+				unit := &SPExitGVGExecuteUnit{
+					BasicGVGMigrateExecuteUnit: BasicGVGMigrateExecuteUnit{SrcGVG: gvg},
+					RedundancyIndex:            piecestore.PrimarySPRedundancyIndex,
+					SwapOutKey:                 swapOutKey,
+				}
+				require.NoError(t, runner.AddNewMigrateGVGUnit(unit))
+				require.Zero(t, completed, "completed after %d of %d gvgs", i, len(gvgs))
+				require.NoError(t, runner.UpdateMigrateGVGStatus(unit.Key(), Migrated))
+			}
+			require.Equal(t, 1, completed)
+		})
+	}
+}
+
+// A family swap out is completed although queries for the gvgs of the family fail, as long as one of the tries works.
+func TestDestSPTaskRunnerRetriesFamilyQueryBeforeCompletion(t *testing.T) {
+	const familyID = uint32(7)
+	queryErr := errors.New("chain query failed")
+	gvg := &virtualgrouptypes.GlobalVirtualGroup{Id: 18, FamilyId: familyID}
+
+	for name, tc := range map[string]struct {
+		failedQueries int
+		completed     int
+	}{
+		"first query fails":            {failedQueries: 1, completed: 1},
+		"only the last query works":    {failedQueries: confirmRetryNumber - 1, completed: 1},
+		"all queries fail, no message": {failedQueries: confirmRetryNumber, completed: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			noSendAndConfirmBackoff(t)
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+
+			swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-2", GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1}
+			unit := &SPExitGVGExecuteUnit{
+				BasicGVGMigrateExecuteUnit: BasicGVGMigrateExecuteUnit{SrcGVG: gvg},
+				RedundancyIndex:            piecestore.PrimarySPRedundancyIndex,
+				SwapOutKey:                 makeSwapOutKey(swapOut),
+			}
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(nil)
+			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(unit.SwapOutKey, []uint32{gvg.GetId()}).Return(nil)
+			db.EXPECT().UpdateMigrateGVGUnitStatus(unit.Key(), int(Migrated)).Return(nil).Times(tc.completed)
+			failed := chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).Return(nil, queryErr).Times(tc.failedQueries)
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).
+				Return([]*virtualgrouptypes.GlobalVirtualGroup{gvg}, nil).Times(tc.completed).After(failed)
+			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).Return("", nil).Times(tc.completed)
+
+			runner := NewDestSPTaskRunner(manager, nil)
+			require.NoError(t, runner.AddNewSwapOut(swapOut))
+			require.NoError(t, runner.AddNewMigrateGVGUnit(unit))
+			err := runner.UpdateMigrateGVGStatus(unit.Key(), Migrated)
+			if tc.completed == 0 {
+				require.ErrorIs(t, err, queryErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A gvg that finishes while the other gvgs of its swap out are still being added counts for the completion.
+func TestSPExitSchedulerCountsGVGsThatFinishEarly(t *testing.T) {
+	const familyID = uint32(7)
+	insertErr := errors.New("db insert failed")
+
+	for name, failedInserts := range map[string]int{
+		"every gvg finishes as soon as it is added":            0,
+		"adding the second gvg fails, the next notice adds it": 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := setup(t)
+			db := spdb.NewMockSPDB(ctrl)
+			manager.baseApp.SetGfSpDB(db)
+			chain := consensus.NewMockConsensus(ctrl)
+			manager.baseApp.SetConsensus(chain)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			manager.baseApp.SetGfSpClient(client)
+
+			gvgs := []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: familyID}, {Id: 19, FamilyId: familyID}}
+			swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-2", GlobalVirtualGroupFamilyId: familyID, SuccessorSpId: 1}
+			chain.EXPECT().QuerySP(gomock.Any(), "operator-2").Return(&sptypes.StorageProvider{Id: 2}, nil).AnyTimes()
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), familyID).Return(gvgs, nil).AnyTimes()
+
+			runner := NewDestSPTaskRunner(manager, nil)
+			scheduler := &SPExitScheduler{manager: manager, selfSP: &sptypes.StorageProvider{Id: 1}, taskRunner: runner}
+			finish := func(gvgID uint32) error {
+				return runner.UpdateMigrateGVGStatus(MakeGVGMigrateKey(gvgID, familyID, piecestore.PrimarySPRedundancyIndex), Migrated)
+			}
+
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(makeSwapOutKey(swapOut), gomock.Any()).Return(nil).AnyTimes()
+			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(nil).AnyTimes()
+			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).DoAndReturn(func(meta *spdb.MigrateGVGUnitMeta) error {
+				if meta.GlobalVirtualGroupID == gvgs[1].GetId() && failedInserts > 0 {
+					failedInserts--
+					return insertErr
+				}
+				return finish(meta.GlobalVirtualGroupID)
+			}).Times(len(gvgs))
+			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
+
+			if failedInserts > 0 {
+				require.ErrorIs(t, scheduler.AddSwapOutToTaskRunner(swapOut), insertErr)
+				require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
+				require.NoError(t, finish(gvgs[1].GetId()))
+				return
+			}
+			require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
+		})
+	}
 }
 
 // A swap-out whose send keeps failing is reported, not treated as already on chain.

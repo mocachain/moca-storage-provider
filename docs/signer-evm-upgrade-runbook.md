@@ -15,12 +15,13 @@ not upgrade.
 | Table | Holds | Runtime account |
 |---|---|---|
 | `signer_evm_signed_tx` | every signed EVM transaction B is about to broadcast (raw bytes, EVM chain id, block height at record time); append-only | `SELECT, INSERT` |
-| `signer_evm_state` | pending submissions and retained outcomes; one pending per scope and one outcome per operation | `SELECT, INSERT, UPDATE, DELETE` |
+| `signer_evm_state` | pending and optimistic submissions and retained outcomes; one pending per scope and one other row per operation | `SELECT, INSERT, UPDATE, DELETE` |
 | `signer_evm_lease` | one row per chain id: the signer allowed to write | `SELECT, INSERT, UPDATE, DELETE` |
 | `signer_evm_audit` | every state change; append-only | `SELECT, INSERT` |
 
-Pending rows have `state = 'pending'`; retained outcomes use `succeeded`,
-`executed_elsewhere`, or `blocked_unknown`. Stored generated columns enforce the
+Pending rows have `state = 'pending'`; seals sent while earlier ones wait for their
+block have `optimistic` ([Seals in flight](modules/signer.md#seals-in-flight)); retained
+outcomes use `succeeded`, `executed_elsewhere`, or `blocked_unknown`. Stored generated columns enforce the
 separate uniqueness constraints. Retaining a success updates the same row, keeping
 its ID and evidence reference, in the transaction that appends its audit events.
 

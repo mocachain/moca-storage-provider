@@ -1,8 +1,10 @@
 package gater
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,11 +18,14 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/modular/downloader"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	mwhttp "github.com/mocachain/moca-storage-provider/pkg/middleware/http"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -29,6 +34,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -44,6 +50,171 @@ func mockPutObjectHandlerRoute(t *testing.T, g *GateModular) *mux.Router {
 		r.NewRoute().Name(putObjectRouterName).Methods(http.MethodPut).Path("/{object:.+}").HandlerFunc(g.putObjectHandler)
 	}
 	return router
+}
+
+func TestGateModular_putObjectWithoutChecksums(t *testing.T) {
+	cases := map[string]struct {
+		route   func(*testing.T, *GateModular) *mux.Router
+		method  string
+		query   string
+		object  *storagetypes.ObjectInfo
+		updated bool
+	}{
+		"put":           {mockPutObjectHandlerRoute, http.MethodPut, "", &storagetypes.ObjectInfo{PayloadSize: 10}, false},
+		"resumable put": {mockResumablePutObjectHandlerRoute, http.MethodPost, "?offset=0&complete=true", &storagetypes.ObjectInfo{PayloadSize: 10}, false},
+		"put of an update": {mockPutObjectHandlerRoute, http.MethodPut, "", &storagetypes.ObjectInfo{
+			PayloadSize: 10, Checksums: [][]byte{{1}}, IsUpdating: true,
+		}, true},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := setup(t)
+			g.maxPayloadSize = 100
+			ctrl := gomock.NewController(t)
+			clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+			clientMock.EXPECT().VerifyGNFD1EddsaSignature(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
+			clientMock.EXPECT().VerifyAuthentication(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+			g.baseApp.SetGfSpClient(clientMock)
+
+			consensusMock := consensus.NewMockConsensus(ctrl)
+			consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Status: sptypes.STATUS_IN_SERVICE}, nil)
+			consensusMock.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_CREATED}, nil)
+			consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{}, tt.object, nil)
+			consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{MaxPayloadSize: 100}, nil).AnyTimes()
+			if tt.updated {
+				consensusMock.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.ShadowObjectInfo{PayloadSize: 10}, nil)
+			}
+			g.baseApp.SetConsensus(consensusMock)
+
+			path := fmt.Sprintf("%s%s.%s/%s%s", scheme, mockBucketName, testDomain, mockObjectName, tt.query)
+			req := httptest.NewRequest(tt.method, path, strings.NewReader(""))
+			req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour*60).Format(ExpiryDateFormat))
+			req.Header.Set(GnfdAuthorizationHeader, "GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221")
+			w := httptest.NewRecorder()
+			tt.route(t, g).ServeHTTP(w, req)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "the object has no checksums on chain")
+		})
+	}
+}
+
+// Every upload splits an object with the settings of the time when the object was created or updated.
+func TestGateModular_UploadsUseTheSettingsOfTheObject(t *testing.T) {
+	const size = 10
+	created := func() *storagetypes.ObjectInfo {
+		return &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: size, CreateAt: 7, Checksums: [][]byte{{1}}}
+	}
+	updating := func() *storagetypes.ObjectInfo {
+		object := created()
+		object.IsUpdating = true
+		return object
+	}
+	for name, tt := range map[string]struct {
+		method, query string
+		object        func() *storagetypes.ObjectInfo
+		wantTime      int64
+	}{
+		"put":                                {http.MethodPut, "", created, 7},
+		"put of an update":                   {http.MethodPut, "", updating, 8},
+		"resumable put":                      {http.MethodPost, "?offset=0&complete=true", created, 7},
+		"resumable put of an update":         {http.MethodPost, "?offset=0&complete=true", updating, 8},
+		"delegated put":                      {http.MethodPut, "?delegate&is_update=false&payload_size=10", created, 7},
+		"delegated put of an update":         {http.MethodPut, "?delegate&is_update=true&payload_size=10", updating, 8},
+		"delegated resumable put":            {http.MethodPost, "?delegate&is_update=false&payload_size=10&visibility=1&offset=0&complete=true", created, 7},
+		"delegated resumable put, an update": {http.MethodPost, "?delegate&is_update=true&payload_size=10&offset=0&complete=true", updating, 8},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := setup(t)
+			g.maxPayloadSize = 100
+			ctrl := gomock.NewController(t)
+			params := func(segmentSize uint64) *storagetypes.Params {
+				return &storagetypes.Params{MaxPayloadSize: 100, VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: segmentSize}}
+			}
+			consensusMock := consensus.NewMockConsensus(ctrl)
+			consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Status: sptypes.STATUS_IN_SERVICE}, nil).AnyTimes()
+			consensusMock.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_CREATED}, nil).AnyTimes()
+			consensusMock.EXPECT().QueryObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string, string) (*storagetypes.ObjectInfo, error) {
+				return tt.object(), nil
+			}).AnyTimes()
+			consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{}, tt.object(), nil)
+			consensusMock.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.ShadowObjectInfo{PayloadSize: size, UpdatedAt: 8, Checksums: [][]byte{{1}}}, nil).AnyTimes()
+			consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(params(1), nil).AnyTimes()
+			consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, timestamp int64) (*storagetypes.Params, error) {
+				return params(uint64(timestamp)), nil
+			}).AnyTimes()
+			g.baseApp.SetConsensus(consensusMock)
+
+			var used *storagetypes.Params
+			clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+			clientMock.EXPECT().VerifyGNFD1EddsaSignature(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
+			clientMock.EXPECT().VerifyAuthentication(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+			clientMock.EXPECT().DelegateUpdateObjectContent(gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
+			clientMock.EXPECT().UploadObject(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.UploadObjectTask, _ io.Reader, _ ...grpc.DialOption) error {
+				used = task.GetStorageParams()
+				return nil
+			}).AnyTimes()
+			clientMock.EXPECT().ResumableUploadObject(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.ResumableUploadObjectTask, _ io.Reader, _ ...grpc.DialOption) error {
+				used = task.GetStorageParams()
+				return nil
+			}).AnyTimes()
+			g.baseApp.SetGfSpClient(clientMock)
+
+			require.NoError(t, mwhttp.NewAPILimiter(&mwhttp.APILimiterConfig{}))
+			router := mux.NewRouter().SkipClean(true)
+			g.RegisterHandler(router)
+			req := httptest.NewRequest(tt.method, fmt.Sprintf("%s%s.%s/%s%s", scheme, mockBucketName, testDomain, mockObjectName, tt.query), strings.NewReader("0123456789"))
+			req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour*60).Format(ExpiryDateFormat))
+			req.Header.Set(GnfdAuthorizationHeader, "GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, uint64(tt.wantTime), used.GetMaxSegmentSize())
+		})
+	}
+}
+
+// The offset to go on with counts segments of the same size as the upload.
+func TestGateModular_ResumeOffsetUsesTheSettingsOfTheObject(t *testing.T) {
+	const segments = 3
+	for name, tt := range map[string]struct {
+		updating   bool
+		shadowErr  error
+		wantCode   int
+		wantOffset string
+	}{
+		"object":                    {wantCode: http.StatusOK, wantOffset: "<Offset>21</Offset>"},
+		"update":                    {updating: true, wantCode: http.StatusOK, wantOffset: "<Offset>24</Offset>"},
+		"update that can't be read": {updating: true, shadowErr: mockErr, wantCode: http.StatusInternalServerError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := setup(t)
+			ctrl := gomock.NewController(t)
+			consensusMock := consensus.NewMockConsensus(ctrl)
+			consensusMock.EXPECT().QueryObjectInfo(gomock.Any(), mockBucketName, mockObjectName).Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), CreateAt: 7, IsUpdating: tt.updating}, nil)
+			if tt.updating {
+				consensusMock.EXPECT().QueryShadowObjectInfo(gomock.Any(), mockBucketName, mockObjectName).Return(&storagetypes.ShadowObjectInfo{UpdatedAt: 8}, tt.shadowErr)
+			}
+			consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, timestamp int64) (*storagetypes.Params, error) {
+				return &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: uint64(timestamp)}}, nil
+			}).AnyTimes()
+			g.baseApp.SetConsensus(consensusMock)
+			clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+			clientMock.EXPECT().VerifyGNFD1EddsaSignature(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
+			clientMock.EXPECT().VerifyAuthentication(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+			clientMock.EXPECT().GetUploadObjectSegment(gomock.Any(), uint64(1)).Return(uint32(segments), nil).AnyTimes()
+			g.baseApp.SetGfSpClient(clientMock)
+
+			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s%s.%s/%s?%s", scheme, mockBucketName, testDomain, mockObjectName, UploadContextQuery), http.NoBody)
+			req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour*60).Format(ExpiryDateFormat))
+			req.Header.Set(GnfdAuthorizationHeader, "GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221")
+			w := httptest.NewRecorder()
+			mockQueryResumeOffsetHandlerRoute(t, g).ServeHTTP(w, req)
+
+			assert.Equal(t, tt.wantCode, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), tt.wantOffset)
+		})
+	}
 }
 
 func TestGateModular_putObjectHandler(t *testing.T) {
@@ -252,7 +423,7 @@ func TestGateModular_putObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
 				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(nil,
 					mockErr).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -290,7 +461,7 @@ func TestGateModular_putObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
 				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(
 					&storagetypes.Params{}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -328,7 +499,7 @@ func TestGateModular_putObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
 				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(
 					&storagetypes.Params{}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -620,7 +791,7 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
 					nil, &storagetypes.ObjectInfo{}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(nil, mockErr).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
 				return g
 			},
@@ -656,7 +827,7 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
 					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
 				return g
 			},
@@ -691,8 +862,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -729,8 +900,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -767,8 +938,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -805,8 +976,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -844,8 +1015,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -883,8 +1054,8 @@ func TestGateModular_resumablePutObjectHandler(t *testing.T) {
 					BucketStatus: storagetypes.BUCKET_STATUS_CREATED,
 				}, nil).Times(1)
 				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10}, nil).Times(1)
-				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(&storagetypes.Params{
+					&storagetypes.BucketInfo{}, &storagetypes.ObjectInfo{PayloadSize: 10, Checksums: [][]byte{{1}}}, nil).Times(1)
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{
 					MaxPayloadSize: 100,
 				}, nil).Times(1)
 				g.baseApp.SetConsensus(consensusMock)
@@ -1292,8 +1463,8 @@ func TestGateModular_getObjectHandler(t *testing.T) {
 				return g
 			},
 			request: func() *http.Request {
-				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=time&view=true",
-					scheme, mockBucketName, testDomain, mockObjectName)
+				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=%s&view=true",
+					scheme, mockBucketName, testDomain, mockObjectName, url.QueryEscape(time.Now().Add(time.Hour).UTC().Format(ExpiryDateFormat)))
 				req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
 				validExpiryDateStr := time.Now().Add(time.Hour * 60).Format(ExpiryDateFormat)
 				req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, validExpiryDateStr)
@@ -1322,8 +1493,8 @@ func TestGateModular_getObjectHandler(t *testing.T) {
 				return g
 			},
 			request: func() *http.Request {
-				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=time&view=true",
-					scheme, mockBucketName, testDomain, mockObjectName)
+				path := fmt.Sprintf("%s%s.%s/%s?Authorization=GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221&X-Gnfd-User-Address=user&X-Gnfd-App-Domain=app&X-Gnfd-Expiry-Timestamp=%s&view=true",
+					scheme, mockBucketName, testDomain, mockObjectName, url.QueryEscape(time.Now().Add(time.Hour).UTC().Format(ExpiryDateFormat)))
 				req := httptest.NewRequest(http.MethodGet, path, strings.NewReader(""))
 				validExpiryDateStr := time.Now().Add(time.Hour * 60).Format(ExpiryDateFormat)
 				req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, validExpiryDateStr)
@@ -2824,10 +2995,31 @@ func TestGateModular_getObjectByUniversalEndpointHandler(t *testing.T) {
 }
 
 func Test_isPrivateObject(t *testing.T) {
-	bucket := &storagetypes.BucketInfo{Visibility: 2}
-	object := &storagetypes.ObjectInfo{Visibility: 1}
-	result := isPrivateObject(bucket, object)
-	assert.Equal(t, false, result)
+	const (
+		unspecified = storagetypes.VISIBILITY_TYPE_UNSPECIFIED
+		publicRead  = storagetypes.VISIBILITY_TYPE_PUBLIC_READ
+		private     = storagetypes.VISIBILITY_TYPE_PRIVATE
+		inherit     = storagetypes.VISIBILITY_TYPE_INHERIT
+	)
+	cases := []struct {
+		object, bucket storagetypes.VisibilityType
+		want           bool
+	}{
+		{object: publicRead, bucket: private, want: false},
+		{object: publicRead, bucket: inherit, want: false},
+		{object: private, bucket: publicRead, want: true},
+		{object: inherit, bucket: publicRead, want: false},
+		{object: inherit, bucket: private, want: true},
+		{object: inherit, bucket: inherit, want: true},
+		{object: inherit, bucket: unspecified, want: true},
+		{object: unspecified, bucket: publicRead, want: true},
+	}
+	for _, tt := range cases {
+		t.Run(fmt.Sprintf("%s in %s", tt.object, tt.bucket), func(t *testing.T) {
+			got := isPrivateObject(&storagetypes.BucketInfo{Visibility: tt.bucket}, &storagetypes.ObjectInfo{Visibility: tt.object})
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func Test_checkIfRequestFromBrowser(t *testing.T) {

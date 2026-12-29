@@ -377,6 +377,9 @@ func (s *SpDBImpl) UpdateExtraQuota(bucketID, extraQuota uint64, yearMonth strin
 				// the new month will init by the newest old month record.
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					extraUpdateOnNextMonth = false
+					if err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ? and month = ?", bucketID, yearMonth).First(&bucketTraffic).Error; err != nil {
+						return fmt.Errorf("failed to query bucket traffic of the last month: %v", err)
+					}
 				} else {
 					return fmt.Errorf("failed to query current month bucket traffic: %v", err)
 				}

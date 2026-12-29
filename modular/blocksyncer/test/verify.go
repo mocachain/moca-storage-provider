@@ -839,12 +839,15 @@ func verify46(t *testing.T, db *gorm.DB) error {
 }
 
 func verify47(t *testing.T, db *gorm.DB) error {
-	var g models.Group
-	if err := db.Table(bsdb.GroupTableName).Where("group_id = ? and account_id = ?", common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000016"), common.HexToAddress("0x5870Af236E63beaEbbFa364f78FC7c8e70F0811f")).Find(&g).Error; err != nil {
-		return err
-	}
-	if g.ExpirationTime != maxGroupMemberExpirationUnix {
-		return fmt.Errorf("member expiration time is error :%d", g.ExpirationTime)
+	renewed := time.Date(2012, 12, 31, 23, 59, 59, 0, time.UTC).Unix()
+	for _, member := range []string{"0x5870Af236E63beaEbbFa364f78FC7c8e70F0811f", "0x97885F0E3711F74Bb1F97357bc9086Aed2a007B7"} {
+		var g models.Group
+		if err := getRow(db, bsdb.GroupTableName, &g, "group_id = ? and account_id = ?", idHash(22), common.HexToAddress(member)); err != nil {
+			return err
+		}
+		if err := eq("expiration time of "+member, g.ExpirationTime, renewed); err != nil {
+			return err
+		}
 	}
 	return nil
 }

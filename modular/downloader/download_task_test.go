@@ -328,14 +328,11 @@ func TestPreDownloadPiece(t *testing.T) {
 	assert.NotNil(t, err)
 
 	// failed due to query spdb traffic failed
-	mockGRPCAPI.EXPECT().GetPaymentByBucketName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, bucketName string, includePrivate bool, opts ...grpc.DialOption) (*payment_types.StreamRecord, error) {
-			return &payment_types.StreamRecord{}, nil
-		}).AnyTimes()
 	mockSPDB.EXPECT().GetBucketTraffic(gomock.Any(), gomock.Any()).Return(nil, fmt.Errorf("failed to get bucket traffic")).Times(1)
 
 	mockConsensusAPI := consensus.NewMockConsensus(ctrl)
 	d.baseApp.SetConsensus(mockConsensusAPI)
+	expectBucketIsServed(mockConsensusAPI)
 	mockConsensusAPI.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{}, nil).Times(1)
 	mockConsensusAPI.EXPECT().QuerySPByID(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{}, nil).Times(1)
 	mockTask2 := &gfsptask.GfSpDownloadPieceTask{
@@ -357,11 +354,6 @@ func TestPreDownloadPiece(t *testing.T) {
 	assert.NotNil(t, err)
 
 	// succeed
-	mockGRPCAPI.EXPECT().GetPaymentByBucketName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, bucketName string, includePrivate bool, opts ...grpc.DialOption) (*payment_types.StreamRecord, error) {
-			return &payment_types.StreamRecord{}, nil
-		}).AnyTimes()
-
 	mockSPDB.EXPECT().GetBucketTraffic(gomock.Any(), gomock.Any()).Return(nil, nil)
 
 	mockConsensusAPI.EXPECT().QuerySPFreeQuota(gomock.Any(), gomock.Any()).Return(uint64(100), nil)
@@ -589,6 +581,84 @@ func newFrozenCheckTask() *gfsptask.GfSpDownloadObjectTask {
 	}
 }
 
+// expectBucketIsServed answers the checks of a bucket that has no rate limit and an active payment account.
+func expectBucketIsServed(mockConsensusAPI *consensus.MockConsensus) {
+	mockConsensusAPI.EXPECT().QueryBucketExtraInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketExtraInfo{}, nil).AnyTimes()
+	mockConsensusAPI.EXPECT().QueryPaymentStreamRecord(gomock.Any(), gomock.Any()).Return(&payment_types.StreamRecord{}, nil).AnyTimes()
+}
+
+func TestPreDownloadPiece_BucketMustBeServed(t *testing.T) {
+	const (
+		bucketName     = "mock_bucket"
+		paymentAddress = "0x0000000000000000000000000000000000000001"
+		primarySP      = "0x0000000000000000000000000000000000000002"
+	)
+	active := &payment_types.StreamRecord{Status: payment_types.STREAM_ACCOUNT_STATUS_ACTIVE}
+	frozen := &payment_types.StreamRecord{Status: payment_types.STREAM_ACCOUNT_STATUS_FROZEN}
+	queryErr := errors.New("query failed")
+
+	cases := []struct {
+		name         string
+		userAddress  string
+		laterPiece   bool // the first piece of a download has the checks
+		extraInfo    *storagetypes.BucketExtraInfo
+		extraInfoErr error
+		stream       *payment_types.StreamRecord
+		streamErr    error
+		wantCode     int32
+	}{
+		{name: "active account", extraInfo: &storagetypes.BucketExtraInfo{}, stream: active},
+		{name: "active account, no extra info", stream: active},
+		{name: "frozen account", stream: frozen, wantCode: ErrAccountFrozen.InnerCode},
+		{name: "rate limited bucket", extraInfo: &storagetypes.BucketExtraInfo{IsRateLimited: true}, stream: active, wantCode: ErrBucketRateLimited.InnerCode},
+		{name: "stream record can't be read", streamErr: queryErr, wantCode: ErrPaymentStatusUnknown.InnerCode},
+		{name: "extra info can't be read", extraInfoErr: queryErr, stream: active, wantCode: ErrConsensusWithDetail("").InnerCode},
+		{name: "frozen account, later piece", laterPiece: true, stream: frozen},
+		{name: "frozen account, request of the primary SP", userAddress: primarySP, stream: frozen},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			d := setup(t)
+			ctrl := gomock.NewController(t)
+			mockGRPCAPI := gfspclient.NewMockGfSpClientAPI(ctrl)
+			mockGRPCAPI.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			d.baseApp.SetGfSpClient(mockGRPCAPI)
+
+			charged := false
+			mockSPDB := spdb.NewMockSPDB(ctrl)
+			mockSPDB.EXPECT().GetBucketTraffic(gomock.Any(), gomock.Any()).Return(&spdb.BucketTraffic{}, nil).AnyTimes()
+			mockSPDB.EXPECT().CheckQuotaAndAddReadRecord(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(*spdb.ReadRecord, *spdb.BucketQuota) error {
+					charged = true
+					return nil
+				}).AnyTimes()
+			d.baseApp.SetGfSpDB(mockSPDB)
+
+			mockConsensusAPI := consensus.NewMockConsensus(ctrl)
+			mockConsensusAPI.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{}, nil)
+			mockConsensusAPI.EXPECT().QuerySPByID(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{OperatorAddress: primarySP}, nil)
+			mockConsensusAPI.EXPECT().QueryBucketExtraInfo(gomock.Any(), bucketName).Return(tt.extraInfo, tt.extraInfoErr).AnyTimes()
+			mockConsensusAPI.EXPECT().QueryPaymentStreamRecord(gomock.Any(), paymentAddress).Return(tt.stream, tt.streamErr).AnyTimes()
+			d.baseApp.SetConsensus(mockConsensusAPI)
+
+			err := d.PreDownloadPiece(context.TODO(), &gfsptask.GfSpDownloadPieceTask{
+				Task:          &gfsptask.GfSpTask{UserAddress: tt.userAddress},
+				BucketInfo:    &storagetypes.BucketInfo{Id: sdkmath.NewUint(100), BucketName: bucketName, PaymentAddress: paymentAddress},
+				ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), ObjectStatus: storagetypes.OBJECT_STATUS_SEALED},
+				StorageParams: &storagetypes.Params{},
+				EnableCheck:   !tt.laterPiece,
+			})
+			if tt.wantCode != 0 {
+				assert.Equal(t, tt.wantCode, gfsperrors.MakeGfSpError(err).GetInnerCode())
+				assert.False(t, charged, "a refused download must not use quota")
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, !tt.laterPiece && tt.userAddress == "", charged)
+		})
+	}
+}
+
 // TestPreDownloadPiece_DBErrorDoesNotBypassQuota covers the quota accounting write
 // failing for a reason other than "quota exhausted". Letting the request through in
 // that case serves the piece without charging for it, so a database that is down or
@@ -614,6 +684,7 @@ func TestPreDownloadPiece_DBErrorDoesNotBypassQuota(t *testing.T) {
 	mockConsensusAPI.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{}, nil)
 	mockConsensusAPI.EXPECT().QuerySPByID(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{}, nil)
 	mockConsensusAPI.EXPECT().QuerySPFreeQuota(gomock.Any(), gomock.Any()).Return(uint64(100), nil)
+	expectBucketIsServed(mockConsensusAPI)
 
 	task := &gfsptask.GfSpDownloadPieceTask{
 		Task:          &gfsptask.GfSpTask{UserAddress: "123"},
@@ -649,6 +720,7 @@ func TestPreDownloadPiece_ExhaustedQuotaKeepsItsOwnError(t *testing.T) {
 	mockConsensusAPI.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{}, nil)
 	mockConsensusAPI.EXPECT().QuerySPByID(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{}, nil)
 	mockConsensusAPI.EXPECT().QuerySPFreeQuota(gomock.Any(), gomock.Any()).Return(uint64(100), nil)
+	expectBucketIsServed(mockConsensusAPI)
 
 	task := &gfsptask.GfSpDownloadPieceTask{
 		Task:          &gfsptask.GfSpTask{UserAddress: "123"},

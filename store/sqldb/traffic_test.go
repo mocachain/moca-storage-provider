@@ -7,6 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
@@ -458,6 +459,27 @@ func TestSpDBImpl_UpdateExtraQuotaSuccess2(t *testing.T) {
 
 	err := s.UpdateExtraQuota(b.BucketID, extraQuota, GetCurrentYearMonth())
 	assert.Nil(t, err)
+}
+
+// A refund that arrives in a month without a row goes to the row of the last month, which the next row starts from.
+func TestSpDBImpl_UpdateExtraQuotaOfTheLastMonth(t *testing.T) {
+	thisMonth, err := time.Parse("2006-01", GetCurrentYearMonth())
+	require.NoError(t, err)
+	lastMonth := TimeToYearMonth(thisMonth.AddDate(0, -1, 0))
+	query := "SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE"
+
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(query).WithArgs(2, GetCurrentYearMonth()).WillReturnRows(sqlmock.NewRows([]string{"bucket_id"}))
+	mock.ExpectQuery(query).WithArgs(2, lastMonth).WillReturnRows(sqlmock.NewRows([]string{
+		"bucket_id", "month", "read_consumed_size", "free_quota_consumed_size", "free_quota_size", "monthly_free_quota_consumed_size", "monthly_quota_size",
+	}).AddRow(2, lastMonth, 0, 30, 10, 0, 0))
+	mock.ExpectExec("UPDATE `bucket_traffic` SET `read_consumed_size`=?,`free_quota_consumed_size`=?,`monthly_free_quota_consumed_size`=?,`free_quota_size`=?,`monthly_quota_size`=?,`modified_time`=? WHERE `bucket_id` = ? AND `month` = ?").
+		WithArgs(0, 10, 0, 30, 0, sqlmock.AnyArg(), 2, lastMonth).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	require.NoError(t, s.UpdateExtraQuota(2, 20, lastMonth))
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 // TestSpDBImpl_UpdateExtraQuotaCapsRefundAtConsumedFreeQuota covers a refund

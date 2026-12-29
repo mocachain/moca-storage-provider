@@ -19,22 +19,22 @@ jobs:
     timeout-minutes: 8
     strategy:
       matrix:
-        go-version: [1.26.11]
+        go-version: [1.26.12]
         os: [ ubuntu-26.04 ]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
 
-      - uses: bufbuild/buf-setup-action@v1.14.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
-          version: 1.14.0
-          buf_user: "${{ secrets.BUF_REGISTRY_USER }}"
-          buf_api_token: "${{ secrets.BUF_REGISTRY_SECRET }}"
+          version: 1.35.0
+          setup_only: true
+          token: "${{ secrets.BUF_REGISTRY_SECRET }}"
       
       - name: Install Protoc
-        uses: arduino/setup-protoc@v1
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -42,7 +42,7 @@ jobs:
           make install-tools
           make buf-gen
 
-      - uses: technote-space/get-diff-action@v6
+      - uses: technote-space/get-diff-action@f27caffdd0fb9b13f4fc191c016bb4e0632844af # v6.1.2
         with:
           PATTERNS: |
             **/**.go
@@ -53,7 +53,7 @@ jobs:
           git diff --exit-code -- go.mod go.sum
           go mod download
 
-      - uses: golangci/golangci-lint-action@v9.2.1
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           # the pinned golangci-lint must support the go 1.26 directive in go.mod.
           version: v2.12.2

@@ -2,6 +2,7 @@ package p2pnode
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	ggio "github.com/cosmos/gogoproto/io"
@@ -18,6 +19,19 @@ const (
 	PingProtocol = "/ping/0.0.1"
 	PongProtocol = "/pong/0.0.1"
 )
+
+// checkSender checks that a ping or pong is from a known storage provider that has signed it
+func (n *Node) checkSender(msg interface {
+	GetSpOperatorAddress() string
+	GetSignBytes() []byte
+	GetSignature() []byte
+},
+) error {
+	if !n.peers.checkSP(msg.GetSpOperatorAddress()) {
+		return fmt.Errorf("sp %q is not in the sp list", msg.GetSpOperatorAddress())
+	}
+	return VerifySignature(msg.GetSpOperatorAddress(), msg.GetSignBytes(), msg.GetSignature())
+}
 
 // OnPing handles remote node ping request
 func (n *Node) onPing(s network.Stream) {
@@ -47,9 +61,9 @@ func (n *Node) onPing(s network.Stream) {
 
 	// log.Debugf("%s received ping request from %s. Message: %s", s.Conn().LocalPeer(), s.Conn().RemotePeer(), ping.String())
 
-	err = VerifySignature(ping.GetSpOperatorAddress(), ping.GetSignBytes(), ping.GetSignature())
+	err = n.checkSender(ping)
 	if err != nil {
-		log.Warnw("failed to verify ping msg signature", "local",
+		log.Warnw("failed to check ping msg sender", "local",
 			s.Conn().LocalPeer(), "remote", s.Conn().RemotePeer(), "error", err)
 		return
 	}
@@ -121,9 +135,9 @@ func (n *Node) onPong(s network.Stream) {
 
 	// log.Debugf("%s received pong request from %s.", s.Conn().LocalPeer(), s.Conn().RemotePeer())
 
-	err = VerifySignature(pong.GetSpOperatorAddress(), pong.GetSignBytes(), pong.GetSignature())
+	err = n.checkSender(pong)
 	if err != nil {
-		log.Warnw("failed to verify pong msg signature", "local", s.Conn().LocalPeer(), "remote", s.Conn().RemotePeer(), "error", err)
+		log.Warnw("failed to check pong msg sender", "local", s.Conn().LocalPeer(), "remote", s.Conn().RemotePeer(), "error", err)
 		return
 	}
 	n.peers.AddPeer(peerID, pong.SpOperatorAddress, s.Conn().RemoteMultiaddr())

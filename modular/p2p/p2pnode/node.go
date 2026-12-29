@@ -18,6 +18,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoreds"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
@@ -109,6 +110,7 @@ func NewNode(baseApp *gfspapp.GfSpBaseApp, privateKey string, address string, bo
 		libp2p.NATPortMap(),
 		// support noise connections
 		libp2p.Security(noise.ID, noise.New),
+		libp2p.Transport(tcp.NewTCPTransport),
 		libp2p.WithDialTimeout(time.Duration(DailTimeout)*time.Second),
 	)
 	if err != nil {

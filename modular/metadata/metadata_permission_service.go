@@ -3,6 +3,8 @@ package metadata
 import (
 	"context"
 	"errors"
+	stdmath "math"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	permtypes "github.com/mocachain/moca/v2/x/permission/types"
 	"github.com/mocachain/moca/v2/x/storage/keeper"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
 // GfSpVerifyPermission Verify the input account’s permission to input items
@@ -61,7 +64,7 @@ func (r *MetadataModular) GfSpVerifyPermission(ctx context.Context, req *storage
 	}
 
 	if req.ObjectName == "" {
-		effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType, nil)
+		effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to verify bucket permission", "error", err)
 			return nil, err
@@ -180,7 +183,7 @@ func (r *MetadataModular) verifyBucket(ctx context.Context, req *types.GfSpVerif
 		log.CtxError(ctx, "no such bucket")
 		return permtypes.EFFECT_DENY, ErrNoSuchBucket
 	}
-	effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType, nil)
+	effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket permission", "error", err)
 		return effect, err
@@ -221,7 +224,7 @@ func (r *MetadataModular) verifyGroup(ctx context.Context, req *types.GfSpVerify
 
 // VerifyBucketPermission verify bucket permission
 func (r *MetadataModular) VerifyBucketPermission(ctx context.Context, bucketInfo *bsdb.Bucket, operator sdk.AccAddress,
-	action permtypes.ActionType, options *permtypes.VerifyOptions,
+	action permtypes.ActionType,
 ) (permtypes.Effect, error) {
 	var (
 		err    error
@@ -246,7 +249,7 @@ func (r *MetadataModular) VerifyBucketPermission(ctx context.Context, bucketInfo
 	}
 
 	// verify policy
-	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, options)
+	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, "")
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -266,7 +269,6 @@ func (r *MetadataModular) VerifyObjectPermission(ctx context.Context, bucketInfo
 		visibility   bool
 		err          error
 		ownerAcc     sdk.AccAddress
-		opts         *permtypes.VerifyOptions
 		bucketEffect permtypes.Effect
 		objectEffect permtypes.Effect
 	)
@@ -293,17 +295,14 @@ func (r *MetadataModular) VerifyObjectPermission(ctx context.Context, bucketInfo
 	}
 
 	// verify policy
-	opts = &permtypes.VerifyOptions{
-		Resource: chaintypes.NewObjectGRN(objectInfo.BucketName, objectInfo.ObjectName).String(),
-	}
-	bucketEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, opts)
+	bucketEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action,
+		chaintypes.NewObjectGRN(objectInfo.BucketName, objectInfo.ObjectName).String())
 	if err != nil || bucketEffect == permtypes.EFFECT_DENY {
 		log.CtxErrorw(ctx, "failed to verify object policy", "error", err)
 		return permtypes.EFFECT_DENY, err
 	}
 
-	objectEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(objectInfo.ObjectID.Big()), gnfdresource.RESOURCE_TYPE_OBJECT, operator, action,
-		nil)
+	objectEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(objectInfo.ObjectID.Big()), gnfdresource.RESOURCE_TYPE_OBJECT, operator, action, "")
 	if err != nil || objectEffect == permtypes.EFFECT_DENY {
 		log.CtxErrorw(ctx, "failed to verify object policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -330,7 +329,7 @@ func (r *MetadataModular) VerifyGroupPermission(ctx context.Context, groupInfo *
 	}
 
 	// verify policy
-	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(groupInfo.GroupID.Big()), gnfdresource.RESOURCE_TYPE_GROUP, operator, action, nil)
+	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(groupInfo.GroupID.Big()), gnfdresource.RESOURCE_TYPE_GROUP, operator, action, "")
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -342,9 +341,9 @@ func (r *MetadataModular) VerifyGroupPermission(ctx context.Context, groupInfo *
 	return permtypes.EFFECT_DENY, nil
 }
 
-// VerifyPolicy verify policy of permission
+// VerifyPolicy verify policy of permission. grn names the resource that a bucket's policy is asked about.
 func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint, resourceType resource.ResourceType,
-	operator sdk.AccAddress, action permtypes.ActionType, opts *permtypes.VerifyOptions,
+	operator sdk.AccAddress, action permtypes.ActionType, grn string,
 ) (permtypes.Effect, error) {
 	var (
 		err                    error
@@ -376,7 +375,7 @@ func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint
 		}
 	}
 	if statements != nil {
-		effect = permission.Eval(action, time.Now(), opts, statements)
+		effect = permission.Eval(action, grn, time.Now(), statements)
 		if effect != permtypes.EFFECT_UNSPECIFIED {
 			return effect, nil
 		}
@@ -428,7 +427,7 @@ func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint
 	}
 	if statements != nil {
 		for _, perm := range filteredPermissionList {
-			effect = perm.Eval(action, time.Now(), opts, statements)
+			effect = perm.Eval(action, grn, time.Now(), statements)
 			if effect != permtypes.EFFECT_UNSPECIFIED {
 				if effect == permtypes.EFFECT_ALLOW {
 					allowed = true
@@ -517,7 +516,7 @@ func (r *MetadataModular) GfSpVerifyMigrateGVGPermission(ctx context.Context, re
 			return nil, err
 		}
 	} else {
-		effect, err = r.verifySwapOut(ctx, req.GvgId, req.DstSpId)
+		effect, err = r.verifySwapOut(ctx, req.GvgId, req.DstSpId, req.PrimarySlot)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to verify the destination sp id of swap out", "error", err)
 			return nil, err
@@ -549,22 +548,62 @@ func (r *MetadataModular) verifyBucketMigration(ctx context.Context, bucketID ui
 	return permtypes.EFFECT_ALLOW, nil
 }
 
-// verifySwapOut verify swap out sp id
-func (r *MetadataModular) verifySwapOut(ctx context.Context, gvgID uint32, dstSpID uint32) (permtypes.Effect, error) {
-	var (
-		err   error
-		event *bsdb.EventSwapOut
-	)
-
-	event, err = r.baseApp.GfBsDB().GetEventSwapOutByGvgID(gvgID)
+// verifySwapOut lets dstSpID read the gvg while this sp has an open swap out to it, for a slot of the gvg
+// that this sp still holds on chain. The successor of the family reads every slot that this sp holds in the gvg,
+// the successor of the gvg only the secondary one.
+func (r *MetadataModular) verifySwapOut(ctx context.Context, gvgID, dstSpID uint32, primarySlot bool) (permtypes.Effect, error) {
+	spID, err := r.getSPID(ctx)
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to get swap out event by gvg id", "error", err)
+		log.CtxErrorw(ctx, "failed to query the id of this sp", "error", err)
+		return permtypes.EFFECT_DENY, err
+	}
+	swapOuts, completed, cancelled, err := r.baseApp.GfBsDB().ListSwapOutEvents(stdmath.MaxInt64, spID)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to list the swap out events of this sp", "error", err)
+		return permtypes.EFFECT_DENY, err
+	}
+	gvg, err := r.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvgID)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query gvg", "gvg_id", gvgID, "error", err)
 		return permtypes.EFFECT_DENY, err
 	}
 
-	if event == nil || event.SuccessorSpId != dstSpID {
-		return permtypes.EFFECT_DENY, nil
+	if gvg.GetPrimarySpId() == spID &&
+		isSwapOutOpen(swapOuts, completed, cancelled, gvg.GetFamilyId(), gvgID, dstSpID) {
+		return permtypes.EFFECT_ALLOW, nil
 	}
+	if !primarySlot && slices.Contains(gvg.GetSecondarySpIds(), spID) &&
+		isSwapOutOpen(swapOuts, completed, cancelled, virtualgrouptypes.NoSpecifiedFamilyID, gvgID, dstSpID) {
+		return permtypes.EFFECT_ALLOW, nil
+	}
+	return permtypes.EFFECT_DENY, nil
+}
 
-	return permtypes.EFFECT_ALLOW, nil
+// isSwapOutOpen reports whether the newest event about a slot is a swap out to dstSpID. The slot is the primary
+// one of the family or, when no family is given, a secondary one of the gvg.
+func isSwapOutOpen(swapOuts []*bsdb.EventSwapOut, completed []*bsdb.EventCompleteSwapOut, cancelled []*bsdb.EventCancelSwapOut,
+	familyID, gvgID, dstSpID uint32,
+) bool {
+	var (
+		open   bool
+		newest int64
+	)
+	// update applies an event to open if it is about the slot and not older than the ones before
+	update := func(eventFamilyID uint32, eventGVGIDs []uint32, createAt int64, opens bool) {
+		isSlot := eventFamilyID == familyID &&
+			(familyID != virtualgrouptypes.NoSpecifiedFamilyID || slices.Contains(eventGVGIDs, gvgID))
+		if isSlot && createAt >= newest {
+			open, newest = opens, createAt
+		}
+	}
+	for _, e := range swapOuts {
+		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, e.SuccessorSpId == dstSpID)
+	}
+	for _, e := range completed {
+		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, false)
+	}
+	for _, e := range cancelled {
+		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, false)
+	}
+	return open
 }

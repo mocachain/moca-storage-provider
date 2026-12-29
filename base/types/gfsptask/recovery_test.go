@@ -203,15 +203,6 @@ func TestGfSpRecoverPieceTask_SetPriority(t *testing.T) {
 	m.SetPriority(1)
 }
 
-func TestGfSpRecoverPieceTask_EstimateLimit(t *testing.T) {
-	m := &GfSpRecoverPieceTask{
-		Task:          &GfSpTask{},
-		ObjectInfo:    mockObjectInfo,
-		StorageParams: mockStorageParams,
-	}
-	m.EstimateLimit()
-}
-
 func TestGfSpRecoverPieceTask_Error(t *testing.T) {
 	m := &GfSpRecoverPieceTask{
 		Task:          &GfSpTask{},

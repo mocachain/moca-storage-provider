@@ -858,7 +858,7 @@ func TestEvmStateOneActiveRowPerOperation(t *testing.T) {
 			tx := signFakeTx(t, scenarioNonce, 1)
 			raw, _ := tx.MarshalBinary()
 			fence, _ := c.evm.lease.fence()
-			_, err := c.recordPendingEvmTx(context.Background(), c.evm, fence, SignOperator, operation, tx, raw)
+			_, err := c.recordPendingEvmTx(context.Background(), c.evm, fence, SignOperator, operation, tx, raw, false)
 			if !errors.Is(err, errEvmStateConflict) {
 				t.Fatalf("expected a state conflict, got %v", err)
 			}

@@ -88,7 +88,8 @@ func (s *SpDBImpl) GetUploadMetasToReplicate(limit int, timeoutSecond int64) ([]
 			break
 		}
 		returnUploadObjectMetas = append(returnUploadObjectMetas, &corespdb.UploadObjectMeta{
-			ObjectID: u.ObjectID,
+			ObjectID:      u.ObjectID,
+			IsAgentUpload: u.IsAgentUpload,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -183,6 +184,7 @@ func (s *SpDBImpl) GetUploadMetasToSealByStartTS(limit int, startTS int64) ([]*c
 			SecondaryEndpoints:    util.SplitByComma(u.SecondaryEndpoints),
 			SecondarySignatures:   secondarySignatures,
 			CreateTimeStampSecond: u.CreateTimestampSecond,
+			IsAgentUpload:         u.IsAgentUpload,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -200,9 +202,15 @@ func (s *SpDBImpl) GetUploadMetasToRejectUnsealByRangeTS(limit int, startTS int6
 		return nil, fmt.Errorf("failed to query upload table: %s", result.Error)
 	}
 	for _, u := range uploadObjectProgresses {
+		// a list that does not decode is incomplete, and does not verify
+		secondarySignatures, _ := util.StringToBytesSlice(u.SecondarySignatures)
 		returnUploadObjectMetas = append(returnUploadObjectMetas, &corespdb.UploadObjectMeta{
 			ObjectID:              u.ObjectID,
+			GlobalVirtualGroupID:  u.GlobalVirtualGroupID,
+			SecondaryEndpoints:    util.SplitByComma(u.SecondaryEndpoints),
+			SecondarySignatures:   secondarySignatures,
 			CreateTimeStampSecond: u.CreateTimestampSecond,
+			IsAgentUpload:         u.IsAgentUpload,
 		})
 	}
 	return returnUploadObjectMetas, nil

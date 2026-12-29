@@ -25,6 +25,18 @@ const DefaultMaxEvmGasPriceWei uint64 = 20_000_000_000
 // DefaultEvmGasMarginPercent is the share added to an EVM transaction's gas estimate.
 const DefaultEvmGasMarginPercent uint64 = 25
 
+// DefaultEvmReceiptPollIntervalMs is the time between two queries for the receipt of a sent EVM transaction.
+const DefaultEvmReceiptPollIntervalMs uint64 = 300
+
+// MaxEvmReceiptPollIntervalMs bounds EvmReceiptPollIntervalMs. The wait for a receipt ends after five minutes.
+const MaxEvmReceiptPollIntervalMs uint64 = 10_000
+
+// DefaultEvmSealsInFlight is how many seals may wait for their receipts at a time.
+const DefaultEvmSealsInFlight uint64 = 8
+
+// MaxEvmSealsInFlight bounds EvmSealsInFlight. Every open seal is checked before the account sends again after a stop.
+const MaxEvmSealsInFlight uint64 = 64
+
 // MaxEvmGasMarginPercent bounds EvmGasMarginPercent. Above 100% the fee market's
 // minimum charge (half the gas limit) exceeds the gas the transaction uses.
 const MaxEvmGasMarginPercent uint64 = 100
@@ -160,6 +172,8 @@ type ChainConfig struct {
 	RpcAddress                           []string `comment:"required"`
 	MaxEvmGasPriceWei                    uint64   `comment:"optional; maximum EVM gas price in wei"`
 	EvmGasMarginPercent                  uint64   `comment:"optional; percent added to each EVM transaction's gas estimate, at most 100, default 25"`
+	EvmReceiptPollIntervalMs             uint64   `comment:"optional; milliseconds between two queries for the receipt of a sent EVM transaction, at most 10000, default 300"`
+	EvmSealsInFlight                     uint64   `comment:"optional; how many seals may wait for their receipts at a time, at most 64, 1 sends a seal only after the receipt of the one before, default 8"`
 	SealGasLimit                         uint64   `comment:"optional; upper bound for the estimated gas limit"`
 	SealFeeAmount                        uint64   `comment:"optional"`
 	RejectSealGasLimit                   uint64   `comment:"optional; upper bound for the estimated gas limit"`
@@ -236,14 +250,17 @@ type GatewayConfig struct {
 	DomainName  string `comment:"required"`
 	HTTPAddress string `comment:"required"`
 	// StatusAllowedAccounts lists the accounts allowed to read the operational
-	// status endpoint. A signature only proves that some account made the request,
-	// and anyone can create an account, so the endpoint stays closed until this is
-	// populated.
+	// status endpoint and the SP-wide bucket read quota list and count. A signature
+	// only proves that some account made the request, and anyone can create an
+	// account, so these endpoints stay closed until this is populated.
 	StatusAllowedAccounts []string `comment:"optional"`
 	// RequireAuthNonce rejects authenticated requests that do not carry the
 	// signed nonce header once all clients send it.
 	RequireAuthNonce     bool   `comment:"optional"`
 	PeerApprovalAuthMode string `comment:"optional, default: required"`
+	ReadHeaderTimeout    uint32 `comment:"optional; seconds a client may take to send the headers of a request, default 10"`
+	TransferTimeout      uint32 `comment:"optional; seconds a client may take to send or to receive each 64 KiB of a body, default 180"`
+	IdleTimeout          uint32 `comment:"optional; seconds a connection stays open between two requests, default 120, more than the proxy in front keeps it"`
 }
 
 type ExecutorConfig struct {
@@ -379,8 +396,10 @@ func DefaultConfig() *GfSpConfig {
 			PeerApprovalAuthMode: "required",
 		},
 		Chain: ChainConfig{
-			MaxEvmGasPriceWei:   DefaultMaxEvmGasPriceWei,
-			EvmGasMarginPercent: DefaultEvmGasMarginPercent,
+			MaxEvmGasPriceWei:        DefaultMaxEvmGasPriceWei,
+			EvmGasMarginPercent:      DefaultEvmGasMarginPercent,
+			EvmReceiptPollIntervalMs: DefaultEvmReceiptPollIntervalMs,
+			EvmSealsInFlight:         DefaultEvmSealsInFlight,
 		},
 		Log: LogConfig{
 			Path: "./logs",
@@ -421,10 +440,9 @@ type ManagerConfig struct {
 	// EnableTaskRetryScheduler is used to enable task retry scheduler.
 	EnableTaskRetryScheduler bool `comment:"optional"`
 
-	// RejectUnsealThresholdSecond is as the following meanings:
-	// retry replicate and seal task when the task's create_timestamp + RejectUnsealThresholdSecond > now.time();
-	// retry reject unseal when the task's create_timestamp + RejectUnsealThresholdSecond <= now.time() &&
-	// create_timestamp + 2*RejectUnsealThresholdSecond > now.time().
+	// RejectUnsealThresholdSecond splits the uploads of the task retry scheduler by the age of their create_timestamp:
+	// a younger upload is replicated and sealed again;
+	// an older one is sealed if its secondary signatures are still valid, and rejected otherwise.
 	RejectUnsealThresholdSecond uint64 `comment:"optional"`
 
 	// EnableBucketMigrateCache is used to enable bucket migrate's bucket cache.

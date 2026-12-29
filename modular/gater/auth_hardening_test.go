@@ -119,10 +119,11 @@ func TestCleanupAuthNoncesRunsUntilContextCancellation(t *testing.T) {
 	g := setup(t)
 	g.baseApp.SetGfSpDB(db)
 	ctx, cancel := context.WithCancel(context.Background())
+	// a tick can still win against the cancelled context
 	db.EXPECT().DeleteExpiredAuthNonces(gomock.Any()).DoAndReturn(func(time.Time) error {
 		cancel()
 		return nil
-	})
+	}).MinTimes(1)
 
 	g.cleanupAuthNonces(ctx, time.Millisecond)
 }

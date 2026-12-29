@@ -3,16 +3,19 @@ package group
 import (
 	"context"
 	"errors"
+	"strings"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/cosmos/gogoproto/proto"
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
 	"github.com/forbole/juno/v4/models"
 
 	blockcommon "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/common"
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
@@ -192,33 +195,18 @@ func (m *Module) handleLeaveGroup(ctx context.Context, block *tmctypes.ResultBlo
 
 func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.ResultBlock, updateGroupMember *storagetypes.EventUpdateGroupMember) map[string][]interface{} {
 
-	membersToAdd := updateGroupMember.MembersToAdd
 	membersToDelete := updateGroupMember.MembersToDelete
 
-	var membersToAddList []*models.Group
 	res := make(map[string][]interface{})
 
-	if len(membersToAdd) > 0 {
-		for _, memberToAdd := range membersToAdd {
-			groupItem := &models.Group{
-				Owner:     common.HexToAddress(updateGroupMember.Owner),
-				GroupID:   common.BigToHash(updateGroupMember.GroupId.BigInt()),
-				GroupName: updateGroupMember.GroupName,
-				AccountID: common.HexToAddress(memberToAdd.Member),
-				Operator:  common.HexToAddress(updateGroupMember.Operator),
-
-				CreateAt:   block.Block.Height,
-				CreateTime: block.Block.Time.UTC().Unix(),
-				UpdateAt:   block.Block.Height,
-				UpdateTime: block.Block.Time.UTC().Unix(),
-				Removed:    false,
-			}
-			if memberToAdd.ExpirationTime != nil {
-				groupItem.ExpirationTime = memberToAdd.ExpirationTime.Unix()
-			}
-			membersToAddList = append(membersToAddList, groupItem)
-		}
-		k, v := m.db.CreateGroupToSQL(ctx, membersToAddList)
+	members := memberRows(block, models.Group{
+		Owner:     common.HexToAddress(updateGroupMember.Owner),
+		GroupID:   common.BigToHash(updateGroupMember.GroupId.BigInt()),
+		GroupName: updateGroupMember.GroupName,
+		Operator:  common.HexToAddress(updateGroupMember.Operator),
+	}, updateGroupMember.MembersToAdd)
+	if len(members) > 0 {
+		k, v := m.db.CreateGroupToSQL(ctx, members)
 		res[k] = v
 	}
 
@@ -232,7 +220,9 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 		}
 		accountIDs := make([]common.Address, 0, len(membersToDelete))
 		for _, memberToDelete := range membersToDelete {
-			accountIDs = append(accountIDs, common.HexToAddress(memberToDelete))
+			if accountID := memberAddress(memberToDelete); accountID != (common.Address{}) {
+				accountIDs = append(accountIDs, accountID)
+			}
 		}
 		k, v := m.db.BatchDeleteGroupMemberToSQL(ctx, groupItem, common.BigToHash(updateGroupMember.GroupId.BigInt()), accountIDs)
 		res[k] = v
@@ -253,19 +243,46 @@ func (m *Module) handleUpdateGroupMember(ctx context.Context, block *tmctypes.Re
 	return res
 }
 
+// handleRenewGroupMember sets the expiration time of members. The chain adds those that are not in the group.
 func (m *Module) handleRenewGroupMember(ctx context.Context, block *tmctypes.ResultBlock, renewGroupMember *storagetypes.EventRenewGroupMember) map[string][]interface{} {
-	res := map[string][]interface{}{}
-	for _, e := range renewGroupMember.Members {
-		expirationTime := int64(0)
-		if e.ExpirationTime != nil {
-			expirationTime = e.ExpirationTime.Unix()
-		}
-		k := "Update `groups` set expiration_time = ?, update_at = ?, update_time = ? where account_id = ? and group_id = ?"
-		v := []interface{}{expirationTime, block.Block.Height, block.Block.Time.UTC().Unix(), common.HexToAddress(e.Member), common.BigToHash(renewGroupMember.GroupId.BigInt())}
-		res[k] = v
+	members := memberRows(block, models.Group{
+		Owner:     common.HexToAddress(renewGroupMember.Owner),
+		GroupID:   common.BigToHash(renewGroupMember.GroupId.BigInt()),
+		GroupName: renewGroupMember.GroupName,
+		Operator:  common.HexToAddress(renewGroupMember.Operator),
+	}, renewGroupMember.Members)
+	if len(members) == 0 {
+		return nil
 	}
+	k, v := m.db.RenewGroupMembersToSQL(ctx, members)
+	return map[string][]interface{}{k: v}
+}
 
-	return res
+// memberRows returns a copy of the group for each member. The row of the zero address is the group itself.
+func memberRows(block *tmctypes.ResultBlock, group models.Group, members []*storagetypes.EventGroupMemberDetail) []*models.Group {
+	group.CreateAt, group.CreateTime = block.Block.Height, block.Block.Time.UTC().Unix()
+	group.UpdateAt, group.UpdateTime = group.CreateAt, group.CreateTime
+	rows := make([]*models.Group, 0, len(members))
+	for _, member := range members {
+		row := group
+		row.AccountID = memberAddress(member.Member)
+		if row.AccountID == (common.Address{}) {
+			continue
+		}
+		row.ExpirationTime = util.ExpirationToUnix(member.ExpirationTime)
+		rows = append(rows, &row)
+	}
+	return rows
+}
+
+// memberAddress reads the address of a member like the chain, which takes hex and bech32.
+func memberAddress(member string) common.Address {
+	if strings.HasPrefix(member, "mc") {
+		if _, address, err := bech32.DecodeAndConvert(member); err == nil {
+			return common.BytesToAddress(address)
+		}
+	}
+	return common.HexToAddress(member)
 }
 
 func (m *Module) handleUpdateGroupExtra(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGroupExtra *storagetypes.EventUpdateGroupExtra) map[string][]interface{} {

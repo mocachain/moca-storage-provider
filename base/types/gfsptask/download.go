@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsplimit"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
@@ -453,30 +454,11 @@ func (m *GfSpChallengePieceTask) SetPriority(priority coretask.TPriority) {
 }
 
 func (m *GfSpChallengePieceTask) EstimateLimit() corercmgr.Limit {
-	var memSize int64
-	payloadSize := m.GetObjectInfo().GetPayloadSize()
-	maxSegmentSize := m.GetStorageParams().VersionedParams.GetMaxSegmentSize()
-	dataChunkNum := m.GetStorageParams().VersionedParams.GetRedundantDataChunkNum()
-	segmentCount := m.GetObjectInfo().GetPayloadSize() / m.GetStorageParams().VersionedParams.GetMaxSegmentSize()
-	if m.GetObjectInfo().GetPayloadSize()%m.GetStorageParams().VersionedParams.GetMaxSegmentSize() != 0 {
-		segmentCount++
-	}
-	if m.GetRedundancyIdx() < 0 {
-		if segmentCount == 1 {
-			memSize = int64(payloadSize)
-		} else if m.GetSegmentIdx() == uint32(segmentCount-1) {
-			memSize = int64(payloadSize) - (int64(segmentCount)-1)*int64(maxSegmentSize)
-		} else {
-			memSize = int64(maxSegmentSize)
-		}
-	} else {
-		if segmentCount == 1 {
-			memSize = int64(payloadSize) / int64(dataChunkNum)
-		} else if m.GetSegmentIdx() == uint32(segmentCount-1) {
-			memSize = int64(payloadSize) - (int64(segmentCount)-1)*int64(maxSegmentSize)/int64(dataChunkNum)
-		} else {
-			memSize = int64(maxSegmentSize) / int64(dataChunkNum)
-		}
+	op := &gfsppieceop.GfSpPieceOp{}
+	payloadSize, maxSegmentSize := m.GetObjectInfo().GetPayloadSize(), m.GetStorageParams().GetMaxSegmentSize()
+	memSize := op.SegmentPieceSize(payloadSize, m.GetSegmentIdx(), maxSegmentSize)
+	if m.GetRedundancyIdx() >= 0 {
+		memSize = op.ECPieceSize(payloadSize, m.GetSegmentIdx(), maxSegmentSize, m.GetStorageParams().GetRedundantDataChunkNum())
 	}
 	l := &gfsplimit.GfSpLimit{Memory: memSize}
 	l.Add(LimitEstimateByPriority(m.GetPriority()))

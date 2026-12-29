@@ -16,6 +16,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
@@ -127,6 +128,48 @@ func TestExecuteModular_HandleSealObjectTask(t *testing.T) {
 			tt.fn().HandleSealObjectTask(context.TODO(), tt.task)
 		})
 	}
+}
+
+func TestExecuteModular_HandleSealObjectTask_SendsTheChecksumsOfAllPieces(t *testing.T) {
+	e := setup(t)
+	e.maxListenSealRetry = 1
+	ctrl := gomock.NewController(t)
+	pieceChecksums := func(redundancyIdx int32) [][]byte {
+		return [][]byte{hash.GenerateChecksum([]byte{byte(redundancyIdx)})}
+	}
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).Return(
+		&corespdb.IntegrityMeta{PieceChecksumList: pieceChecksums(piecestore.PrimarySPRedundancyIndex)}, nil)
+	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), uint32(1)).DoAndReturn(
+		func(_ uint64, redundancyIdx int32, _ uint32) ([][]byte, error) {
+			return pieceChecksums(redundancyIdx), nil
+		}).AnyTimes()
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	con := consensus.NewMockConsensus(ctrl)
+	con.EXPECT().ListenObjectSeal(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+	e.baseApp.SetConsensus(con)
+	var sent [][]byte
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().SealObjectV2(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, msg *storagetypes.MsgSealObjectV2) (string, error) {
+			sent = msg.GetExpectChecksums()
+			return "hash", nil
+		})
+	e.baseApp.SetGfSpClient(client)
+
+	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}
+	task := &gfsptask.GfSpSealObjectTask{}
+	task.InitSealObjectTask(1, &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 8}, params, 0,
+		[]string{"sp0", "sp1", "sp2"}, mustMarshalBLSSignatures(t, 3), 0, 0, true)
+	e.HandleSealObjectTask(context.Background(), task)
+
+	assert.NoError(t, task.Error())
+	var want [][]byte
+	for redundancyIdx := int32(piecestore.PrimarySPRedundancyIndex); redundancyIdx < 3; redundancyIdx++ {
+		want = append(want, hash.GenerateIntegrityHash(pieceChecksums(redundancyIdx)))
+	}
+	assert.Equal(t, want, sent)
 }
 
 func TestExecuteModular_sealObject(t *testing.T) {
@@ -509,6 +552,62 @@ func TestExecuteModular_HandleReceivePieceTask(t *testing.T) {
 	}
 }
 
+func TestExecuteModular_HandleReceivePieceTask_DeletesEveryPieceOfAMismatch(t *testing.T) {
+	ecPieces, segments := []string{"e1_s0_p0", "e1_s1_p0", "e1_s2_p0"}, []string{"s1_s0", "s1_s1", "s1_s2"}
+	const ec, replica = storagetypes.REDUNDANCY_EC_TYPE, storagetypes.REDUNDANCY_REPLICA_TYPE
+	cases := []struct {
+		name       string
+		redundancy storagetypes.RedundancyType
+		gvg        virtual_types.GlobalVirtualGroup
+		want       []string
+	}{
+		{"EC, not in the group", ec, virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 4}}, ecPieces},
+		{"EC, at another position", ec, virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 1}}, ecPieces},
+		{"replica, not in the group", replica, virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 4}}, segments},
+		{"replica, at another position", replica, virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 1}}, nil},
+		{"replica, primary", replica, virtual_types.GlobalVirtualGroup{PrimarySpId: 1, SecondarySpIds: []uint32{2, 4}}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			e.spID = 1
+			ctrl := gomock.NewController(t)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			object := &storagetypes.ObjectInfo{
+				Id: sdkmath.NewUint(1), PayloadSize: 40, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, RedundancyType: tc.redundancy,
+			}
+			client.EXPECT().GetObjectByID(gomock.Any(), uint64(1)).Return(object, nil)
+			client.EXPECT().GetBucketByBucketName(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}}, nil)
+			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(&tc.gvg, nil)
+			e.baseApp.SetGfSpClient(client)
+			db := corespdb.NewMockSPDB(ctrl)
+			db.EXPECT().DeleteObjectIntegrity(uint64(1), int32(0)).Return(nil)
+			e.baseApp.SetGfSpDB(db)
+			e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+			var deleted []string
+			store := piecestore.NewMockPieceStore(ctrl)
+			store.EXPECT().DeletePiece(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string) error {
+				deleted = append(deleted, key)
+				return nil
+			}).AnyTimes()
+			e.baseApp.SetPieceStore(store)
+
+			task := &gfsptask.GfSpReceivePieceTask{
+				Task:       &gfsptask.GfSpTask{},
+				ObjectInfo: object,
+				StorageParams: &storagetypes.Params{
+					VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},
+					MaxPayloadSize:  1 << 20,
+				},
+			}
+			e.HandleReceivePieceTask(context.Background(), task)
+			assert.Equal(t, ErrSecondaryMismatch, task.Error())
+			assert.Equal(t, tc.want, deleted)
+		})
+	}
+}
+
 func TestExecuteModular_HandleGCObjectTask(t *testing.T) {
 	cases := []struct {
 		name string
@@ -827,6 +926,10 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				consensusMock.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
 					{Id: 1, Endpoint: "endpoint"},
 				}, nil).Times(1)
+				consensusMock.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroup{
+					PrimarySpId:    1,
+					SecondarySpIds: []uint32{2, 3, 4, 5, 6, 7},
+				}, nil).Times(1)
 				consensusMock.EXPECT().QuerySwapInInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtual_types.SwapInInfo{
 					SuccessorSpId: 1, TargetSpId: 1,
 				}, nil).Times(1)
@@ -901,6 +1004,10 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
 				consensusMock.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
 					{Id: 1, Endpoint: "endpoint"},
+				}, nil).Times(1)
+				consensusMock.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroup{
+					PrimarySpId:    1,
+					SecondarySpIds: []uint32{2, 3, 4, 5, 6, 7},
 				}, nil).Times(1)
 				consensusMock.EXPECT().QuerySwapInInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtual_types.SwapInInfo{
 					SuccessorSpId: 1, TargetSpId: 1,

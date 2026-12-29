@@ -7,7 +7,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 )
@@ -75,4 +78,28 @@ func TestNewNode_UnmarshalFailureDoesNotLogPrivateKey(t *testing.T) {
 	assert.Nil(t, node)
 	assert.NotContains(t, capture.String(), privateKey)
 	assert.False(t, strings.Contains(capture.String(), "priv_key"), "log must not carry a private key field")
+}
+
+func TestNewNode_TCPTransportOnly(t *testing.T) {
+	t.Chdir(t.TempDir())
+	node, err := NewNode(nil, "", "127.0.0.1:0", nil, PingPeriodMin, MinSecondaryApprovalExpiredHeight, "")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = node.node.Close()
+		_ = node.persistentDB.Close()
+	})
+	sw, ok := node.node.Network().(*swarm.Swarm)
+	require.True(t, ok)
+
+	cases := map[string]bool{
+		"/ip4/127.0.0.1/tcp/9633":                      true,
+		"/ip4/127.0.0.1/udp/9633/quic-v1":              false,
+		"/ip4/127.0.0.1/udp/9633/quic-v1/webtransport": false,
+		"/ip4/127.0.0.1/tcp/9633/ws":                   false,
+	}
+	for addr, dialable := range cases {
+		maddr, err := ma.NewMultiaddr(addr)
+		require.NoError(t, err)
+		assert.Equal(t, dialable, sw.TransportForDialing(maddr) != nil, addr)
+	}
 }

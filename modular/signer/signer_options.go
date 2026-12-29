@@ -3,6 +3,7 @@ package signer
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -92,8 +93,20 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 	if cfg.Chain.EvmGasMarginPercent == 0 {
 		cfg.Chain.EvmGasMarginPercent = gfspconfig.DefaultEvmGasMarginPercent
 	}
+	if cfg.Chain.EvmReceiptPollIntervalMs == 0 {
+		cfg.Chain.EvmReceiptPollIntervalMs = gfspconfig.DefaultEvmReceiptPollIntervalMs
+	}
+	if cfg.Chain.EvmSealsInFlight == 0 {
+		cfg.Chain.EvmSealsInFlight = gfspconfig.DefaultEvmSealsInFlight
+	}
 	if cfg.Chain.EvmGasMarginPercent > gfspconfig.MaxEvmGasMarginPercent {
 		return fmt.Errorf("EvmGasMarginPercent %d is above %d", cfg.Chain.EvmGasMarginPercent, gfspconfig.MaxEvmGasMarginPercent)
+	}
+	if cfg.Chain.EvmReceiptPollIntervalMs > gfspconfig.MaxEvmReceiptPollIntervalMs {
+		return fmt.Errorf("EvmReceiptPollIntervalMs %d is above %d", cfg.Chain.EvmReceiptPollIntervalMs, gfspconfig.MaxEvmReceiptPollIntervalMs)
+	}
+	if cfg.Chain.EvmSealsInFlight > gfspconfig.MaxEvmSealsInFlight {
+		return fmt.Errorf("EvmSealsInFlight %d is above %d", cfg.Chain.EvmSealsInFlight, gfspconfig.MaxEvmSealsInFlight)
 	}
 	if cfg.Chain.SealGasLimit == 0 {
 		cfg.Chain.SealGasLimit = DefaultSealGasLimit
@@ -308,6 +321,8 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 		return err
 	}
 	client.evmGasMarginPercent = cfg.Chain.EvmGasMarginPercent
+	client.evmReceiptPollInterval = time.Duration(cfg.Chain.EvmReceiptPollIntervalMs) * time.Millisecond
+	client.sealsInFlight = cfg.Chain.EvmSealsInFlight
 	if err = attachSignerEvmStore(client, cfg); err != nil {
 		return err
 	}

@@ -73,10 +73,10 @@ var SignerEvmCmd = &cli.Command{
 		},
 		{
 			Name:  "list",
-			Usage: "Read-only: pending rows, active outcomes, the lease, invalid evidence and chain state",
+			Usage: "Read-only: pending and optimistic rows, active outcomes, the lease, invalid evidence and chain state",
 			Description: `Lists the signer EVM state of the configured chain. Every row is checked against its signed ` +
-				`transaction evidence; rows that fail are marked. For pending rows the receipt and the sender's ` +
-				`nonce are read from the configured EVM RPC. Exit code 2 when any row has invalid evidence.`,
+				`transaction evidence; rows that fail are marked. For pending and optimistic rows (sent, no ` +
+				`result yet) the receipt and the sender's nonce are read from the configured EVM RPC. Exit code 2 when any row has invalid evidence.`,
 			Flags:  []cli.Flag{signerEvmJSONFlag},
 			Action: signerEvmListAction,
 		},
@@ -93,8 +93,8 @@ var SignerEvmCmd = &cli.Command{
 		},
 		{
 			Name:  signer.EvmDisposeResolve,
-			Usage: "Resolve a pending EVM transaction from on-chain evidence",
-			Description: `Decides, at two heights H < H', what happened to the pending transaction --tx-hash of --scope, ` +
+			Usage: "Resolve a pending or optimistic EVM transaction from on-chain evidence",
+			Description: `Decides, at two heights H < H', what happened to the pending or optimistic transaction --tx-hash of --scope, ` +
 				`from its signed transaction evidence only: its receipt, else the sender's nonce N and the transaction ` +
 				`that used N (--evidence-tx, --evidence-cosmos-tx, or --scan-blocks from the recorded block). A success ` +
 				`is kept for the operation; a failure, or N used by a failed or provably unrelated transaction, lets ` +
@@ -145,7 +145,7 @@ var SignerEvmCmd = &cli.Command{
 
 var (
 	signerEvmScopeFlag      = &cli.StringFlag{Name: "scope", Usage: "The signing scope: operator, seal or gc"}
-	signerEvmTxHashFlag     = &cli.StringFlag{Name: "tx-hash", Usage: "The pending transaction's hash, as 'signer-evm list' shows it"}
+	signerEvmTxHashFlag     = &cli.StringFlag{Name: "tx-hash", Usage: "The pending or optimistic transaction's hash, as 'signer-evm list' shows it"}
 	signerEvmOutcomeIDFlag  = &cli.Uint64Flag{Name: "outcome-id", Usage: "The outcome's id, as 'signer-evm list' shows it"}
 	signerEvmOperatorFlag   = &cli.StringFlag{Name: "operator", Usage: "Who runs the command (recorded in the audit)"}
 	signerEvmReasonFlag     = &cli.StringFlag{Name: "reason", Usage: "Why (recorded in the audit)"}
@@ -372,7 +372,8 @@ func signerEvmMigrateAction(ctx *cli.Context) error {
 	return nil
 }
 
-// signerEvmChainView is what list reads from the chain for one pending row.
+// signerEvmChainView is what list reads from the chain for one pending or
+// optimistic row.
 type signerEvmChainView struct {
 	Receipt     string `json:"receipt"`
 	AccountNext string `json:"account_nonce"`
@@ -396,11 +397,11 @@ func signerEvmListAction(ctx *cli.Context) error {
 		return err
 	}
 	chain := map[uint64]signerEvmChainView{}
-	if len(report.Pending) != 0 && len(cfg.Chain.RpcAddress) != 0 {
+	if open := slices.Concat(report.Pending, report.Optimistic); len(open) != 0 && len(cfg.Chain.RpcAddress) != 0 {
 		evmClient, dialErr := ethclient.DialContext(ctx.Context, cfg.Chain.RpcAddress[0])
 		if dialErr == nil {
 			defer evmClient.Close()
-			for _, row := range report.Pending {
+			for _, row := range open {
 				chain[row.ID] = readSignerEvmChainView(ctx.Context, evmClient, row)
 			}
 		} else {
@@ -410,7 +411,7 @@ func signerEvmListAction(ctx *cli.Context) error {
 	if err = printSignerEvmReport(ctx.App.Writer, report, chain, ctx.Bool(signerEvmJSONFlag.Name)); err != nil {
 		return err
 	}
-	for _, rows := range [][]signer.EvmStateRow{report.Pending, report.Outcomes} {
+	for _, rows := range [][]signer.EvmStateRow{report.Pending, report.Optimistic, report.Outcomes} {
 		for _, row := range rows {
 			if !row.EvidenceValid {
 				return cli.Exit("some rows have invalid evidence; they stay blocked until handled manually", signerEvmExitNotSatisfied)
@@ -463,12 +464,16 @@ func printSignerEvmReport(w io.Writer, report *signer.EvmStateReport, chain map[
 			report.Lease.ExpiresAt.UTC().Format(time.RFC3339Nano), report.Lease.Live)
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "\nPENDING\tID\tSCOPE\tNONCE\tTX_HASH\tAMBIGUOUS\tFROM\tOPERATION\tRECORDED_BLOCK\tEVIDENCE\tRECEIPT\tACCOUNT_NONCE")
-	for _, row := range report.Pending {
-		view := chain[row.ID]
-		fmt.Fprintf(tw, "\t%d\t%s\t%d\t%s\t%t\t%s\t%s\t%d\t%s\t%s\t%s\n", row.ID, row.Scope, row.Nonce, row.TxHash, row.Ambiguous,
-			row.From, row.Operation, row.RecordedBlock, evidenceLabel(row), view.Receipt, view.AccountNext)
+	printOpen := func(title string, rows []signer.EvmStateRow) {
+		fmt.Fprintf(tw, "\n%s\tID\tSCOPE\tNONCE\tTX_HASH\tAMBIGUOUS\tFROM\tOPERATION\tRECORDED_BLOCK\tEVIDENCE\tRECEIPT\tACCOUNT_NONCE\n", title)
+		for _, row := range rows {
+			view := chain[row.ID]
+			fmt.Fprintf(tw, "\t%d\t%s\t%d\t%s\t%t\t%s\t%s\t%d\t%s\t%s\t%s\n", row.ID, row.Scope, row.Nonce, row.TxHash, row.Ambiguous,
+				row.From, row.Operation, row.RecordedBlock, evidenceLabel(row), view.Receipt, view.AccountNext)
+		}
 	}
+	printOpen("PENDING", report.Pending)
+	printOpen("OPTIMISTIC", report.Optimistic)
 	fmt.Fprintln(tw, "\nOUTCOME\tOUTCOME_ID\tSCOPE\tSTATE\tREASON\tNONCE\tTX_HASH\tRESULT_TX_HASH\tEVIDENCE_TX\tOPERATION\tEVIDENCE")
 	for _, row := range report.Outcomes {
 		fmt.Fprintf(tw, "\t%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Scope, row.State, row.Reason, row.Nonce,

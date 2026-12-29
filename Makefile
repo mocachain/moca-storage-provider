@@ -171,6 +171,7 @@ mock-gen:
 	mockgen -source=core/spdb/spdb.go -destination=core/spdb/spdb_mock.go -package=spdb
 	mockgen -source=store/bsdb/database.go -destination=store/bsdb/database_mock.go -package=bsdb
 	mockgen -source=core/task/task.go -destination=core/task/task_mock.go -package=task
+	mockgen -destination=base/gnfd/storage_query_client_mock_test.go -package=gnfd github.com/mocachain/moca/v2/x/storage/types QueryClient
 
 # The blocksyncer tests need a MySQL server: use the one already on
 # 127.0.0.1:3306 (root/root), else start a loopback-bound mysql:8.0 container.
@@ -309,7 +310,7 @@ release-dry-run:
 		--rm \
 		--privileged \
 		-e CGO_ENABLED=1 \
-		-e GOTOOLCHAIN=go1.26.11 \
+		-e GOTOOLCHAIN=go1.26.12 \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v `pwd`:/go/src/$(PACKAGE_NAME) \
 		-v ${GOPATH}/pkg:/go/pkg \
@@ -326,7 +327,7 @@ release:
 		--rm \
 		--privileged \
 		-e CGO_ENABLED=1 \
-		-e GOTOOLCHAIN=go1.26.11 \
+		-e GOTOOLCHAIN=go1.26.12 \
 		--env-file .release-env \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v `pwd`:/go/src/$(PACKAGE_NAME) \

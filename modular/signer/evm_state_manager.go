@@ -53,9 +53,10 @@ type evmScopeMemory struct {
 	// this process; finding the scope empty with it set means the row was
 	// removed by someone else (the CLI).
 	lastSeenPending uint64
-	// autoSeen is the first sighting of an automatic conclusion that waits
-	// for a second one at a higher height (evm_state_auto.go).
-	autoSeen *evmAutoObservation
+	// autoSeen maps a transaction hash to the first sighting of an automatic
+	// conclusion that waits for a second one at a higher height
+	// (evm_state_auto.go).
+	autoSeen map[ethcmn.Hash]evmAutoObservation
 }
 
 type evmTerminalRetry struct {
@@ -84,12 +85,16 @@ type evmState struct {
 	audited map[string]bool // evidence_invalid already written for this row
 	// outcomeChecked is when each blocked outcome was last checked on chain.
 	outcomeChecked map[uint64]time.Time
+
+	// flights are the optimistic transactions of the seal account.
+	flights *evmFlights
 }
 
 func newEvmState(store evmStateStore, chainID string, evmChainID uint64, lease *evmLease) *evmState {
 	st := &evmState{
 		store: store, chainID: chainID, evmChainID: evmChainID, lease: lease,
 		scopes: map[SignType]*evmScopeMemory{}, audited: map[string]bool{}, outcomeChecked: map[uint64]time.Time{},
+		flights: newEvmFlights(),
 	}
 	st.spawn = func(f func()) {
 		st.workers.Add(1)
@@ -121,7 +126,7 @@ func (st *evmState) memory(scope SignType) *evmScopeMemory {
 	defer st.mu.Unlock()
 	mem, ok := st.scopes[scope]
 	if !ok {
-		mem = &evmScopeMemory{awaiting: map[ethcmn.Hash]ethcmn.Hash{}}
+		mem = &evmScopeMemory{awaiting: map[ethcmn.Hash]ethcmn.Hash{}, autoSeen: map[ethcmn.Hash]evmAutoObservation{}}
 		st.scopes[scope] = mem
 	}
 	return mem
@@ -276,9 +281,10 @@ var errEvmNonceUnsynced = stderrors.New("EVM account nonce not synced for the cu
 
 // syncEvmScopeEpoch resets what the scope remembers about the account when
 // fence is a lease epoch the scope has not seen yet: the nonce cache, from
-// the chain with the pending lower bound, and lastSeenPending. pending is the
-// scope's row when the caller has already read it; nil reads it. Callers hold
-// the scope lock. On error the scope stays unsynced and nothing is signed.
+// the chain with the pending lower bound, and lastSeenPending. For the seal
+// scope it also loads the optimistic rows. pending is the scope's row when the
+// caller has already read it; nil reads it. Callers hold the scope lock. On
+// error the scope stays unsynced and nothing is signed.
 func (client *MocaChainSignClient) syncEvmScopeEpoch(ctx context.Context, st *evmState, fence evmFence, scope SignType,
 	pending *pendingRecord,
 ) error {
@@ -297,6 +303,11 @@ func (client *MocaChainSignClient) syncEvmScopeEpoch(ctx context.Context, st *ev
 			return fmt.Errorf("failed to read EVM pending state: %w", err)
 		}
 		pending = current
+	}
+	if scope == SignSeal {
+		if err := client.loadFlights(sctx, st, scope); err != nil {
+			return err
+		}
 	}
 	st.mu.Lock()
 	mem.lastSeenPending = 0
@@ -319,6 +330,14 @@ func (client *MocaChainSignClient) syncEvmScopeEpoch(ctx context.Context, st *ev
 	mem.epoch = fence.Epoch
 	st.mu.Unlock()
 	return nil
+}
+
+// forgetEpoch makes the next request in the scope sync it again.
+func (st *evmState) forgetEpoch(scope SignType) {
+	mem := st.memory(scope)
+	st.mu.Lock()
+	mem.epoch = 0
+	st.mu.Unlock()
 }
 
 // evmResolveMaxDepth bounds how often one request re-reads the state after a
@@ -366,6 +385,11 @@ func (client *MocaChainSignClient) resolveEvmState(ctx context.Context, st *evmS
 				}
 				return "", true, fmt.Errorf("EVM operation %s is blocked: outcome_id=%d reason=%s; it stays blocked until the chain decides it or it is handled manually (see 'signer-evm list')",
 					operation.Hex(), outcome.ID, outcome.Reason)
+			case evmOutcomeOptimistic:
+				// Not watched by this process yet: load it.
+				st.forgetEpoch(scope)
+				return outcome.TxHash.String(), true, fmt.Errorf("EVM transaction submitted but unconfirmed: scope=%s nonce=%d hash=%s",
+					scope, outcome.Nonce, outcome.TxHash.Hex())
 			default:
 				return "", true, fmt.Errorf("%w: outcome %d has unknown state %q", errEvmStateConflict, outcome.ID, outcome.State)
 			}
@@ -430,15 +454,9 @@ func (client *MocaChainSignClient) resolveEvmState(ctx context.Context, st *evmS
 			scope, pending.Nonce, pending.TxHash.Hex(), pending.Ambiguous, reason)
 	}
 
-	terminal := pendingTerminal{Kind: terminalFailed, ReceiptStatus: uint64Ptr(receipt.Status), Source: evmOutcomeSourceResolve}
-	if receipt.BlockNumber != nil {
-		terminal.ReceiptBlock = receipt.BlockNumber.Uint64()
-	}
-	if receipt.Status == types.ReceiptStatusSuccessful {
-		terminal.Kind = terminalSuccessKeep
-		if pending.Operation == operation {
-			terminal.Kind = terminalSuccessConsume
-		}
+	terminal := receiptTerminal(receipt)
+	if terminal.Kind == terminalSuccessKeep && pending.Operation == operation {
+		terminal.Kind = terminalSuccessConsume
 	}
 	err = st.applyTerminal(rctx, fence, *pending, terminal)
 	switch {
@@ -506,19 +524,28 @@ func (st *evmState) applyTerminal(ctx context.Context, fence evmFence, pending p
 	}
 	if err == nil {
 		st.clearLastSeen(pending.Scope, pending.ID)
+		st.forgetObservation(pending.Scope, pending.TxHash)
 	}
 	return err
 }
 
 func (st *evmState) readBackResolved(ctx context.Context, pending pendingRecord, terminal pendingTerminal) (bool, error) {
-	current, err := st.store.GetPending(ctx, st.chainID, pending.Scope)
-	if err != nil {
+	open, err := stillOpen(ctx, st.store, pending)
+	if err != nil || open {
 		return false, err
 	}
-	if current != nil && current.ID == pending.ID {
-		return false, nil
-	}
 	return st.store.HasAudit(ctx, st.chainID, terminal.Kind.doneEvent(), pending.TxHash, 0)
+}
+
+// stillOpen reports whether the row of pending still is pending, or
+// optimistic.
+func stillOpen(ctx context.Context, store evmStateStore, pending pendingRecord) (bool, error) {
+	if pending.Optimistic {
+		current, err := store.GetOutcome(ctx, pending.ChainID, pending.Scope, pending.Operation)
+		return err == nil && current != nil && current.ID == pending.ID && current.State == evmOutcomeOptimistic, err
+	}
+	current, err := store.GetPending(ctx, pending.ChainID, pending.Scope)
+	return err == nil && current != nil && current.ID == pending.ID, err
 }
 
 // landedTerminal finds which transition of pending committed, by its audit:
@@ -664,10 +691,10 @@ func (client *MocaChainSignClient) rebroadcastPendingEvmTx(ctx context.Context, 
 		"scope", scope, "nonce", pending.Nonce, "tx_hash", pending.TxHash.Hex(), "operation", pending.Operation.Hex(), "error", err)
 }
 
-// recordPendingEvmTx persists the evidence and the pending row before the
-// first send. Nothing may be sent unless this returns nil.
+// recordPendingEvmTx persists the evidence and the pending or optimistic row
+// before the first send. Nothing may be sent unless this returns nil.
 func (client *MocaChainSignClient) recordPendingEvmTx(ctx context.Context, st *evmState, fence evmFence, scope SignType,
-	operation ethcmn.Hash, signedTx *types.Transaction, raw []byte,
+	operation ethcmn.Hash, signedTx *types.Transaction, raw []byte, optimistic bool,
 ) (pendingRecord, error) {
 	if signedTx.ChainId() == nil || !signedTx.ChainId().IsUint64() {
 		return pendingRecord{}, fmt.Errorf("EVM transaction has no chain id")
@@ -687,21 +714,45 @@ func (client *MocaChainSignClient) recordPendingEvmTx(ctx context.Context, st *e
 	}
 	pending := pendingRecord{
 		ChainID: st.chainID, Scope: scope, From: from, Nonce: signedTx.Nonce(), TxHash: txHash, Operation: operation,
+		Optimistic: optimistic,
 	}
 	wctx, cancel := evmStateCtx(ctx)
 	defer cancel()
 	recorded, err := st.store.Record(wctx, fence, evidence, pending)
 	if isEvmCommitUnknown(err) {
-		current, readErr := st.store.GetPending(wctx, st.chainID, scope)
-		if readErr == nil && current != nil && current.TxHash == txHash {
+		current, readErr := st.readBackRecorded(wctx, pending)
+		switch {
+		case readErr == nil && current != nil:
 			recorded, err = *current, nil
+		case optimistic:
+			// The row may exist without being watched: load it.
+			st.forgetEpoch(scope)
 		}
 	}
 	if err != nil {
 		return pendingRecord{}, fmt.Errorf("failed to record the EVM transaction before sending: %w", err)
 	}
-	st.setLastSeen(scope, recorded.ID)
+	if !optimistic {
+		st.setLastSeen(scope, recorded.ID)
+	}
 	return recorded, nil
+}
+
+// readBackRecorded finds the row of the transaction that was to be recorded.
+func (st *evmState) readBackRecorded(ctx context.Context, pending pendingRecord) (*pendingRecord, error) {
+	if pending.Optimistic {
+		current, err := st.store.GetOutcome(ctx, st.chainID, pending.Scope, pending.Operation)
+		if err != nil || current == nil || current.State != evmOutcomeOptimistic || current.TxHash != pending.TxHash {
+			return nil, err
+		}
+		pending.ID, pending.SignedTxID = current.ID, current.SignedTxID
+		return &pending, nil
+	}
+	current, err := st.store.GetPending(ctx, st.chainID, pending.Scope)
+	if err != nil || current == nil || current.TxHash != pending.TxHash {
+		return nil, err
+	}
+	return current, nil
 }
 
 // markPendingEvmTxAmbiguous is informational: the scope stays blocked by the
@@ -726,6 +777,9 @@ func (client *MocaChainSignClient) finishPendingEvmTx(ctx context.Context, st *e
 	err := st.applyTerminal(wctx, fence, pending, terminal)
 	if err != nil {
 		st.stashTerminal(fence, pending.Scope, pending, terminal)
+		if pending.Optimistic {
+			st.flights.hold()
+		}
 		log.CtxErrorw(ctx, "failed to record the EVM transaction's terminal state; the scope stays blocked until it is recorded",
 			"scope", pending.Scope, "tx_hash", pending.TxHash.Hex(), "error", err)
 	}

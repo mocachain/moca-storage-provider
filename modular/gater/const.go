@@ -284,7 +284,6 @@ const (
 	RecoveryTimeOutSeconds  = 15
 	RecoveryCheckInterval   = 2
 	RecoveryMinMilliseconds = 500
-	RecoveryMinEcIndex      = -1
 	ErrPieceStoreInnerCode  = 35101
 
 	// MigratePiecePath defines migrate-data path which is used in SP exiting case.

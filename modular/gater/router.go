@@ -113,6 +113,9 @@ func (g *GateModular) notFoundHandler(w http.ResponseWriter, r *http.Request) {
 
 // RegisterHandler registers the handlers to the gateway router.
 func (g *GateModular) RegisterHandler(router *mux.Router) {
+	// On the host of a bucket every path is an object of that bucket, so these routes come first.
+	bucketHost := router.Host("{bucket:.+}." + g.domain).Subrouter()
+
 	// off-chain-auth router
 	router.Path(AuthRequestNoncePath).Name(requestNonceRouterName).Methods(http.MethodGet).HandlerFunc(g.requestNonceHandler)
 	router.Path(AuthUpdateKeyPath).Name(updateUserPublicKeyRouterName).Methods(http.MethodPost).HandlerFunc(g.updateUserPublicKeyHandler)
@@ -173,10 +176,8 @@ func (g *GateModular) RegisterHandler(router *mux.Router) {
 	router.Path(HealthCheckPath).Name(healthCheckRouterName).Methods(http.MethodGet).HandlerFunc(g.healthCheckHandler)
 	router.Path(StatusPath).Name(getStatusRouterName).Methods(http.MethodGet).HandlerFunc(g.getStatusHandler)
 
-	var routers []*mux.Router
-	routers = append(routers, router.Host("{bucket:.+}."+g.domain).Subrouter())
-	routers = append(routers, router.PathPrefix("/{bucket}").Subrouter())
-	for _, r := range routers {
+	bucketPath := router.PathPrefix("/{bucket}").Subrouter()
+	for _, r := range []*mux.Router{bucketHost, bucketPath} {
 		// Delegate Put Object By Offset
 		r.NewRoute().Name(delegateResumablePutObjectRouterName).Methods(http.MethodPost).Path("/{object:.+}").Queries(Delegate, "").HandlerFunc(g.delegateResumablePutObjectHandler)
 		// Put Object By Offset
@@ -346,9 +347,6 @@ func (g *GateModular) RegisterHandler(router *mux.Router) {
 	// bucket list router, path style
 	router.Path("/").Name(getUserBucketsRouterName).Methods(http.MethodGet).HandlerFunc(g.getUserBucketsHandler)
 
-	// redirect for universal endpoint
-	http.Handle("/", router)
-
 	router.NotFoundHandler = http.HandlerFunc(g.notFoundHandler)
-	router.Use(mwhttp.Limit(g.domain))
+	router.Use(mwhttp.Limit())
 }

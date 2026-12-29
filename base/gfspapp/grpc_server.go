@@ -29,12 +29,14 @@ func DefaultGrpcServerOptions() []grpc.ServerOption {
 }
 
 func (g *GfSpBaseApp) newRPCServer(transportCredentials credentials.TransportCredentials, enableReflection bool, options ...grpc.ServerOption) {
-	options = append(options, grpc.Creds(transportCredentials))
-	options = append(options, DefaultGrpcServerOptions()...)
+	serverOptions := append(DefaultGrpcServerOptions(), grpc.Creds(transportCredentials))
+	// interceptors run in this order: the metrics see a recovered panic as a failed request
 	if g.EnableMetrics() {
-		options = append(options, utilgrpc.GetDefaultServerInterceptor()...)
+		serverOptions = append(serverOptions, utilgrpc.GetDefaultServerInterceptor()...)
 	}
-	g.server = grpc.NewServer(options...)
+	serverOptions = append(serverOptions, utilgrpc.GetRecoveryServerInterceptor()...)
+	serverOptions = append(serverOptions, options...)
+	g.server = grpc.NewServer(serverOptions...)
 	gfspserver.RegisterGfSpApprovalServiceServer(g.server, g)
 	gfspserver.RegisterGfSpAuthenticationServiceServer(g.server, g)
 	gfspserver.RegisterGfSpDownloadServiceServer(g.server, g)

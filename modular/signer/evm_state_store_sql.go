@@ -125,6 +125,7 @@ func pendingFromRow(row sqldb.SignerEvmStateTable) pendingRecord {
 		ID: row.ID, ChainID: row.ChainID, SignedTxID: row.SignedTxID, Scope: SignType(row.Scope),
 		From: ethcmn.HexToAddress(row.FromAddress), Nonce: row.Nonce, TxHash: ethcmn.HexToHash(row.TxHash),
 		Operation: ethcmn.HexToHash(row.Operation), Ambiguous: row.Ambiguous, LeaseEpoch: row.LeaseEpoch,
+		Optimistic: row.State == string(evmOutcomeOptimistic),
 	}
 }
 
@@ -210,8 +211,16 @@ func (s *sqlEvmStateStore) GetPending(ctx context.Context, chainID string, scope
 }
 
 func (s *sqlEvmStateStore) ListPending(ctx context.Context, chainID string) ([]pendingRecord, error) {
+	return s.listUnresolved(ctx, chainID, "pending", "id")
+}
+
+func (s *sqlEvmStateStore) ListOptimistic(ctx context.Context, chainID string) ([]pendingRecord, error) {
+	return s.listUnresolved(ctx, chainID, string(evmOutcomeOptimistic), "nonce, id")
+}
+
+func (s *sqlEvmStateStore) listUnresolved(ctx context.Context, chainID, state, order string) ([]pendingRecord, error) {
 	var rows []sqldb.SignerEvmStateTable
-	if err := s.db.WithContext(ctx).Where("state = 'pending' AND chain_id = ?", chainID).Order("id").Find(&rows).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("state = ? AND chain_id = ?", state, chainID).Order(order).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	records := make([]pendingRecord, 0, len(rows))
@@ -236,7 +245,8 @@ func (s *sqlEvmStateStore) GetOutcome(ctx context.Context, chainID string, scope
 
 func (s *sqlEvmStateStore) ListOutcomes(ctx context.Context, chainID string) ([]outcomeRecord, error) {
 	var rows []sqldb.SignerEvmStateTable
-	if err := s.db.WithContext(ctx).Where("state <> 'pending' AND chain_id = ?", chainID).Order("id").Find(&rows).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("state NOT IN ('pending', ?) AND chain_id = ?", string(evmOutcomeOptimistic), chainID).
+		Order("id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	records := make([]outcomeRecord, 0, len(rows))
@@ -296,7 +306,7 @@ func (s *sqlEvmStateStore) Record(ctx context.Context, fence evmFence, evidence 
 			return err
 		}
 		if len(active) != 0 {
-			return fmt.Errorf("%w: operation %s has active outcome %d", errEvmStateConflict, pending.Operation.Hex(), active[0])
+			return fmt.Errorf("%w: operation %s has active row %d", errEvmStateConflict, pending.Operation.Hex(), active[0])
 		}
 		var existing []sqldb.SignerEvmSignedTxTable
 		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
@@ -326,17 +336,17 @@ func (s *sqlEvmStateStore) Record(ctx context.Context, fence evmFence, evidence 
 		row := sqldb.SignerEvmStateTable{
 			ChainID: pending.ChainID, SignedTxID: pending.SignedTxID, Scope: string(pending.Scope),
 			FromAddress: pending.From.Hex(), Nonce: pending.Nonce, TxHash: pending.TxHash.Hex(),
-			Operation: pending.Operation.Hex(), State: "pending", LeaseEpoch: fence.Epoch, CreatedAt: now, UpdatedAt: now,
+			Operation: pending.Operation.Hex(), State: pending.state(), LeaseEpoch: fence.Epoch, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := tx.Create(&row).Error; err != nil {
 			if isDuplicateKey(err) {
-				return fmt.Errorf("%w: scope %s already has a pending transaction", errEvmStateConflict, pending.Scope)
+				return fmt.Errorf("%w: scope %s or the operation already has a %s transaction", errEvmStateConflict, pending.Scope, pending.state())
 			}
 			return err
 		}
 		pending.ID = row.ID
 		pending.LeaseEpoch = fence.Epoch
-		return insertAudit(tx, pending.ChainID, fence.Epoch, pending.audit(evmAuditRecorded))
+		return insertAudit(tx, pending.ChainID, fence.Epoch, pending.recordedAudit())
 	})
 	if err != nil {
 		return pendingRecord{}, err
@@ -344,9 +354,22 @@ func (s *sqlEvmStateStore) Record(ctx context.Context, fence evmFence, evidence 
 	return pending, nil
 }
 
-// lockPending locks the scope's pending row and requires it to be pending.
+// lockPending locks the scope's pending row, or the optimistic row, and
+// requires it to be still unresolved.
 func lockPending(tx *gorm.DB, pending pendingRecord) error {
 	var rows []sqldb.SignerEvmStateTable
+	if pending.Optimistic {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", pending.ID).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 || rows[0].State != pending.state() || rows[0].ChainID != pending.ChainID {
+			return errEvmRowGone
+		}
+		if rows[0].TxHash != pending.TxHash.Hex() {
+			return fmt.Errorf("%w: optimistic row %d is %s, expected %s", errEvmStateConflict, pending.ID, rows[0].TxHash, pending.TxHash.Hex())
+		}
+		return nil
+	}
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("state = 'pending' AND chain_id = ? AND scope = ?", pending.ChainID, string(pending.Scope)).Find(&rows).Error; err != nil {
 		return err
@@ -552,7 +575,7 @@ func (s *sqlEvmStateStore) resolvePendingTo(ctx context.Context, fence *evmFence
 		if err := lockPending(tx, pending); err != nil {
 			return err
 		}
-		query := tx.Model(&sqldb.SignerEvmStateTable{}).Where("id = ? AND tx_hash = ? AND state = 'pending'", pending.ID, pending.TxHash.Hex())
+		query := tx.Model(&sqldb.SignerEvmStateTable{}).Where("id = ? AND tx_hash = ? AND state = ?", pending.ID, pending.TxHash.Hex(), pending.state())
 		var res *gorm.DB
 		if result != nil {
 			if err := lockEvidence(tx, pending.SignedTxID); err != nil {

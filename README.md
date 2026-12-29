@@ -20,13 +20,13 @@ When users want to write an object into Moca, they or the client software they u
 
 ## Quick Started
 
-*Note*: Requires [Go 1.26.11+](https://go.dev/dl/)
+*Note*: Requires [Go 1.26.12+](https://go.dev/dl/)
 
 ## Compile SP
 
 Compilation dependencies:
 
-- [Golang](https://go.dev/dl): SP is written in Golang, you need to install it. Golang version requires `1.26.11+`.
+- [Golang](https://go.dev/dl): SP is written in Golang, you need to install it. Golang version requires `1.26.12+`.
 - [Buf](https://buf.build/docs/installation/): A new way of working with Protocol Buffers. SP uses Buf to manage proto files.
 - [protoc-gen-gocosmos](https://github.com/cosmos/gogoproto): Protocol Buffers for Go with Gadgets. SP uses this protobuf compiler to generate pb.go files.
 - [mockgen](https://github.com/uber-go/mock): A mocking framework for the Go programming language that is used in unit test.
@@ -344,6 +344,12 @@ DomainName = ''
 HTTPAddress = ''
 # optional; reject authenticated requests without X-Gnfd-Nonce after clients migrate
 RequireAuthNonce = false
+# optional; seconds a client may take to send the headers of a request, default 10
+ReadHeaderTimeout = 0
+# optional; seconds a client may take to send or to receive each 64 KiB of a body, default 180
+TransferTimeout = 0
+# optional; seconds a connection stays open between two requests, default 120, more than the proxy in front keeps it
+IdleTimeout = 0
 
 [Executor]
 # optional
@@ -512,45 +518,46 @@ Workers = 0
 # 2. Also we avoid to setup a too large or too small rate limit value.
 # 3. For upload/download APIs, it is diffiult to use a rate limit as a protect mechanism for the servers. Because the performance of upload/download interactions usually dependens on how large the file is processed.
 # 4. We tetatively setup 50~75 as the rate limit for the download/upload APIs and we can ajdust them once we have a better experience.
-# 5. The rate limt config will upgraded in next version to use http methods and virtual-host/path style as part of the matching keys.
+# 5. A Key is matched with "/<bucket>/<object>?<query of the route>" in lower case, for the host of a bucket and for encoded URLs too. A ? in an object name is %3f there. The first match counts.
+#    The URL as the client sent it is matched as well, so a Key can use other query parameters. Start a Key with ^, or it also matches inside object names. End it with $ if it stands for one path: ^/status also matches /statuspage/x.
 
 # optional
 PathPattern = [
-    {Key = "/auth/request_nonce", Method = "GET", Names = ["GetRequestNonce"]},
-    {Key = "/auth/update_key", Method = "POST", Names = ["UpdateUserPublicKey"]},
-    {Key = "/permission/.+/[^/]*/.+", Method = "GET", Names = ["VerifyPermission"]},
-    {Key = "/moca/admin/v1/get-approval", Method = "GET", Names = ["GetApproval"]},
-    {Key = "/moca/admin/v1/challenge", Method = "GET", Names = ["GetChallengeInfo"]},
-    {Key = "/moca/receiver/v1/replicate-piece", Method = "PUT", Names = ["ReplicateObjectPiece"]},
-    {Key = "/moca/recovery/v1/get-piece", Method = "GET", Names = ["RecoveryPiece"]},
-    {Key = "/moca/migrate/v1/notify-migrate-swap-out-task", Method = "POST", Names = ["NotifyMigrateSwapOut"]},
-    {Key = "/moca/migrate/v1/migrate-piece", Method = "GET", Names = ["MigratePiece"]},
-    {Key = "/moca/migrate/v1/migration-bucket-approval", Method = "GET", Names = ["MigrationBucketApproval"]},
-    {Key = "/moca/migrate/v1/get-swap-out-approval", Method = "GET", Names = ["SwapOutApproval"]},
-    {Key = "/download/[^/]*/.+", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},{Key = "/download", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},
-    {Key = "/view/[^/]*/.+", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},{Key = "/view", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},
-    {Key = "/health_check", Method = "GET", Names = ["HealthCheck"]},
-    {Key = "/status", Method = "GET", Names = ["GetStatus"]},
-    {Key = "/.+/.+[?]offset.*", Method = "POST", Names = ["ResumablePutObject"]},
-    {Key = "/.+/.+[?]upload-context.*", Method = "GET", Names = ["QueryResumeOffset"]},
-    {Key = "/.+/.+[?]upload-progress.*", Method = "GET", Names = ["QueryUploadProgress"]},
-    {Key = "/.+/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
-    {Key = "/.+/.+[?]object-meta.*", Method = "GET", Names = ["GetObjectMeta"]},
-    {Key = "/.+/.+[?]object-policies.*", Method = "GET", Names = ["ListObjectPolicies"]},
-    {Key = "/.+[?]read-quota.*", Method = "GET", Names = ["GetBucketReadQuota"]},
-    {Key = "/.+[?]list-read-quota.*", Method = "GET", Names = ["listBucketReadRecord"]},
-    {Key = "/[?].*group-query.*", Method = "GET", Names = ["getGroupList"]},
-    {Key = "/[?].*objects-query.*", Method = "GET", Names = ["listObjectsByIDs"]},
-    {Key = "/[?].*buckets-query.*", Method = "GET", Names = ["listBucketsByIDs"]},
-    {Key = "/[?].*verify-id.*", Method = "GET", Names = ["verifyPermissionByID"]},
-    {Key = "/[?].*user-groups.*", Method = "GET", Names = ["getUserGroups"]},
-    {Key = "/[?].*group-members.*", Method = "GET", Names = ["getGroupMembers"]},
-    {Key = "/[?].*owned-groups.*", Method = "GET", Names = ["getUserOwnedGroups"]},
+    {Key = "^/auth/request_nonce", Method = "GET", Names = ["GetRequestNonce"]},
+    {Key = "^/auth/update_key", Method = "POST", Names = ["UpdateUserPublicKey"]},
+    {Key = "^/permission/.+/[^/]*/.+", Method = "GET", Names = ["VerifyPermission"]},
+    {Key = "^/moca/admin/v1/get-approval", Method = "GET", Names = ["GetApproval"]},
+    {Key = "^/moca/admin/v1/challenge", Method = "GET", Names = ["GetChallengeInfo"]},
+    {Key = "^/moca/receiver/v1/replicate-piece", Method = "PUT", Names = ["ReplicateObjectPiece"]},
+    {Key = "^/moca/recovery/v1/get-piece", Method = "GET", Names = ["RecoveryPiece"]},
+    {Key = "^/moca/migrate/v1/notify-migrate-swap-out-task", Method = "POST", Names = ["NotifyMigrateSwapOut"]},
+    {Key = "^/moca/migrate/v1/migrate-piece", Method = "GET", Names = ["MigratePiece"]},
+    {Key = "^/moca/migrate/v1/migration-bucket-approval", Method = "GET", Names = ["MigrationBucketApproval"]},
+    {Key = "^/moca/migrate/v1/get-swap-out-approval", Method = "GET", Names = ["SwapOutApproval"]},
+    {Key = "^/download/[^/]*/.+", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},{Key = "^/download", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},
+    {Key = "^/view/[^/]*/.+", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},{Key = "^/view", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},
+    {Key = "^/health_check", Method = "GET", Names = ["HealthCheck"]},
+    {Key = "^/status", Method = "GET", Names = ["GetStatus"]},
+    {Key = "^/.+/.+[?]offset.*", Method = "POST", Names = ["ResumablePutObject"]},
+    {Key = "^/.+/.+[?]upload-context.*", Method = "GET", Names = ["QueryResumeOffset"]},
+    {Key = "^/.+/.+[?]upload-progress.*", Method = "GET", Names = ["QueryUploadProgress"]},
+    {Key = "^/.+/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
+    {Key = "^/.+/.+[?]object-meta.*", Method = "GET", Names = ["GetObjectMeta"]},
+    {Key = "^/.+/.+[?]object-policies.*", Method = "GET", Names = ["ListObjectPolicies"]},
+    {Key = "^/.+[?]read-quota.*", Method = "GET", Names = ["GetBucketReadQuota"]},
+    {Key = "^/.+[?]list-read-quota.*", Method = "GET", Names = ["listBucketReadRecord"]},
+    {Key = "^/[?].*group-query.*", Method = "GET", Names = ["getGroupList"]},
+    {Key = "^/[?].*objects-query.*", Method = "GET", Names = ["listObjectsByIDs"]},
+    {Key = "^/[?].*buckets-query.*", Method = "GET", Names = ["listBucketsByIDs"]},
+    {Key = "^/[?].*verify-id.*", Method = "GET", Names = ["verifyPermissionByID"]},
+    {Key = "^/[?].*user-groups.*", Method = "GET", Names = ["getUserGroups"]},
+    {Key = "^/[?].*group-members.*", Method = "GET", Names = ["getGroupMembers"]},
+    {Key = "^/[?].*owned-groups.*", Method = "GET", Names = ["getUserOwnedGroups"]},
 
-    {Key = "/.+/$", Method = "GET", Names = ["ListObjectsByBucket"]},
-    {Key = "/.+/.+", Method = "GET", Names = ["ListObjectsByBucket"]},
-    {Key = "/.+/.+", Method = "PUT", Names = ["PutObject"]},
-    {Key = "/$", Method = "GET", Names = ["GetUserBuckets"]},
+    {Key = "^/.+/$", Method = "GET", Names = ["ListObjectsByBucket"]},
+    {Key = "^/.+/.+", Method = "GET", Names = ["ListObjectsByBucket"]},
+    {Key = "^/.+/.+", Method = "PUT", Names = ["PutObject"]},
+    {Key = "^/$", Method = "GET", Names = ["GetUserBuckets"]},
 
 ]
 

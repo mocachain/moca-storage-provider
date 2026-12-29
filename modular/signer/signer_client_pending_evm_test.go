@@ -49,7 +49,7 @@ func seedPending(t *testing.T, signClient *MocaChainSignClient, scope SignType, 
 		t.Fatal(err)
 	}
 	fence, _ := signClient.evm.lease.fence()
-	pending, err := signClient.recordPendingEvmTx(context.Background(), signClient.evm, fence, scope, operation, tx, raw)
+	pending, err := signClient.recordPendingEvmTx(context.Background(), signClient.evm, fence, scope, operation, tx, raw, false)
 	if err != nil {
 		t.Fatalf("seed pending: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestPendingEvmTxStateIsSafeAcrossSigningAccounts(t *testing.T) {
 				tx := signFakeTx(t, base+n, 1)
 				raw, _ := tx.MarshalBinary()
 				pending, err := signerClient.recordPendingEvmTx(context.Background(), signerClient.evm, fence, scope,
-					ethcmn.BigToHash(big.NewInt(int64(base+n+1))), tx, raw)
+					ethcmn.BigToHash(big.NewInt(int64(base+n+1))), tx, raw, false)
 				if err != nil {
 					t.Error(err)
 					return
@@ -323,6 +323,18 @@ func evmCallPositions(body ast.Node) map[string]token.Pos {
 	return calls
 }
 
+// usesSelector reports whether body uses a field or method called name.
+func usesSelector(body ast.Node, name string) bool {
+	found := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == name {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
 func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 	fileSet := token.NewFileSet()
 	file, err := parser.ParseFile(fileSet, "signer_client.go", nil, 0)
@@ -330,18 +342,20 @@ func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 		t.Fatalf("parse signer client: %v", err)
 	}
 
+	// The methods that sign with the seal account, and the submit helpers.
+	sealMethods := map[string]bool{"SealObjectEvm": true, "SealObjectV2Evm": true, "RejectUnSealObjectEvm": true}
+	helpers := map[string]*ast.FuncDecl{"submitEvmTx": nil, "submitSealEvmTx": nil, "recordAndSendEvmTx": nil}
 	var (
 		missing []string
 		methods int
-		helper  *ast.FuncDecl
 	)
 	for _, declaration := range file.Decls {
 		function, ok := declaration.(*ast.FuncDecl)
 		if !ok || function.Recv == nil {
 			continue
 		}
-		if function.Name.Name == "submitEvmTx" {
-			helper = function
+		if _, ok := helpers[function.Name.Name]; ok {
+			helpers[function.Name.Name] = function
 		}
 		if !strings.HasSuffix(function.Name.Name, "Evm") {
 			continue
@@ -354,7 +368,12 @@ func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 			fingerprintPos = calls["completeSPExitEvmFingerprint"]
 		}
 		resolvePos := calls["resolvePendingEvmTx"]
-		submitPos := calls["submitEvmTx"]
+		submitPos, otherSubmit := calls["submitEvmTx"], calls["submitSealEvmTx"]
+		turnPos, turnOK := calls["takeSealTurn"], calls["takeSealTurn"] == token.NoPos
+		if sealMethods[function.Name.Name] {
+			submitPos, otherSubmit = otherSubmit, submitPos
+			turnOK = turnPos != token.NoPos && turnPos < fingerprintPos && !usesSelector(function.Body, "sealLock")
+		}
 
 		noSendPos, noSendOpts := token.NoPos, ""
 		ast.Inspect(function.Body, func(node ast.Node) bool {
@@ -403,7 +422,8 @@ func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 			sessionCreatePos == token.NoPos || sessionCallPos == token.NoPos || submitPos == token.NoPos ||
 			noSendOpts == "" || noSendOpts != sessionOpts ||
 			fingerprintPos >= resolvePos || resolvePos >= noSendPos || noSendPos >= sessionCreatePos ||
-			sessionCreatePos >= sessionCallPos || sessionCallPos >= submitPos ||
+			sessionCreatePos >= sessionCallPos || sessionCallPos >= submitPos || otherSubmit != token.NoPos || !turnOK ||
+			calls["recordAndSendEvmTx"] != token.NoPos ||
 			calls["recordPendingEvmTx"] != token.NoPos || calls["SendTransaction"] != token.NoPos {
 			missing = append(missing, function.Name.Name)
 		}
@@ -411,15 +431,38 @@ func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 
 	sort.Strings(missing)
 	if len(missing) != 0 {
-		t.Fatalf("EVM submission methods missing ordered fingerprint/recovery/NoSend/session/sign/submitEvmTx: %s", strings.Join(missing, ", "))
+		t.Fatalf("EVM submission methods missing ordered (turn/)fingerprint/recovery/NoSend/session/sign/submit: %s", strings.Join(missing, ", "))
 	}
 	if methods != 19 {
 		t.Fatalf("expected 19 EVM submission methods, found %d", methods)
 	}
 
-	if helper == nil {
-		t.Fatal("submitEvmTx not found")
+	optimistic, err := parser.ParseFile(fileSet, "evm_optimistic.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse optimistic sends: %v", err)
 	}
+	for _, declaration := range optimistic.Decls {
+		if function, ok := declaration.(*ast.FuncDecl); ok {
+			if _, ok := helpers[function.Name.Name]; ok {
+				helpers[function.Name.Name] = function
+			}
+		}
+	}
+	for name, function := range helpers {
+		if function == nil {
+			t.Fatalf("%s not found", name)
+		}
+	}
+	// Both ways to submit send only through recordAndSendEvmTx, before they wait.
+	for name, waits := range map[string]string{"submitEvmTx": "waitForTransactionReceipt", "submitSealEvmTx": "waitFlight"} {
+		calls := evmCallPositions(helpers[name].Body)
+		sendPos, waitPos := calls["recordAndSendEvmTx"], calls[waits]
+		if sendPos == token.NoPos || waitPos == token.NoPos || sendPos >= waitPos ||
+			calls["sendEvmTxFn"] != token.NoPos || calls["recordPendingEvmTx"] != token.NoPos {
+			t.Fatalf("%s must send through recordAndSendEvmTx, then wait: send=%v wait=%v", name, sendPos, waitPos)
+		}
+	}
+	helper := helpers["recordAndSendEvmTx"]
 	var ctxCheckPos token.Pos
 	ast.Inspect(helper.Body, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
@@ -437,7 +480,7 @@ func TestAllEvmSubmissionMethodsTrackPendingTransactions(t *testing.T) {
 	recordPos, sendPos := helperCalls["recordPendingEvmTx"], helperCalls["sendEvmTxFn"]
 	if ctxCheckPos == token.NoPos || recordPos == token.NoPos || sendPos == token.NoPos ||
 		ctxCheckPos >= recordPos || recordPos >= sendPos {
-		t.Fatalf("submitEvmTx must check ctx, then record pending, then send: ctx=%v record=%v send=%v",
+		t.Fatalf("recordAndSendEvmTx must check ctx, then record the row, then send: ctx=%v record=%v send=%v",
 			ctxCheckPos, recordPos, sendPos)
 	}
 }

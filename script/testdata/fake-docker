@@ -59,14 +59,22 @@ run)
     i=$((i + 1))
   done
   d="${state}/c/${name}"
-  if ! mkdir "${d}" 2>/dev/null; then
+  # noclobber creates the lock file with O_EXCL, so one invocation gets the name
+  if [ -d "${d}" ] || ! (set -o noclobber && : >"${d}.lock") 2>/dev/null; then
+    i=0
+    while [ ! -d "${d}" ] && [ "${i}" -lt 200 ]; do
+      sleep 0.05
+      i=$((i + 1))
+    done
     echo "conflict ${name}" >>"${state}/events.log"
     echo "docker: Error response from daemon: Conflict. The container name \"/${name}\" is already in use by container \"fake0123\". You have to remove (or rename) that container to be able to reuse that name." >&2
     exit 125
   fi
-  echo created >"${d}/state"
-  echo "${bind}" >"${d}/binding"
-  : >"${d}/by_run"
+  mkdir "${d}.new"
+  echo created >"${d}.new/state"
+  echo "${bind}" >"${d}.new/binding"
+  : >"${d}.new/by_run"
+  mv "${d}.new" "${d}"
   echo "created ${name}" >>"${state}/events.log"
   echo fake0123
   ;;

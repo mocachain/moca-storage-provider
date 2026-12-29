@@ -125,12 +125,7 @@ func (m *GfSpUploadObjectTask) SetPriority(priority coretask.TPriority) {
 }
 
 func (m *GfSpUploadObjectTask) EstimateLimit() corercmgr.Limit {
-	l := &gfsplimit.GfSpLimit{}
-	if m.GetObjectInfo().GetPayloadSize() >= m.GetStorageParams().GetMaxSegmentSize() {
-		l.Memory = int64(m.GetStorageParams().GetMaxSegmentSize()) * 2
-	} else {
-		l.Memory = int64(m.GetObjectInfo().GetPayloadSize()) * 2
-	}
+	l := &gfsplimit.GfSpLimit{Memory: 2 * largestSegment(m.GetObjectInfo(), m.GetStorageParams())}
 	l.Add(LimitEstimateByPriority(m.GetPriority()))
 	return l
 }
@@ -289,12 +284,7 @@ func (m *GfSpResumableUploadObjectTask) SetPriority(priority coretask.TPriority)
 }
 
 func (m *GfSpResumableUploadObjectTask) EstimateLimit() corercmgr.Limit {
-	l := &gfsplimit.GfSpLimit{}
-	if m.GetObjectInfo().GetPayloadSize() >= m.GetStorageParams().GetMaxSegmentSize() {
-		l.Memory = int64(m.GetStorageParams().GetMaxSegmentSize()) * 2
-	} else {
-		l.Memory = int64(m.GetObjectInfo().GetPayloadSize()) * 2
-	}
+	l := &gfsplimit.GfSpLimit{Memory: 2 * largestSegment(m.GetObjectInfo(), m.GetStorageParams())}
 	l.Add(LimitEstimateByPriority(m.GetPriority()))
 	return l
 }
@@ -447,11 +437,7 @@ func (m *GfSpReplicatePieceTask) SetNotAvailableSpIdx(idx int32) {
 func (m *GfSpReplicatePieceTask) EstimateLimit() corercmgr.Limit {
 	l := &gfsplimit.GfSpLimit{}
 	if m.GetObjectInfo().GetRedundancyType() == storagetypes.REDUNDANCY_REPLICA_TYPE {
-		if m.GetObjectInfo().GetPayloadSize() < m.GetStorageParams().GetMaxPayloadSize() {
-			l.Memory = int64(m.GetObjectInfo().GetPayloadSize())
-		} else {
-			l.Memory = int64(m.GetStorageParams().VersionedParams.GetMaxSegmentSize())
-		}
+		l.Memory = largestSegment(m.GetObjectInfo(), m.GetStorageParams())
 	} else {
 		if m.GetObjectInfo().GetPayloadSize() < m.GetStorageParams().GetMaxPayloadSize() {
 			size := float64(m.GetStorageParams().VersionedParams.GetMaxSegmentSize()) *

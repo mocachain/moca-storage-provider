@@ -122,7 +122,7 @@ func DefaultHTTPClient(remoteAddr string) (*http.Client, error) {
 		DialContext:         dailContext,
 		MaxIdleConnsPerHost: 1000,
 		MaxConnsPerHost:     1000,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     5 * time.Second, // a node closes an idle connection after 10 seconds
 	}
 
 	client := &http.Client{

@@ -1,15 +1,21 @@
 package gfspapp
 
 import (
+	"context"
+	"io"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
+	"github.com/mocachain/moca-storage-provider/core/task"
 )
 
 func TestGfSpBaseApp_GfSpUploadObjectSuccess(t *testing.T) {
@@ -360,4 +366,66 @@ func TestGfSpBaseApp_GfSpResumableUploadObjectFailure6(t *testing.T) {
 
 	err := g.GfSpResumableUploadObject(m)
 	assert.Equal(t, mockErr, err)
+}
+
+// A failed upload answers with its own error, also when the rest of the data arrives before the answer is sent.
+func TestGfSpBaseApp_FailedUploadKeepsItsError(t *testing.T) {
+	uploadErr := gfsperrors.Register("test", http.StatusBadRequest, 990001, "mock upload error")
+	objectTask := &gfsptask.GfSpTask{}
+
+	t.Run("upload", func(t *testing.T) {
+		g, uploader, rest := setupFailedUpload(t)
+		uploader.EXPECT().PreUploadObject(gomock.Any(), gomock.Any()).Return(nil)
+		uploader.EXPECT().HandleUploadObjectTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(uploadErr)
+		uploader.EXPECT().PostUploadObject(gomock.Any(), gomock.Any()).Do(func(context.Context, task.UploadObjectTask) { rest.wait() })
+		stream := NewMockgRPCUploadStream(gomock.NewController(t))
+		stream.EXPECT().Recv().Return(&gfspserver.GfSpUploadObjectRequest{
+			UploadObjectTask: &gfsptask.GfSpUploadObjectTask{Task: objectTask, ObjectInfo: mockObjectInfo},
+		}, nil)
+		stream.EXPECT().Recv().DoAndReturn(func() (*gfspserver.GfSpUploadObjectRequest, error) { return nil, rest.end() })
+		stream.EXPECT().SendAndClose(gomock.Any()).DoAndReturn(func(resp *gfspserver.GfSpUploadObjectResponse) error {
+			assert.Equal(t, uploadErr, resp.GetErr())
+			return nil
+		})
+		assert.Equal(t, uploadErr, g.GfSpUploadObject(stream))
+	})
+
+	t.Run("resumable upload", func(t *testing.T) {
+		g, uploader, rest := setupFailedUpload(t)
+		uploader.EXPECT().PreResumableUploadObject(gomock.Any(), gomock.Any()).Return(nil)
+		uploader.EXPECT().HandleResumableUploadObjectTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(uploadErr)
+		uploader.EXPECT().PostResumableUploadObject(gomock.Any(), gomock.Any()).Do(func(context.Context, task.ResumableUploadObjectTask) { rest.wait() })
+		stream := NewMockgRPCResumableUploadStream(gomock.NewController(t))
+		stream.EXPECT().Recv().Return(&gfspserver.GfSpResumableUploadObjectRequest{
+			ResumableUploadObjectTask: &gfsptask.GfSpResumableUploadObjectTask{Task: objectTask, ObjectInfo: mockObjectInfo},
+		}, nil)
+		stream.EXPECT().Recv().DoAndReturn(func() (*gfspserver.GfSpResumableUploadObjectRequest, error) { return nil, rest.end() })
+		stream.EXPECT().SendAndClose(gomock.Any()).DoAndReturn(func(resp *gfspserver.GfSpResumableUploadObjectResponse) error {
+			assert.Equal(t, uploadErr, resp.GetErr())
+			return nil
+		})
+		assert.Equal(t, uploadErr, g.GfSpResumableUploadObject(stream))
+	})
+}
+
+// restOfUpload is the end of the data, which arrives while the upload handler returns.
+type restOfUpload chan struct{}
+
+func (r restOfUpload) end() error {
+	close(r)
+	return io.EOF
+}
+
+func (r restOfUpload) wait() {
+	<-r
+	time.Sleep(50 * time.Millisecond) // the receiving goroutine handles the end
+}
+
+func setupFailedUpload(t *testing.T) (*GfSpBaseApp, *coremodule.MockUploader, restOfUpload) {
+	t.Helper()
+	g := setup(t)
+	uploader := coremodule.NewMockUploader(gomock.NewController(t))
+	uploader.EXPECT().ReserveResource(gomock.Any(), gomock.Any()).Return(&rcmgr.NullScope{}, nil)
+	g.uploader = uploader
+	return g, uploader, make(restOfUpload)
 }

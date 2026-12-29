@@ -10,6 +10,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsplimit"
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
 var _ coretask.Task = &GfSpTask{}
@@ -106,6 +107,12 @@ func (m *GfSpTask) Error() error {
 
 func (m *GfSpTask) SetError(err error) {
 	m.Err = gfsperrors.MakeGfSpError(err)
+}
+
+// largestSegment returns the size of the largest segment of an object. A task that goes
+// through an object segment by segment holds at most this much of it at a time.
+func largestSegment(object *storagetypes.ObjectInfo, params *storagetypes.Params) int64 {
+	return int64(min(object.GetPayloadSize(), params.GetMaxSegmentSize()))
 }
 
 func LimitEstimateByPriority(priority coretask.TPriority) rcmgr.Limit {

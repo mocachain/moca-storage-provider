@@ -5,7 +5,21 @@ import (
 
 	"github.com/forbole/juno/v4/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// ExactName matches a column that holds exactly this name. Names on the chain are compared byte by
+// byte, but the collation of a column may treat "A.jpg" and "a.jpg" as the same name. The first
+// comparison finds the rows through the index, the second one drops the names that only look alike.
+func ExactName(column, name string) clause.Expr {
+	return gorm.Expr(column+" = ? AND CAST("+column+" AS BINARY) = ?", name, name)
+}
+
+// ExactPrefix is ExactName for names that start with this prefix.
+func ExactPrefix(column, prefix string) clause.Expr {
+	pattern := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(prefix) + "%"
+	return gorm.Expr(column+" LIKE ? ESCAPE '\\\\' AND CAST("+column+" AS BINARY) LIKE ? ESCAPE '\\\\'", pattern, pattern)
+}
 
 func ContinuationTokenFilter(continuationToken string) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
@@ -14,21 +28,20 @@ func ContinuationTokenFilter(continuationToken string) func(db *gorm.DB) *gorm.D
 }
 
 func PrefixFilter(prefix string) func(db *gorm.DB) *gorm.DB {
-	pattern := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(prefix) + "%"
 	return func(db *gorm.DB) *gorm.DB {
-		return db.Where("object_name LIKE ? ESCAPE '\\\\'", pattern)
+		return db.Where(ExactPrefix("object_name", prefix))
 	}
 }
 
 func PathNameFilter(pathName string) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
-		return db.Where("path_name = ?", pathName)
+		return db.Where(ExactName("path_name", pathName))
 	}
 }
 
 func NameFilter(name string) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
-		return db.Where("name like ?", name+"%")
+		return db.Where(ExactPrefix("name", name))
 	}
 }
 
@@ -97,8 +110,7 @@ func WithLimit(limit int) func(*gorm.DB) *gorm.DB {
 
 // PublicReadOnlyFilter restricts a query on an objects table to the objects a caller
 // with no relationship to the bucket may see: visibility PUBLIC_READ, or INHERIT when
-// the parent bucket is public. It matches the predicate the single-object
-// GetObjectByName(includePrivate=false) path already uses.
+// the parent bucket is public.
 func PublicReadOnlyFilter(bucketName string) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
 		return db.Where("visibility = 'VISIBILITY_TYPE_PUBLIC_READ' or "+
