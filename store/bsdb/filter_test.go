@@ -21,8 +21,8 @@ func TestContinuationTokenFilter(t *testing.T) {
 func TestPrefixFilter(t *testing.T) {
 	db, mock := setupDB(t)
 
-	expectedSQL := "SELECT * FROM `objects` WHERE object_name LIKE ? ESCAPE '\\\\'"
-	mock.ExpectQuery(expectedSQL).WithArgs(`prefix\%\_%`).WillReturnRows(sqlmock.NewRows([]string{}))
+	expectedSQL := "SELECT * FROM `objects` WHERE object_name LIKE ? ESCAPE '\\\\' AND CAST(object_name AS BINARY) LIKE ? ESCAPE '\\\\'"
+	mock.ExpectQuery(expectedSQL).WithArgs(`prefix\%\_%`, `prefix\%\_%`).WillReturnRows(sqlmock.NewRows([]string{}))
 
 	db.db.Table(ObjectTableName).Scopes(PrefixFilter("prefix%_")).Find(&[]struct{}{})
 	assert.NoError(t, mock.ExpectationsWereMet())
@@ -31,8 +31,8 @@ func TestPrefixFilter(t *testing.T) {
 func TestPathNameFilter(t *testing.T) {
 	db, mock := setupDB(t)
 
-	expectedSQL := "SELECT * FROM `slash_prefix_tree_nodes` WHERE path_name = ?"
-	mock.ExpectQuery(expectedSQL).WithArgs("path123").WillReturnRows(sqlmock.NewRows([]string{}))
+	expectedSQL := "SELECT * FROM `slash_prefix_tree_nodes` WHERE path_name = ? AND CAST(path_name AS BINARY) = ?"
+	mock.ExpectQuery(expectedSQL).WithArgs("path123", "path123").WillReturnRows(sqlmock.NewRows([]string{}))
 
 	db.db.Table(PrefixTreeTableName).Scopes(PathNameFilter("path123")).Find(&[]struct{}{})
 	assert.NoError(t, mock.ExpectationsWereMet())
@@ -41,8 +41,8 @@ func TestPathNameFilter(t *testing.T) {
 func TestNameFilter(t *testing.T) {
 	db, mock := setupDB(t)
 
-	expectedSQL := "SELECT * FROM `slash_prefix_tree_nodes` WHERE name like ?"
-	mock.ExpectQuery(expectedSQL).WithArgs("name123%").WillReturnRows(sqlmock.NewRows([]string{}))
+	expectedSQL := "SELECT * FROM `slash_prefix_tree_nodes` WHERE name LIKE ? ESCAPE '\\\\' AND CAST(name AS BINARY) LIKE ? ESCAPE '\\\\'"
+	mock.ExpectQuery(expectedSQL).WithArgs("name123%", "name123%").WillReturnRows(sqlmock.NewRows([]string{}))
 
 	db.db.Table(PrefixTreeTableName).Scopes(NameFilter("name123")).Find(&[]struct{}{})
 	assert.NoError(t, mock.ExpectationsWereMet())

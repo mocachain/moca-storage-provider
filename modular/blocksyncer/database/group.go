@@ -7,6 +7,8 @@ import (
 	"github.com/forbole/juno/v4/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"github.com/mocachain/moca-storage-provider/store/bsdb"
 )
 
 func (db *DB) CreateGroup(ctx context.Context, groupMembers []*models.Group) error {
@@ -31,7 +33,8 @@ func (db *DB) UpdateGroupToSQL(ctx context.Context, group *models.Group) (string
 }
 
 func (db *DB) UpdateGroupByOwnerAndNameToSQL(ctx context.Context, group *models.Group) (string, []interface{}) {
-	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table((&models.Group{}).TableName()).Where("account_id = ? AND owner = ? AND group_name = ?  AND removed=false", group.AccountID, group.Owner, group.GroupName).Updates(group).Statement
+	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table((&models.Group{}).TableName()).
+		Where("account_id = ? AND owner = ? AND removed=false", group.AccountID, group.Owner).Where(bsdb.ExactName("group_name", group.GroupName)).Updates(group).Statement
 	return stat.SQL.String(), stat.Vars
 }
 func (db *DB) DeleteGroupToSQL(ctx context.Context, group *models.Group) (string, []interface{}) {

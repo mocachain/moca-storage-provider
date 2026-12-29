@@ -25,15 +25,15 @@ func (db *DB) DeletePrefixTree(ctx context.Context, prefixTree []*bsdb.SlashPref
 	// because the passed in prefixTree is one object, the array members have same bucketName, we can use the first one
 	shardTableName := bsdb.GetPrefixesTableName(prefixTree[0].BucketName)
 	tx := db.Db.Session(&gorm.Session{DryRun: true}).Table(shardTableName)
-	stmt := tx.Where("bucket_name = ? AND full_name = ? AND is_object = ?",
+	stmt := tx.Where("bucket_name = ? AND ? AND is_object = ?",
 		prefixTree[0].BucketName,
-		prefixTree[0].FullName,
+		bsdb.ExactName("full_name", prefixTree[0].FullName),
 		prefixTree[0].IsObject)
 
 	for _, object := range prefixTree[1:] {
-		stmt = stmt.Or("bucket_name = ? AND full_name = ? AND is_object = ?",
+		stmt = stmt.Or("bucket_name = ? AND ? AND is_object = ?",
 			object.BucketName,
-			object.FullName,
+			bsdb.ExactName("full_name", object.FullName),
 			object.IsObject)
 	}
 	stmt2 := stmt.Unscoped().Delete(&bsdb.SlashPrefixTreeNode{}).Statement
@@ -45,7 +45,7 @@ func (db *DB) GetPrefixTree(ctx context.Context, fullName, bucketName string) (*
 	var prefixTreeNode *bsdb.SlashPrefixTreeNode
 	shardTableName := bsdb.GetPrefixesTableName(bucketName)
 	err := db.Db.WithContext(ctx).Table(shardTableName).
-		Where("full_name = ? AND bucket_name = ? AND is_object = ?", fullName, bucketName, false).Take(&prefixTreeNode).Error
+		Where("bucket_name = ? AND is_object = ?", bucketName, false).Where(bsdb.ExactName("full_name", fullName)).Take(&prefixTreeNode).Error
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, nil
@@ -98,7 +98,8 @@ func (db *DB) GetPrefixTreeObject(ctx context.Context, objectID common.Hash, buc
 func (db *DB) GetPrefixTreeCount(ctx context.Context, pathName, bucketName string) (int64, error) {
 	var count int64
 	shardTableName := bsdb.GetPrefixesTableName(bucketName)
-	err := db.Db.WithContext(ctx).Table(shardTableName).Where("bucket_name = ? AND path_name = ?", bucketName, pathName).Count(&count).Error
+	err := db.Db.WithContext(ctx).Table(shardTableName).
+		Where("bucket_name = ?", bucketName).Where(bsdb.ExactName("path_name", pathName)).Count(&count).Error
 	if err != nil {
 		return 0, err
 	}
