@@ -31,6 +31,15 @@ func ErrSignerWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.ApprovalModularName, http.StatusInternalServerError, 11001, detail)
 }
 
+// waitingTask returns the approval that waits in the queue under the key, if there is one of type T.
+func waitingTask[T coretask.ApprovalTask](queue taskqueue.TQueueOnStrategy, key coretask.TKey) (T, bool) {
+	task, ok := queue.PopByKey(key).(T)
+	if ok {
+		_ = queue.Push(task)
+	}
+	return task, ok
+}
+
 func (a *ApprovalModular) PreCreateBucketApproval(ctx context.Context, task coretask.ApprovalCreateBucketTask) error {
 	return nil
 }
@@ -52,12 +61,10 @@ func (a *ApprovalModular) HandleCreateBucketApprovalTask(ctx context.Context, ta
 		log.CtxDebugw(ctx, task.Info())
 	}()
 	startQueryQueue := time.Now()
-	has := a.bucketQueue.Has(task.Key())
+	waiting, ok := waitingTask[coretask.ApprovalCreateBucketTask](a.bucketQueue, task.Key())
 	metrics.PerfApprovalTime.WithLabelValues("approval_bucket_check_repeated_cost").Observe(time.Since(startQueryQueue).Seconds())
-	if has {
-		shadowTask := a.bucketQueue.PopByKey(task.Key())
-		task.SetCreateBucketInfo(shadowTask.(coretask.ApprovalCreateBucketTask).GetCreateBucketInfo())
-		_ = a.bucketQueue.Push(shadowTask)
+	if ok {
+		task.SetCreateBucketInfo(waiting.GetCreateBucketInfo())
 		log.CtxErrorw(ctx, "repeated create bucket approval task is returned")
 		return true, nil
 	}
@@ -149,10 +156,8 @@ func (a *ApprovalModular) HandleMigrateBucketApprovalTask(ctx context.Context, t
 		}
 		log.CtxDebugw(ctx, task.Info())
 	}()
-	if a.bucketQueue.Has(task.Key()) {
-		shadowTask := a.bucketQueue.PopByKey(task.Key())
-		task.SetMigrateBucketInfo(shadowTask.(coretask.ApprovalMigrateBucketTask).GetMigrateBucketInfo())
-		_ = a.bucketQueue.Push(shadowTask)
+	if waiting, ok := waitingTask[coretask.ApprovalMigrateBucketTask](a.bucketQueue, task.Key()); ok {
+		task.SetMigrateBucketInfo(waiting.GetMigrateBucketInfo())
 		log.CtxErrorw(ctx, "repeated migrate bucket approval task is returned")
 		return true, nil
 	}
@@ -228,12 +233,10 @@ func (a *ApprovalModular) HandleCreateObjectApprovalTask(ctx context.Context, ta
 	}()
 
 	startQueryQueue := time.Now()
-	has := a.objectQueue.Has(task.Key())
+	waiting, ok := waitingTask[coretask.ApprovalCreateObjectTask](a.objectQueue, task.Key())
 	metrics.PerfApprovalTime.WithLabelValues("approval_object_check_repeated_cost").Observe(time.Since(startQueryQueue).Seconds())
-	if has {
-		shadowTask := a.objectQueue.PopByKey(task.Key())
-		task.SetCreateObjectInfo(shadowTask.(coretask.ApprovalCreateObjectTask).GetCreateObjectInfo())
-		_ = a.objectQueue.Push(shadowTask)
+	if ok {
+		task.SetCreateObjectInfo(waiting.GetCreateObjectInfo())
 		log.CtxErrorw(ctx, "repeated create object approval task is returned")
 		return true, nil
 	}
@@ -306,29 +309,10 @@ func (a *ApprovalModular) migrateBucketQuotaCheck(ctx context.Context, task core
 }
 
 func (a *ApprovalModular) HandleDelegateCreateObjectApprovalTask(ctx context.Context, task coretask.ApprovalDelegateCreateObjectTask) (bool, error) {
-	var err error
 	if task == nil || task.GetDelegateCreateObject() == nil {
 		log.CtxErrorw(ctx, "failed to create object approval due to pointer nil")
 		return false, ErrDanglingPointer
 	}
-	defer func() {
-		if err != nil {
-			task.SetError(err)
-		}
-		log.CtxDebugw(ctx, task.Info())
-	}()
-
-	startQueryQueue := time.Now()
-	has := a.objectQueue.Has(task.Key())
-	metrics.PerfApprovalTime.WithLabelValues("approval_object_check_repeated_cost").Observe(time.Since(startQueryQueue).Seconds())
-	if has {
-		shadowTask := a.objectQueue.PopByKey(task.Key())
-		task.SetDelegateCreateObject((shadowTask.(coretask.ApprovalDelegateCreateObjectTask).GetDelegateCreateObject()))
-		_ = a.objectQueue.Push(shadowTask)
-		log.CtxErrorw(ctx, "repeated create object approval task is returned")
-		return true, nil
-	}
-
-	go a.objectQueue.Push(task)
+	log.CtxDebugw(ctx, task.Info())
 	return true, nil
 }

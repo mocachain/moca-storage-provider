@@ -2,6 +2,7 @@ package approver
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"cosmossdk.io/math"
@@ -10,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
@@ -40,7 +42,6 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskSuccess1(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(true).Times(1)
 	m.EXPECT().PopByKey(gomock.Any()).DoAndReturn(func(coretask.TKey) coretask.Task {
 		return &gfsptask.GfSpCreateBucketApprovalTask{
 			CreateBucketInfo: &storagetypes.MsgCreateBucket{
@@ -87,7 +88,7 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskSuccess2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).AnyTimes()
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).AnyTimes()
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().GetUserBucketsCount(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, account string,
@@ -134,7 +135,7 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskFailure2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().GetUserBucketsCount(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), mockErr).Times(1)
@@ -157,7 +158,7 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskFailure3(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().GetUserBucketsCount(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(2), nil).Times(1)
@@ -180,7 +181,7 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskFailure4(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().GetUserBucketsCount(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil).Times(1)
@@ -204,7 +205,7 @@ func TestApprovalModular_HandleCreateBucketApprovalTaskFailure5(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().GetUserBucketsCount(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil).Times(1)
@@ -297,7 +298,6 @@ func TestApprovalModular_HandleMigrateBucketApprovalTaskSuccess1(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(true).Times(1)
 	m.EXPECT().PopByKey(gomock.Any()).DoAndReturn(func(coretask.TKey) coretask.Task {
 		return &gfsptask.GfSpMigrateBucketApprovalTask{
 			MigrateBucketInfo: &storagetypes.MsgMigrateBucket{
@@ -324,7 +324,7 @@ func TestApprovalModular_HandleMigrateBucketApprovalTaskSuccess2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().SignMigrateBucketApproval(gomock.Any(), gomock.Any()).Return([]byte("mockSig"), nil).Times(1)
@@ -377,7 +377,7 @@ func TestApprovalModular_HandleMigrateBucketApprovalTaskFailure2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.bucketQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().SignMigrateBucketApproval(gomock.Any(), gomock.Any()).Return(nil, mockErr).AnyTimes()
@@ -459,7 +459,6 @@ func TestApprovalModular_HandleCreateObjectApprovalTaskSuccess1(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.objectQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(true).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m.EXPECT().PopByKey(gomock.Any()).DoAndReturn(func(coretask.TKey) coretask.Task {
@@ -489,7 +488,7 @@ func TestApprovalModular_HandleCreateObjectApprovalTaskSuccess2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.objectQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().SignCreateObjectApproval(gomock.Any(), gomock.Any()).Return([]byte("mockSig"), nil).Times(1)
@@ -521,7 +520,7 @@ func TestApprovalModular_HandleCreateObjectApprovalTaskFailure2(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := taskqueue.NewMockTQueueOnStrategy(ctrl)
 	a.objectQueue = m
-	m.EXPECT().Has(gomock.Any()).Return(false).Times(1)
+	m.EXPECT().PopByKey(gomock.Any()).Return(nil).Times(1)
 	m1 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	a.baseApp.SetGfSpClient(m1)
 	m1.EXPECT().SignCreateObjectApproval(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
@@ -536,6 +535,40 @@ func TestApprovalModular_HandleCreateObjectApprovalTaskFailure2(t *testing.T) {
 	result, err := a.HandleCreateObjectApprovalTask(context.TODO(), req)
 	assert.Contains(t, err.Error(), mockErr.Error())
 	assert.Equal(t, false, result)
+}
+
+func TestApprovalModular_SameObjectInBothApprovals(t *testing.T) {
+	a := setup(t)
+	a.objectQueue = gfsptqueue.NewGfSpTQueue("object", 10)
+	client := gfspclient.NewMockGfSpClientAPI(gomock.NewController(t))
+	client.EXPECT().SignCreateObjectApproval(gomock.Any(), gomock.Any()).Return([]byte("mockSig"), nil).AnyTimes()
+	a.baseApp.SetGfSpClient(client)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			task := &gfsptask.GfSpCreateObjectApprovalTask{Task: &gfsptask.GfSpTask{}, CreateObjectInfo: &storagetypes.MsgCreateObject{
+				BucketName: "mockBucketName", ObjectName: "mockObjectName", PrimarySpApproval: &common.Approval{},
+			}}
+			allowed, err := a.HandleCreateObjectApprovalTask(context.Background(), task)
+			assert.NoError(t, err)
+			assert.True(t, allowed)
+			assert.Equal(t, []byte("mockSig"), task.GetCreateObjectInfo().GetPrimarySpApproval().GetSig())
+		}()
+		go func() {
+			defer wg.Done()
+			allowed, err := a.HandleDelegateCreateObjectApprovalTask(context.Background(), &gfsptask.GfSpDelegateCreateObjectApprovalTask{
+				Task: &gfsptask.GfSpTask{}, DelegateCreateObject: &storagetypes.MsgDelegateCreateObject{
+					BucketName: "mockBucketName", ObjectName: "mockObjectName",
+				},
+			})
+			assert.NoError(t, err)
+			assert.True(t, allowed)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestApprovalModular_PostCreateObjectApproval(t *testing.T) {
