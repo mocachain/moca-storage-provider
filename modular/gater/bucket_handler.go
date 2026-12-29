@@ -378,6 +378,10 @@ func (g *GateModular) listBucketReadQuotaHandler(w http.ResponseWriter, r *http.
 		return
 	}
 	ctx := reqCtx.Context()
+	if err = g.checkStatusAllowed(reqCtx.Account()); err != nil {
+		log.CtxErrorw(ctx, "refused to list bucket read quota", "account", reqCtx.Account())
+		return
+	}
 	queryParams := r.URL.Query()
 	yearMonth := queryParams.Get("year_month")
 	offsetStr := queryParams.Get("offset")
@@ -460,6 +464,10 @@ func (g *GateModular) getBucketReadQuotaCountHandler(w http.ResponseWriter, r *h
 		return
 	}
 	ctx := reqCtx.Context()
+	if err = g.checkStatusAllowed(reqCtx.Account()); err != nil {
+		log.CtxErrorw(ctx, "refused to get bucket read quota count", "account", reqCtx.Account())
+		return
+	}
 	queryParams := r.URL.Query()
 	yearMonth := queryParams.Get("year_month")
 

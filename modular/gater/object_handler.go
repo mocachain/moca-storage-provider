@@ -251,19 +251,19 @@ func (g *GateModular) resumablePutObjectHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
+		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ",error: " + err.Error())
+		return
+	}
 	startGetStorageParamTime := time.Now()
-	params, err = g.baseApp.Consensus().QueryStorageParams(reqCtx.Context())
+	params, err = g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
 	metrics.PerfPutObjectTime.WithLabelValues("gateway_resumable_put_object_query_params_cost").Observe(time.Since(startGetStorageParamTime).Seconds())
 	metrics.PerfPutObjectTime.WithLabelValues("gateway_resumable_put_object_query_params_end").Observe(time.Since(uploadPrimaryStartTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", err)
 		err = ErrConsensusWithDetail("failed to get storage params from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
-		return
-	}
-	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
-	if err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
-		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ",error: " + err.Error())
 		return
 	}
 	// the resumable upload utilizes the on-chain MaxPayloadSize as the maximum file size
@@ -379,6 +379,12 @@ func (g *GateModular) queryResumeOffsetHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo); err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get shadow object info from consensus", "error", err)
+		err = ErrConsensusWithDetail("failed to get shadow object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
+		return
+	}
+
 	params, err := g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", err)
@@ -478,8 +484,14 @@ func (g *GateModular) getObjectHandler(w http.ResponseWriter, r *http.Request) {
 			// nonce; headers must not override the URL values. The nonce gate's
 			// answer is final: the public read below may not override it.
 			queryParams := r.URL.Query()
+			expiry := queryParams.Get(commonhttp.HTTPHeaderExpiryTimestamp)
+			// the URL's own expiry must lie within the accepted window; a refusal is final
+			if _, err = parseExpiryInWindow(expiry); err != nil {
+				reqCtx.account = ""
+				return
+			}
 			if nonce := queryParams.Get(commonhttp.HTTPHeaderNonce); nonce != "" {
-				if err = reqCtx.claimAuthNonce(nonce, queryParams.Get(commonhttp.HTTPHeaderExpiryTimestamp)); err != nil {
+				if err = reqCtx.claimAuthNonce(nonce, expiry); err != nil {
 					reqCtx.account = "" // the nonce gate refused the request, so it carries no account
 					return
 				}
@@ -551,6 +563,15 @@ func segmentPieceCountWithError(payloadSize uint64, maxSegmentSize uint64) (uint
 	return uint32(count), nil
 }
 
+// usesReadQuota returns whether the downloader charges read quota for the downloads of the request's account.
+func (g *GateModular) usesReadQuota(reqCtx *RequestContext, bucketInfo *storagetypes.BucketInfo) bool {
+	free, err := util.IsBucketPrimarySPOperator(reqCtx.Context(), g.baseApp.Consensus(), bucketInfo, reqCtx.Account())
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get the primary sp of the bucket, the account counts as charged", "error", err)
+	}
+	return !free
+}
+
 // downloadObject this is common method, which does the actual download action.
 // It is called by both getObjectHandler and getObjectByUniversalEndpointHandler after passing the authentication and authorization.
 func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestContext) error {
@@ -574,7 +595,7 @@ func (g *GateModular) downloadObject(w http.ResponseWriter, reqCtx *RequestConte
 	defer func() {
 		if err != nil {
 			// if the bucket exists extra quota when download object, recoup the quota to user
-			if extraQuota > 0 {
+			if extraQuota > 0 && g.usesReadQuota(reqCtx, bucketInfo) {
 				quotaUpdateErr := g.baseApp.GfSpClient().RecoupQuota(reqCtx.Context(), bucketInfo.Id.Uint64(), extraQuota, sqldb.TimestampYearMonth(dbUpdateTimeStamp))
 				// no need to return the db error to user
 				if quotaUpdateErr != nil {
@@ -1288,6 +1309,12 @@ func (g *GateModular) delegatePutObjectHandler(w http.ResponseWriter, r *http.Re
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
 		return
 	}
+	params, err = g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", err)
+		err = ErrConsensusWithDetail("failed to get storage params from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
+		return
+	}
 
 	uploadTask := &gfsptask.GfSpUploadObjectTask{}
 	uploadTask.InitUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), true)
@@ -1560,6 +1587,12 @@ func (g *GateModular) delegateResumablePutObjectHandler(w http.ResponseWriter, r
 		return
 	}
 
+	params, err = g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", err)
+		err = ErrConsensusWithDetail("failed to get storage params from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
+		return
+	}
 	uploadTask := &gfsptask.GfSpResumableUploadObjectTask{}
 	uploadTask.InitResumableUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), complete, offset, true)
 	uploadTask.SetCreateTime(uploadPrimaryStartTime.Unix())

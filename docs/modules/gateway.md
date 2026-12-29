@@ -27,6 +27,16 @@ Authenticated requests may include `X-Gnfd-Nonce`. The nonce must be exactly 32 
 
 `Gateway.RequireAuthNonce` is an optional rollout switch. When it is false, authenticated requests without a nonce remain compatible; when it is true, nonce-less authenticated requests are rejected. Deploy the server and clients that send nonces before enabling the switch. Reusable pre-signed GET URLs remain an explicit exception: their nonce-less query-parameter authentication path is unchanged. A pre-signed URL carrying a nonce is single-use, for a public object too: the gateway authenticates the URL before it considers the public read, its nonce and expiry are taken from the signed query parameters, and conflicting headers cannot replace them. A pre-signed URL that does not verify is treated as an anonymous request.
 
+### Timeouts
+
+Three optional settings in the `[Gateway]` section, in seconds, end connections that do not move:
+
+- `ReadHeaderTimeout` (default 10): time for the headers of a request.
+- `TransferTimeout` (default 180): time for each 64 KiB of an upload or a download. A slow transfer that keeps moving has no total limit, and the time that the storage provider itself needs does not count. Socket buffers pass a download on in steps of 1 to 2 MB, so a value of 60 already ends downloads below 15 to 30 KB/s.
+- `IdleTimeout` (default 120): time that a connection stays open between two requests. Keep it above the time that a proxy in front of the gateway keeps its connections, or the proxy may use a connection that is just being closed.
+
+A proxy in front has its own limits. Traefik 3, for example, ends every request that takes longer than 60 seconds to arrive, unless `respondingTimeouts.readTimeout` of its entry point is raised.
+
 ### Request Router
 
 Based on the specific request type, it is routed to the corresponding backend microservice.
@@ -66,6 +76,8 @@ For instance, when users access a testnet endpoint `devnet-sp1.mocachain.org` of
 <div align="center"><img src="https://raw.githubusercontent.com/mocachain/moca-docs/main/static/asset/501-SP-Gateway-Universal-Endpoint.png" width="500" height="100" /></div>
 
 <div style={{textAlign:'center'}}><i>Universal Endpoint Logic Flow</i></div>
+
+Universal Endpoint works on the SP's own host name. On the host name of a bucket, such as `https://mybucket.devnet-sp1.mocachain.org`, every path is the name of an object in that bucket.
 
 #### Download File
 

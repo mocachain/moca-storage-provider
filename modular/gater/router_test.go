@@ -808,3 +808,32 @@ func TestRouters(t *testing.T) {
 		})
 	}
 }
+
+// TestBucketHostServesObjects checks that every path on the host of a bucket is an object of that
+// bucket.
+func TestBucketHostServesObjects(t *testing.T) {
+	router := setupRouter(t)
+	match := func(host, target string) mux.RouteMatch {
+		var match mux.RouteMatch
+		assert.True(t, router.Match(httptest.NewRequest(http.MethodGet, scheme+host+target, http.NoBody), &match))
+		return match
+	}
+
+	for target, object := range map[string]string{
+		"/view/2026/page.html":                "view/2026/page.html",
+		"/view?objectPath=2026/page.html":     "view",
+		"/download/2026/page.html":            "download/2026/page.html",
+		"/download?objectPath=2026/page.html": "download",
+		"/permission/0x1/2026/1":              "permission/0x1/2026/1",
+		AuthRequestNoncePath:                  "auth/request_nonce",
+		StatusPath:                            "status",
+	} {
+		onBucketHost := match(mockBucketName+"."+testDomain, target)
+		assert.Equal(t, getObjectRouterName, onBucketHost.Route.GetName(), target)
+		assert.Equal(t, map[string]string{"bucket": mockBucketName, "object": object}, onBucketHost.Vars, target)
+
+		for _, host := range []string{testDomain, "another-name.example.com", "10.0.0.1:9033"} {
+			assert.NotEqual(t, getObjectRouterName, match(host, target).Route.GetName(), host+target)
+		}
+	}
+}
