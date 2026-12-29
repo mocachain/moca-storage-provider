@@ -87,8 +87,6 @@ type fakeEvmNode struct {
 
 	mu             sync.Mutex
 	accountNonce   uint64
-	gasPrices      []*big.Int
-	gasPriceCalls  int
 	cache          map[ethcmn.Hash]bool
 	committed      map[ethcmn.Hash]*ethtypes.Transaction
 	accepted       []*ethtypes.Transaction
@@ -102,11 +100,13 @@ type fakeEvmNode struct {
 	// executions counts committed transactions per call content, standing
 	// in for a non-idempotent effect such as a deposit.
 	executions map[string]int
-	// gasEstimate answers eth_estimateGas; estimateErr, when set, is returned
-	// instead. estimates records each call's arguments.
-	gasEstimate uint64
-	estimateErr string
-	estimates   []fakeEvmEstimate
+	// gasEstimate answers eth_estimateGas, estimateStep is added for each call
+	// before; estimateErr, when set, is returned instead. estimates records each
+	// call's arguments.
+	gasEstimate  uint64
+	estimateStep uint64
+	estimateErr  string
+	estimates    []fakeEvmEstimate
 }
 
 // fakeEvmEstimate is one eth_estimateGas call's arguments.
@@ -123,7 +123,6 @@ func newFakeEvmNode(t *testing.T, accountNonce uint64) *fakeEvmNode {
 	node := &fakeEvmNode{
 		t:             t,
 		accountNonce:  accountNonce,
-		gasPrices:     []*big.Int{big.NewInt(1_000_000_000)},
 		cache:         map[ethcmn.Hash]bool{},
 		committed:     map[ethcmn.Hash]*ethtypes.Transaction{},
 		receiptStatus: map[ethcmn.Hash]uint64{},
@@ -157,16 +156,6 @@ func (node *fakeEvmNode) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch req.Method {
 	case "eth_chainId":
 		node.writeResult(w, req.ID, hexutil.EncodeUint64(5151))
-	case "eth_gasPrice":
-		node.mu.Lock()
-		idx := node.gasPriceCalls
-		if idx >= len(node.gasPrices) {
-			idx = len(node.gasPrices) - 1
-		}
-		price := node.gasPrices[idx]
-		node.gasPriceCalls++
-		node.mu.Unlock()
-		node.writeResult(w, req.ID, (*hexutil.Big)(price))
 	case "eth_blockNumber":
 		node.mu.Lock()
 		height := node.height
@@ -181,8 +170,8 @@ func (node *fakeEvmNode) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		node.mu.Lock()
+		estimate, estimateErr := node.gasEstimate+uint64(len(node.estimates))*node.estimateStep, node.estimateErr
 		node.estimates = append(node.estimates, call)
-		estimate, estimateErr := node.gasEstimate, node.estimateErr
 		node.mu.Unlock()
 		if estimateErr != "" {
 			node.writeError(w, req.ID, 3, estimateErr)
@@ -339,12 +328,6 @@ func (node *fakeEvmNode) estimateCalls() []fakeEvmEstimate {
 	return append([]fakeEvmEstimate(nil), node.estimates...)
 }
 
-func (node *fakeEvmNode) gasPriceCallCount() int {
-	node.mu.Lock()
-	defer node.mu.Unlock()
-	return node.gasPriceCalls
-}
-
 func (node *fakeEvmNode) setHideReceipts(hide bool) {
 	node.mu.Lock()
 	defer node.mu.Unlock()
@@ -405,7 +388,7 @@ func (node *fakeEvmNode) describe() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "account nonce=%d; accepted:", nonce)
 	for _, tx := range accepted {
-		fmt.Fprintf(&b, " [nonce=%d hash=%s gasPrice=%s]", tx.Nonce(), tx.Hash().Hex(), tx.GasPrice())
+		fmt.Fprintf(&b, " [nonce=%d hash=%s gas=%d]", tx.Nonce(), tx.Hash().Hex(), tx.Gas())
 	}
 	b.WriteString("; sends:")
 	for i, send := range sends {

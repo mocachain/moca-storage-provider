@@ -17,7 +17,8 @@ import (
 )
 
 // CreateTxOpts builds the transactor for one EVM transaction signed with privateKey at
-// nonce. The gas price is the node's suggestion and is refused above maxGasPrice.
+// nonce. The transaction pays the base fee of the block it gets into, up to maxGasPrice
+// per gas, and no tip.
 //
 // The gas limit is not fixed. When the transactor signs, it estimates the exact call
 // it was given, adds gasMarginPercent, and refuses the transaction when the estimate
@@ -36,17 +37,12 @@ func CreateTxOpts(ctx context.Context, client *ethclient.Client, privateKey *ecd
 		return nil, err
 	}
 
-	gasPrice, err := client.SuggestGasPrice(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if maxGasPrice == nil || maxGasPrice.Sign() <= 0 {
 		return nil, fmt.Errorf("max evm gas price is not configured (got %v)", maxGasPrice)
 	}
-	if gasPrice.Cmp(maxGasPrice) > 0 {
-		return nil, fmt.Errorf("suggested gas price %s exceeds configured maximum %s", gasPrice, maxGasPrice)
-	}
-	txOpts.GasPrice = gasPrice
+	// With a gas price bind does not ask the node for the latest header and builds a
+	// legacy transaction, which the signer turns into one with a fee cap.
+	txOpts.GasPrice = maxGasPrice
 
 	txOpts.Nonce = big.NewInt(int64(nonce))
 
@@ -61,11 +57,11 @@ func CreateTxOpts(ctx context.Context, client *ethclient.Client, privateKey *ecd
 		if err != nil {
 			return nil, err
 		}
-		estimated, err := withGasLimit(tx, gasLimit)
+		capped, err := withFeeCap(tx, chain, gasLimit)
 		if err != nil {
 			return nil, err
 		}
-		return signWithKey(from, estimated)
+		return signWithKey(from, capped)
 	}
 
 	return txOpts, nil
@@ -106,19 +102,21 @@ func estimateGasLimit(ctx context.Context, client gasEstimator, from common.Addr
 	return gasLimit, nil
 }
 
-// withGasLimit returns tx with its gas limit replaced. CreateTxOpts sets a gas price,
-// so bind only builds legacy transactions.
-func withGasLimit(tx *types.Transaction, gasLimit uint64) (*types.Transaction, error) {
+// withFeeCap returns the call of tx as an EIP-1559 transaction with gasLimit, the gas
+// price of tx as fee cap and no tip.
+func withFeeCap(tx *types.Transaction, chain *big.Int, gasLimit uint64) (*types.Transaction, error) {
 	if tx.Type() != types.LegacyTxType {
 		return nil, fmt.Errorf("unexpected EVM transaction type %d", tx.Type())
 	}
-	return types.NewTx(&types.LegacyTx{
-		Nonce:    tx.Nonce(),
-		GasPrice: tx.GasPrice(),
-		Gas:      gasLimit,
-		To:       tx.To(),
-		Value:    tx.Value(),
-		Data:     tx.Data(),
+	return types.NewTx(&types.DynamicFeeTx{
+		ChainID:   chain,
+		Nonce:     tx.Nonce(),
+		GasFeeCap: tx.GasPrice(),
+		GasTipCap: new(big.Int),
+		Gas:       gasLimit,
+		To:        tx.To(),
+		Value:     tx.Value(),
+		Data:      tx.Data(),
 	}), nil
 }
 

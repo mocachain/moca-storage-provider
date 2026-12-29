@@ -32,41 +32,19 @@ func TestCreateTxOpts_UsesConfiguredChainID(t *testing.T) {
 	t.Cleanup(client.Close)
 
 	chainID := big.NewInt(5151)
-	txOpts, err := CreateTxOpts(context.Background(), client, testPrivateKey(t), chainID, 700_000, 0, 9, big.NewInt(42))
+	maxGasPrice := new(big.Int).SetUint64(gfspconfig.DefaultMaxEvmGasPriceWei)
+	txOpts, err := CreateTxOpts(context.Background(), client, testPrivateKey(t), chainID, 700_000, 0, 9, maxGasPrice)
 	require.NoError(t, err)
-	require.Equal(t, big.NewInt(42), txOpts.GasPrice)
 	require.Equal(t, big.NewInt(9), txOpts.Nonce)
 
 	// The test server answers every call, eth_estimateGas included, with 0x2a.
-	signedTx, err := txOpts.Signer(txOpts.From, types.NewTx(&types.LegacyTx{Nonce: 9}))
+	signedTx, err := txOpts.Signer(txOpts.From, types.NewTx(&types.LegacyTx{Nonce: 9, GasPrice: txOpts.GasPrice}))
 	require.NoError(t, err)
 	require.Equal(t, chainID, signedTx.ChainId())
 	require.Equal(t, uint64(42), signedTx.Gas())
-}
-
-func TestCreateTxOpts_ReturnsGasPriceError(t *testing.T) {
-	server := newGasPriceServer(t, "", true)
-	client, err := ethclient.Dial(server.URL)
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
-
-	txOpts, err := CreateTxOpts(context.Background(), client, testPrivateKey(t), big.NewInt(5151), 700_000, 0, 9, big.NewInt(42))
-	require.Error(t, err)
-	require.Nil(t, txOpts)
-}
-
-func TestCreateTxOpts_RejectsGasPriceAboveConfiguredLimit(t *testing.T) {
-	server := newGasPriceServer(t, "0x12a05f200", false) // 5,000,000,000
-	client, err := ethclient.Dial(server.URL)
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
-
-	txOpts, err := CreateTxOpts(
-		context.Background(), client, testPrivateKey(t), big.NewInt(5151),
-		12_000, 0, 9, big.NewInt(4_999_999_999),
-	)
-	require.ErrorContains(t, err, "exceeds configured maximum")
-	require.Nil(t, txOpts)
+	require.Equal(t, uint8(types.DynamicFeeTxType), signedTx.Type())
+	require.Equal(t, maxGasPrice, signedTx.GasFeeCap())
+	require.Zero(t, signedTx.GasTipCap().Sign())
 }
 
 func TestCreateTxOpts_RejectsUnconfiguredGasPriceLimit(t *testing.T) {
@@ -94,20 +72,6 @@ func TestCreateTxOpts_RejectsUnconfiguredGasPriceLimit(t *testing.T) {
 			require.Nil(t, txOpts)
 		})
 	}
-}
-
-func TestCreateTxOpts_AcceptsDefaultChainGasPrice(t *testing.T) {
-	server := newGasPriceServer(t, "0x4a817c800", false) // 20,000,000,000
-	client, err := ethclient.Dial(server.URL)
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
-
-	txOpts, err := CreateTxOpts(
-		context.Background(), client, testPrivateKey(t), big.NewInt(5151),
-		5_000_000, 0, 9, new(big.Int).SetUint64(gfspconfig.DefaultMaxEvmGasPriceWei),
-	)
-	require.NoError(t, err)
-	require.Equal(t, big.NewInt(20_000_000_000), txOpts.GasPrice)
 }
 
 func newGasPriceServer(t *testing.T, gasPrice string, fail bool) *httptest.Server {
