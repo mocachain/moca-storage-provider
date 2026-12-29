@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
@@ -13,6 +14,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
+	utilgrpc "github.com/mocachain/moca-storage-provider/util/grpc"
 )
 
 var (
@@ -27,15 +29,15 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 	var (
 		span          rcmgr.ResourceScopeSpan
 		task          *gfsptask.GfSpUploadObjectTask
-		req           *gfspserver.GfSpUploadObjectRequest
 		resp          = &gfspserver.GfSpUploadObjectResponse{}
 		pRead, pWrite = io.Pipe()
 		initChan      = make(chan struct{})
-		errChan       = make(chan error)
+		errChan       = make(chan error, 1) // nobody reads it once the upload has started
 		ctx, cancel   = context.WithCancel(context.Background())
 		err           error
-		receiveSize   int
+		receiveSize   atomic.Int64
 	)
+	defer pRead.Close() // ends a write that nobody reads any more
 	startTime := time.Now()
 	defer func() {
 		defer cancel()
@@ -45,9 +47,9 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 		if task != nil {
 			g.uploader.PostUploadObject(ctx, task)
 			log.CtxDebugw(ctx, "finished to receive object stream data", "info", task.Info(),
-				"receive_size", receiveSize, "error", err)
+				"receive_size", receiveSize.Load(), "error", err)
 		} else {
-			log.CtxDebugw(ctx, "finished to receive object stream data", "receive_size", receiveSize,
+			log.CtxDebugw(ctx, "finished to receive object stream data", "receive_size", receiveSize.Load(),
 				"error", err)
 		}
 		if err != nil {
@@ -64,8 +66,13 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 			log.CtxErrorw(ctx, "failed to close upload object stream", "error", err)
 		}
 	}()
+	defer utilgrpc.FailOnPanic(&err, ErrExceptionsStream)
 
-	go func() {
+	go func(ctx context.Context) {
+		defer utilgrpc.RecoverGoroutine(ctx, func() {
+			_ = pWrite.CloseWithError(ErrExceptionsStream)
+			errChan <- ErrExceptionsStream
+		})
 		init := false
 		for {
 			select {
@@ -73,13 +80,12 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 				return
 			default:
 			}
-			req, err = stream.Recv()
+			req, err := stream.Recv()
 			if err == io.EOF {
 				if len(req.GetPayload()) != 0 {
 					_, _ = pWrite.Write(req.GetPayload())
 				}
 				log.CtxDebug(ctx, "received last upload stream data")
-				err = nil
 				_ = pWrite.Close()
 				return
 			}
@@ -119,20 +125,21 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 				}
 				close(initChan)
 			}
-			receiveSize += len(req.GetPayload())
+			receiveSize.Add(int64(len(req.GetPayload())))
 			_, _ = pWrite.Write(req.GetPayload())
 		}
-	}()
+	}(ctx)
 
 	select {
 	case <-ctx.Done():
 		return nil
 	case <-initChan:
 		log.CtxDebug(ctx, "received first upload stream data")
-	case err1 := <-errChan:
-		log.Errorw("failed to upload object", "error", err1)
-		return err1
+	case err = <-errChan:
+		log.Errorw("failed to upload object", "error", err)
+		return err
 	}
+	ctx = log.WithValue(ctx, log.CtxKeyTask, task.Key().String())
 	err = g.uploader.HandleUploadObjectTask(ctx, task, pRead)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to upload object data", "error", err)
@@ -147,15 +154,15 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 	var (
 		span          rcmgr.ResourceScopeSpan
 		task          *gfsptask.GfSpResumableUploadObjectTask
-		req           *gfspserver.GfSpResumableUploadObjectRequest
 		resp          = &gfspserver.GfSpResumableUploadObjectResponse{}
 		pRead, pWrite = io.Pipe()
 		initCh        = make(chan struct{})
-		errChan       = make(chan error)
+		errChan       = make(chan error, 1) // nobody reads it once the upload has started
 		ctx, cancel   = context.WithCancel(context.Background())
 		err           error
-		receiveSize   int
+		receiveSize   atomic.Int64
 	)
+	defer pRead.Close() // ends a write that nobody reads any more
 	defer func() {
 		defer cancel()
 		if span != nil {
@@ -164,9 +171,9 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 		if task != nil {
 			g.uploader.PostResumableUploadObject(ctx, task)
 			log.CtxDebugw(ctx, "finished to receive object stream data", "info", task.Info(),
-				"receive_size", receiveSize, "error", err)
+				"receive_size", receiveSize.Load(), "error", err)
 		} else {
-			log.CtxDebugw(ctx, "finished to receive object stream data", "receive_size", receiveSize,
+			log.CtxDebugw(ctx, "finished to receive object stream data", "receive_size", receiveSize.Load(),
 				"error", err)
 		}
 		if err != nil {
@@ -178,8 +185,13 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 			log.CtxErrorw(ctx, "failed to close upload object stream", "error", err)
 		}
 	}()
+	defer utilgrpc.FailOnPanic(&err, ErrExceptionsStream)
 
-	go func() {
+	go func(ctx context.Context) {
+		defer utilgrpc.RecoverGoroutine(ctx, func() {
+			_ = pWrite.CloseWithError(ErrExceptionsStream)
+			errChan <- ErrExceptionsStream
+		})
 		init := false
 		for {
 			select {
@@ -187,13 +199,12 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 				return
 			default:
 			}
-			req, err = stream.Recv()
+			req, err := stream.Recv()
 			if err == io.EOF {
 				if len(req.GetPayload()) != 0 {
 					_, _ = pWrite.Write(req.GetPayload())
 				}
 				log.CtxDebug(ctx, "received last resumable upload stream data")
-				err = nil
 				_ = pWrite.Close()
 				return
 			}
@@ -232,20 +243,21 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 				}
 				close(initCh)
 			}
-			receiveSize += len(req.GetPayload())
+			receiveSize.Add(int64(len(req.GetPayload())))
 			_, _ = pWrite.Write(req.GetPayload())
 		}
-	}()
+	}(ctx)
 
 	select {
 	case <-ctx.Done():
 		return nil
 	case <-initCh:
 		log.CtxDebug(ctx, "received first resumable upload stream data")
-	case err1 := <-errChan:
-		log.Errorw("failed to resumable upload object", "error", err1)
-		return err1
+	case err = <-errChan:
+		log.Errorw("failed to resumable upload object", "error", err)
+		return err
 	}
+	ctx = log.WithValue(ctx, log.CtxKeyTask, task.Key().String())
 	err = g.uploader.HandleResumableUploadObjectTask(ctx, task, pRead)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to resumable upload object data", "error", err)
