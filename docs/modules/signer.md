@@ -79,6 +79,12 @@ Before signing, the signer asks the node to estimate the exact call
 - The margin is cheap: the fee market charges the larger of the gas used and half the gas
   limit, so a margin up to 100% is not charged.
 
+### Waiting for the block
+
+An account sends its next transaction when the one before it is in a block. The signer asks the node for the
+receipt every `[Chain] EvmReceiptPollIntervalMs` milliseconds (default 300, at most 10000), for the first time one
+interval after sending. A longer interval means fewer queries and more time between two transactions.
+
 ### Chain requirement and rollout order
 
 Estimating storage calls needs a moca v2 chain that includes
