@@ -14,6 +14,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
+	utilgrpc "github.com/mocachain/moca-storage-provider/util/grpc"
 )
 
 var (
@@ -65,8 +66,13 @@ func (g *GfSpBaseApp) GfSpUploadObject(stream gfspserver.GfSpUploadService_GfSpU
 			log.CtxErrorw(ctx, "failed to close upload object stream", "error", err)
 		}
 	}()
+	defer utilgrpc.FailOnPanic(&err, ErrExceptionsStream)
 
 	go func(ctx context.Context) {
+		defer utilgrpc.RecoverGoroutine(ctx, func() {
+			_ = pWrite.CloseWithError(ErrExceptionsStream)
+			errChan <- ErrExceptionsStream
+		})
 		init := false
 		for {
 			select {
@@ -179,8 +185,13 @@ func (g *GfSpBaseApp) GfSpResumableUploadObject(stream gfspserver.GfSpUploadServ
 			log.CtxErrorw(ctx, "failed to close upload object stream", "error", err)
 		}
 	}()
+	defer utilgrpc.FailOnPanic(&err, ErrExceptionsStream)
 
 	go func(ctx context.Context) {
+		defer utilgrpc.RecoverGoroutine(ctx, func() {
+			_ = pWrite.CloseWithError(ErrExceptionsStream)
+			errChan <- ErrExceptionsStream
+		})
 		init := false
 		for {
 			select {

@@ -22,6 +22,22 @@ func GetRecoveryServerInterceptor() []grpc.ServerOption {
 	}
 }
 
+// FailOnPanic sets err to failure when the request panics, and passes the panic on. Call it with defer.
+func FailOnPanic(err *error, failure error) {
+	if p := recover(); p != nil {
+		*err = failure
+		panic(p)
+	}
+}
+
+// RecoverGoroutine logs a panic of a goroutine that a request has started, and calls fail. Call it with defer.
+func RecoverGoroutine(ctx context.Context, fail func()) {
+	if p := recover(); p != nil {
+		_ = logPanic(ctx, p)
+		fail()
+	}
+}
+
 // logPanic logs the panic with its stack and returns the error for the caller, which carries no details.
 func logPanic(ctx context.Context, p interface{}) error {
 	method, _ := grpc.Method(ctx)

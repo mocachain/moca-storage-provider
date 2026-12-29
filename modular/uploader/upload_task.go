@@ -25,6 +25,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/store/types"
 	"github.com/mocachain/moca-storage-provider/util"
+	utilgrpc "github.com/mocachain/moca-storage-provider/util/grpc"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
@@ -213,8 +214,6 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		return err
 	}
 	defer u.uploadQueue.PopByKey(uploadObjectTask.Key())
-	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(uploadObjectTask.GetObjectInfo().GetPayloadSize(),
-		uploadObjectTask.GetStorageParams().GetMaxSegmentSize())
 	var (
 		err       error
 		segIdx    uint32 = 0
@@ -223,7 +222,6 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		checksums [][]byte
 		readN     int
 		readSize  int
-		data      = make([]byte, segmentSize)
 	)
 	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_begin_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 	defer func() {
@@ -249,7 +247,10 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_after_report_manager_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		}()
 	}()
-	defer failOnPanic(&err)
+	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
+	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(uploadObjectTask.GetObjectInfo().GetPayloadSize(),
+		uploadObjectTask.GetStorageParams().GetMaxSegmentSize())
+	data := make([]byte, segmentSize)
 	startTime := time.Now()
 	for {
 		if err != nil {
@@ -346,14 +347,6 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			return ErrPieceStoreWithDetail("failed to put segment piece to piece store, error: " + err.Error())
 		}
 		segIdx++
-	}
-}
-
-// failOnPanic sets err when the upload panics, so that the task is reported as failed, and passes the panic on.
-func failOnPanic(err *error) {
-	if p := recover(); p != nil {
-		*err = ErrUploadInterrupted
-		panic(p)
 	}
 }
 
@@ -458,17 +451,11 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		return err
 	}
 	defer u.resumeableUploadQueue.PopByKey(task.Key())
-	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(task.GetObjectInfo().GetPayloadSize(), task.GetStorageParams().GetMaxSegmentSize())
-	offset := task.GetResumeOffset()
-	isUpdate := task.GetObjectInfo().GetIsUpdating()
-
 	var (
 		err       error
-		segIdx    = uint32(int64(offset) / segmentSize)
 		pieceKey  string
 		readN     int
 		readSize  int
-		data      = make([]byte, segmentSize)
 		pieceSize uint64
 	)
 	defer func() {
@@ -479,7 +466,12 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			"read_size", readSize, "error", err)
 		go u.reportResumableTask(ctx, task, 0)
 	}()
-	defer failOnPanic(&err)
+	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
+	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(task.GetObjectInfo().GetPayloadSize(), task.GetStorageParams().GetMaxSegmentSize())
+	offset := task.GetResumeOffset()
+	isUpdate := task.GetObjectInfo().GetIsUpdating()
+	segIdx := uint32(int64(offset) / segmentSize)
+	data := make([]byte, segmentSize)
 
 	// Snapshot the committed pieces so a retry can verify and skip them.
 	var persistedChecksums [][]byte

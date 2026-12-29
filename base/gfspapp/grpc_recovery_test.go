@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/module"
@@ -28,11 +29,15 @@ import (
 )
 
 // startPanicServer serves g with an interceptor that panics on every unary request and returns a client connection.
-func startPanicServer(t *testing.T, g *GfSpBaseApp, streams ...grpc.StreamDesc) *grpc.ClientConn {
+// Every message that a stream sends goes to sent as well, if it is not nil.
+func startPanicServer(t *testing.T, g *GfSpBaseApp, sent chan interface{}, streams ...grpc.StreamDesc) *grpc.ClientConn {
 	t.Helper()
 	g.newRPCServer(insecure.NewCredentials(), false, grpc.ChainUnaryInterceptor(
 		func(context.Context, interface{}, *grpc.UnaryServerInfo, grpc.UnaryHandler) (interface{}, error) {
 			panic("mock panic")
+		}), grpc.ChainStreamInterceptor(
+		func(srv interface{}, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, &recordedStream{ServerStream: stream, sent: sent})
 		}))
 	g.server.RegisterService(&grpc.ServiceDesc{ServiceName: "test", Streams: streams}, nil)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -45,6 +50,18 @@ func startPanicServer(t *testing.T, g *GfSpBaseApp, streams ...grpc.StreamDesc) 
 	return conn
 }
 
+type recordedStream struct {
+	grpc.ServerStream
+	sent chan interface{}
+}
+
+func (s *recordedStream) SendMsg(m interface{}) error {
+	if s.sent != nil {
+		s.sent <- m
+	}
+	return s.ServerStream.SendMsg(m)
+}
+
 func TestGfSpBaseApp_PanicFailsOnlyItsRequest(t *testing.T) {
 	for _, enableMetrics := range []bool{true, false} {
 		t.Run(fmt.Sprintf("metrics %t", enableMetrics), func(t *testing.T) {
@@ -53,11 +70,11 @@ func TestGfSpBaseApp_PanicFailsOnlyItsRequest(t *testing.T) {
 				g.metrics = &module.NilModular{}
 			}
 			desc := grpc.StreamDesc{StreamName: "Panic", ServerStreams: true, Handler: func(interface{}, grpc.ServerStream) error { panic("mock panic") }}
-			conn := startPanicServer(t, g, desc)
+			conn := startPanicServer(t, g, nil, desc)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			failed := internalErrorCount(t)
+			failed := countWithLabel(t, metrics.DefaultGRPCServerMetrics, codes.Internal.String())
 			for i := 0; i < 2; i++ {
 				_, err := gfspserver.NewGfSpApprovalServiceClient(conn).GfSpAskApproval(ctx, &gfspserver.GfSpAskApprovalRequest{})
 				assert.Equal(t, status.Error(codes.Internal, "internal error"), err)
@@ -66,49 +83,110 @@ func TestGfSpBaseApp_PanicFailsOnlyItsRequest(t *testing.T) {
 				assert.Equal(t, status.Error(codes.Internal, "internal error"), stream.RecvMsg(&gfspserver.GfSpAskApprovalResponse{}))
 			}
 			if enableMetrics {
-				assert.Equal(t, failed+4, internalErrorCount(t))
+				assert.Equal(t, failed+4, countWithLabel(t, metrics.DefaultGRPCServerMetrics, codes.Internal.String()))
 			}
 		})
 	}
 }
 
 func TestGfSpBaseApp_PanickingUploadFailsAndEnds(t *testing.T) {
-	g := setup(t)
-	uploader := module.NewMockUploader(gomock.NewController(t))
-	uploader.EXPECT().ReserveResource(gomock.Any(), gomock.Any()).Return(&rcmgr.NullScope{}, nil)
-	uploader.EXPECT().PreUploadObject(gomock.Any(), gomock.Any()).Return(nil)
-	uploader.EXPECT().PostUploadObject(gomock.Any(), gomock.Any())
-	uploader.EXPECT().HandleUploadObjectTask(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, task.UploadObjectTask, io.Reader) error { panic("mock panic") })
-	g.uploader = uploader
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	payload := []byte("payload")
+	normal := func(ctx context.Context, conn *grpc.ClientConn) error {
+		stream, err := gfspserver.NewGfSpUploadServiceClient(conn).GfSpUploadObject(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&gfspserver.GfSpUploadObjectRequest{UploadObjectTask: &gfsptask.GfSpUploadObjectTask{
+			Task: &gfsptask.GfSpTask{}, ObjectInfo: mockObjectInfo, StorageParams: mockStorageParams,
+		}, Payload: payload}))
+		_, err = stream.CloseAndRecv()
+		return err
+	}
+	resumable := func(ctx context.Context, conn *grpc.ClientConn) error {
+		stream, err := gfspserver.NewGfSpUploadServiceClient(conn).GfSpResumableUploadObject(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&gfspserver.GfSpResumableUploadObjectRequest{ResumableUploadObjectTask: &gfsptask.GfSpResumableUploadObjectTask{
+			Task: &gfsptask.GfSpTask{}, ObjectInfo: mockObjectInfo, StorageParams: mockStorageParams,
+		}, Payload: payload}))
+		_, err = stream.CloseAndRecv()
+		return err
+	}
+	cases := []struct {
+		name     string
+		upload   func(context.Context, *grpc.ClientConn) error
+		uploader func(*module.MockUploaderMockRecorder)
+		wantCode codes.Code
+	}{
+		{
+			name: "upload", upload: normal, wantCode: codes.Internal,
+			uploader: func(m *module.MockUploaderMockRecorder) {
+				m.PreUploadObject(gomock.Any(), gomock.Any()).Return(nil)
+				m.HandleUploadObjectTask(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(context.Context, task.UploadObjectTask, io.Reader) error { panic("mock panic") })
+			},
+		},
+		{
+			name: "upload, before it starts", upload: normal, wantCode: codes.Unknown,
+			uploader: func(m *module.MockUploaderMockRecorder) {
+				m.PreUploadObject(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(context.Context, task.UploadObjectTask) error { panic("mock panic") })
+			},
+		},
+		{
+			name: "resumable upload", upload: resumable, wantCode: codes.Internal,
+			uploader: func(m *module.MockUploaderMockRecorder) {
+				m.PreResumableUploadObject(gomock.Any(), gomock.Any()).Return(nil)
+				m.HandleResumableUploadObjectTask(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(context.Context, task.ResumableUploadObjectTask, io.Reader) error { panic("mock panic") })
+			},
+		},
+		{
+			name: "resumable upload, before it starts", upload: resumable, wantCode: codes.Unknown,
+			uploader: func(m *module.MockUploaderMockRecorder) {
+				m.PreResumableUploadObject(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(context.Context, task.ResumableUploadObjectTask) error { panic("mock panic") })
+			},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			g := setup(t)
+			uploader := module.NewMockUploader(gomock.NewController(t))
+			uploader.EXPECT().ReserveResource(gomock.Any(), gomock.Any()).Return(&rcmgr.NullScope{}, nil)
+			uploader.EXPECT().PostUploadObject(gomock.Any(), gomock.Any()).AnyTimes()
+			uploader.EXPECT().PostResumableUploadObject(gomock.Any(), gomock.Any()).AnyTimes()
+			tt.uploader(uploader.EXPECT())
+			g.uploader = uploader
+			sent := make(chan interface{}, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	stream, err := gfspserver.NewGfSpUploadServiceClient(startPanicServer(t, g)).GfSpUploadObject(ctx)
-	require.NoError(t, err)
-	require.NoError(t, stream.Send(&gfspserver.GfSpUploadObjectRequest{UploadObjectTask: &gfsptask.GfSpUploadObjectTask{
-		Task: &gfsptask.GfSpTask{}, ObjectInfo: mockObjectInfo, StorageParams: mockStorageParams,
-	}, Payload: []byte("payload")}))
-	_, err = stream.CloseAndRecv()
-	assert.Equal(t, status.Error(codes.Internal, "internal error"), err)
-	assert.Eventually(t, func() bool {
-		stacks := make([]byte, 1<<20)
-		return !bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("GfSpBaseApp).GfSpUploadObject.func"))
-	}, 5*time.Second, 10*time.Millisecond, "the goroutine that receives the upload is still there")
+			succeeded := countWithLabel(t, metrics.ReqCounter, UploaderSuccessPutObject)
+			assert.Equal(t, tt.wantCode, status.Code(tt.upload(ctx, startPanicServer(t, g, sent))))
+			response, ok := (<-sent).(interface{ GetErr() *gfsperrors.GfSpError })
+			require.True(t, ok)
+			assert.Equal(t, ErrExceptionsStream, response.GetErr())
+			assert.Equal(t, succeeded, countWithLabel(t, metrics.ReqCounter, UploaderSuccessPutObject))
+			assert.Eventually(t, func() bool {
+				stacks := make([]byte, 1<<20)
+				stacks = stacks[:runtime.Stack(stacks, true)]
+				return !bytes.Contains(stacks, []byte("GfSpBaseApp).GfSpUploadObject.func")) &&
+					!bytes.Contains(stacks, []byte("GfSpBaseApp).GfSpResumableUploadObject.func"))
+			}, 5*time.Second, 10*time.Millisecond, "the goroutine that receives the upload is still there")
+		})
+	}
 }
 
-// internalErrorCount returns how many gRPC requests the metrics count as failed with an internal error.
-func internalErrorCount(t *testing.T) float64 {
+// countWithLabel returns the sum of the collector's counters that have a label with this value.
+func countWithLabel(t *testing.T, collector prometheus.Collector, value string) float64 {
 	t.Helper()
 	registry := prometheus.NewRegistry()
-	require.NoError(t, registry.Register(metrics.DefaultGRPCServerMetrics))
+	require.NoError(t, registry.Register(collector))
 	families, err := registry.Gather()
 	require.NoError(t, err)
 	count := float64(0)
 	for _, family := range families {
 		for _, metric := range family.GetMetric() {
 			for _, label := range metric.GetLabel() {
-				if family.GetName() == "grpc_server_handled_total" && label.GetValue() == codes.Internal.String() {
+				if label.GetValue() == value {
 					count += metric.GetCounter().GetValue()
 				}
 			}
