@@ -493,7 +493,7 @@ func TestHandleChallengePiece(t *testing.T) {
 	mockPieceStoreAPI.EXPECT().GetPiece(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{'1'}, nil).Times(1)
 	mockSPDB := spdb.NewMockSPDB(ctrl)
 	d.baseApp.SetGfSpDB(mockSPDB)
-	mockSPDB.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("mock")}}, nil).Times(1)
+	mockSPDB.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("mock")}}, nil).Times(1)
 	_, _, _, err = d.HandleChallengePiece(context.TODO(), mockTask1)
 	assert.Nil(t, err)
 }
@@ -510,13 +510,14 @@ func TestHandleChallengePiece_ReadsTheIntegrityOfTheSealedObject(t *testing.T) {
 	db := spdb.NewMockSPDB(ctrl)
 	d.baseApp.SetGfSpDB(db)
 	sealed := &spdb.IntegrityMeta{IntegrityChecksum: []byte("secondary 1"), PieceChecksumList: [][]byte{[]byte("a")}}
-	db.EXPECT().GetSealedIntegrity(uint64(7), int32(1), []byte("secondary 1")).Return(sealed, nil)
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), Checksums: [][]byte{[]byte("primary"), []byte("secondary 0"), []byte("secondary 1")}}
+	db.EXPECT().GetSealedIntegrity(object, int32(1)).Return(sealed, nil)
 
 	task := &gfsptask.GfSpChallengePieceTask{
 		Task:          &gfsptask.GfSpTask{},
 		StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16, RedundantDataChunkNum: 4}},
 		RedundancyIdx: 1,
-		ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), Checksums: [][]byte{[]byte("primary"), []byte("secondary 0"), []byte("secondary 1")}},
+		ObjectInfo:    object,
 	}
 	integrity, checksums, _, err := d.HandleChallengePiece(context.Background(), task)
 	assert.NoError(t, err)
@@ -827,17 +828,18 @@ func TestHandleChallengePiece_RebuildsMissingIntegrityFromThePieces(t *testing.T
 			pieces.EXPECT().GetPiece(gomock.Any(), "s7_s1_v2", int64(0), int64(-1)).Return(stored[1], nil)
 			db := spdb.NewMockSPDB(ctrl)
 			d.baseApp.SetGfSpDB(db)
-			db.EXPECT().GetSealedIntegrity(uint64(7), int32(-1), tc.sealed).Return(nil, gorm.ErrRecordNotFound)
-			rebuilt := &spdb.IntegrityMeta{ObjectID: 7, RedundancyIndex: -1, IntegrityChecksum: tc.sealed, PieceChecksumList: storedChecksums, ObjectSize: 20}
+			object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), PayloadSize: 20, Version: 2, Checksums: [][]byte{tc.sealed}}
+			db.EXPECT().GetSealedIntegrity(object, int32(-1)).Return(nil, gorm.ErrRecordNotFound)
+			rebuilt := &spdb.IntegrityMeta{ObjectID: 7, RedundancyIndex: -1, IntegrityChecksum: tc.sealed, PieceChecksumList: storedChecksums, ObjectSize: 20, Version: 2}
 			if tc.found {
-				db.EXPECT().SetObjectIntegrity(rebuilt).Return(nil)
+				db.EXPECT().SetSealedIntegrity(rebuilt).Return(nil)
 			}
 
 			task := &gfsptask.GfSpChallengePieceTask{
 				Task:          &gfsptask.GfSpTask{},
 				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16, RedundantDataChunkNum: 4}},
 				RedundancyIdx: -1,
-				ObjectInfo:    &storagetypes.ObjectInfo{Id: sdkmath.NewUint(7), PayloadSize: 20, Version: 2, Checksums: [][]byte{tc.sealed}},
+				ObjectInfo:    object,
 			}
 			integrity, checksums, piece, err := d.HandleChallengePiece(context.Background(), task)
 			if !tc.found {

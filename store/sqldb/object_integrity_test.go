@@ -148,7 +148,7 @@ func TestSpDBImpl_SetObjectIntegrityReplaces(t *testing.T) {
 	s, mock := setupDB(t)
 	mock.ExpectBegin()
 	// MySQL reports two affected rows when the insert replaces a row.
-	mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, "62", "61", 1).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, "62", "61", 1, 0).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectCommit()
 	assert.NoError(t, s.SetObjectIntegrity(meta))
 	assert.NoError(t, mock.ExpectationsWereMet())

@@ -3,6 +3,7 @@ package sqldb
 import (
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +83,7 @@ func setOldVersionTestIntegrity(t *testing.T, store *SpDBImpl, redundancyIndex i
 		IntegrityChecksum: hash.GenerateIntegrityHash(oldVersionTestChecksums(version, pieces)),
 		PieceChecksumList: oldVersionTestChecksums(version, pieces),
 		ObjectSize:        uint64(pieces),
+		Version:           version,
 	}))
 }
 
@@ -92,6 +94,15 @@ func requireOldVersionTestIntegrity(t *testing.T, store *SpDBImpl, redundancyInd
 	require.NoError(t, err)
 	require.Equal(t, oldVersionTestChecksums(version, pieces), meta.PieceChecksumList)
 	require.Equal(t, hash.GenerateIntegrityHash(oldVersionTestChecksums(version, pieces)), meta.IntegrityChecksum)
+}
+
+// oldVersionTestObject returns the object as the chain has it when the version, which has the given number of pieces, is
+// sealed.
+func oldVersionTestObject(version int64, pieces int) *storagetypes.ObjectInfo {
+	checksum := hash.GenerateIntegrityHash(oldVersionTestChecksums(version, pieces))
+	return &storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(oldVersionTestObjectID), Version: version, Checksums: [][]byte{checksum, checksum, checksum, checksum, checksum, checksum},
+	}
 }
 
 // oldVersionTestRecords returns the old versions that the store has, without their ids.
@@ -238,7 +249,7 @@ func TestOldVersionOfLatePromotion(t *testing.T) {
 		setOldVersionTestIntegrity(t, store, 2, 0, 3)
 		setOldVersionTestShadow(t, store, 2, 1, 2)
 
-		meta, err := store.GetSealedIntegrity(oldVersionTestObjectID, 2, hash.GenerateIntegrityHash(oldVersionTestChecksums(1, 2)))
+		meta, err := store.GetSealedIntegrity(oldVersionTestObject(1, 2), 2)
 		require.NoError(t, err)
 		require.Equal(t, oldVersionTestChecksums(1, 2), meta.PieceChecksumList)
 
@@ -258,4 +269,221 @@ func TestOldVersionOfLatePromotion(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(2), shadow.Version)
 	})
+}
+
+// The old version gets the version of the row that is replaced: the SP might not store every version. All rows of
+// earlier versions become old versions.
+func TestOldVersionsOfSkippedVersions(t *testing.T) {
+	store := oldVersionTestStore(t)
+	setOldVersionTestIntegrity(t, store, 2, 0, 1)
+	setOldVersionTestIntegrity(t, store, 4, 2, 3)
+	setOldVersionTestShadow(t, store, 1, 5, 2)
+
+	require.NoError(t, store.PromoteShadowObjectIntegrity(oldVersionTestObjectID, 1, 5))
+
+	requireOldVersionTestIntegrity(t, store, 1, 5, 2)
+	require.Equal(t, []corespdb.OldVersion{
+		{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 0, PieceCount: 1},
+		{ObjectID: oldVersionTestObjectID, RedundancyIndex: 4, Version: 2, PieceCount: 3},
+	}, oldVersionTestRecords(t, store))
+	for _, redundancyIndex := range []int32{2, 4} {
+		_, err := store.GetObjectIntegrity(oldVersionTestObjectID, redundancyIndex)
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	}
+}
+
+// A database without the version column gets it at the start. A row without a version is the one of the version before
+// the update that replaces it.
+func TestOldVersionOfRowWithoutVersion(t *testing.T) {
+	cfg := oldVersionTestConfig(t)
+	store, err := NewSpDB(cfg)
+	require.NoError(t, err)
+	setOldVersionTestIntegrity(t, store, 2, 2, 3)
+	require.NoError(t, store.db.Exec("ALTER TABLE integrity_meta_00 DROP COLUMN version").Error)
+	sqlDB, err := store.db.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close())
+
+	store, err = NewSpDB(cfg)
+	require.NoError(t, err)
+	requireOldVersionTestIntegrity(t, store, 2, 2, 3)
+	meta, err := store.GetObjectIntegrity(oldVersionTestObjectID, 2)
+	require.NoError(t, err)
+	require.Equal(t, corespdb.UnknownVersion, meta.Version)
+
+	setOldVersionTestShadow(t, store, 4, 3, 2)
+	require.NoError(t, store.PromoteShadowObjectIntegrity(oldVersionTestObjectID, 4, 3))
+	requireOldVersionTestIntegrity(t, store, 4, 3, 2)
+	require.Equal(t, []corespdb.OldVersion{
+		{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 2, PieceCount: 3},
+	}, oldVersionTestRecords(t, store))
+}
+
+// The checksums that the SP makes for the sealed version, from its pieces, in a recovery or in a migration, replace the
+// ones of an earlier version like an update does. They leave a row for another redundancy index that has the same
+// version or none, and they don't replace a later version.
+func TestSetSealedIntegrity(t *testing.T) {
+	sealed := func(redundancyIndex int32, version int64, pieces int) *corespdb.IntegrityMeta {
+		return &corespdb.IntegrityMeta{
+			ObjectID:          oldVersionTestObjectID,
+			RedundancyIndex:   redundancyIndex,
+			IntegrityChecksum: hash.GenerateIntegrityHash(oldVersionTestChecksums(version, pieces)),
+			PieceChecksumList: oldVersionTestChecksums(version, pieces),
+			Version:           version,
+		}
+	}
+	replaced := func(redundancyIndex int32, version int64) []corespdb.OldVersion {
+		return []corespdb.OldVersion{{ObjectID: oldVersionTestObjectID, RedundancyIndex: redundancyIndex, Version: version, PieceCount: 3}}
+	}
+	cases := []struct {
+		name       string
+		index      int32
+		version    int64
+		want       []corespdb.OldVersion
+		keepsIndex bool
+		isRefused  bool
+	}{
+		{"an earlier version", 2, 1, replaced(2, 1), false, false},
+		{"an earlier version for another redundancy index", 4, 1, replaced(4, 1), false, false},
+		{"no version", 2, corespdb.UnknownVersion, replaced(2, 2), false, false},
+		{"no version for another redundancy index", 4, corespdb.UnknownVersion, []corespdb.OldVersion{}, true, false},
+		{"the same version", 2, 3, []corespdb.OldVersion{}, false, false},
+		{"the same version for another redundancy index", 4, 3, []corespdb.OldVersion{}, true, false},
+		{"a later version", 2, 4, []corespdb.OldVersion{}, true, true},
+		{"a later version for another redundancy index", 4, 4, []corespdb.OldVersion{}, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := oldVersionTestStore(t)
+			setOldVersionTestIntegrity(t, store, tc.index, tc.version, 3)
+
+			require.NoError(t, store.SetSealedIntegrity(sealed(2, 3, 2)))
+
+			require.Equal(t, tc.want, oldVersionTestRecords(t, store))
+			if tc.keepsIndex {
+				requireOldVersionTestIntegrity(t, store, tc.index, tc.version, 3)
+			}
+			if !tc.isRefused {
+				requireOldVersionTestIntegrity(t, store, 2, 3, 2)
+			}
+		})
+	}
+}
+
+// Several callers make the same shadow row the row of the object at once: the manager after the seal, the gc task and a
+// challenge. One of them does it, and the old version has the number of the pieces of the version before.
+func TestPromoteShadowObjectIntegrityAtOnce(t *testing.T) {
+	store := oldVersionTestStore(t)
+	setOldVersionTestIntegrity(t, store, -1, 0, 1)
+	want := []corespdb.OldVersion{}
+	for version := int64(1); version <= 20; version++ {
+		pieces := int(version)%3 + 2
+		setOldVersionTestShadow(t, store, -1, version, pieces)
+		before, err := store.GetObjectIntegrity(oldVersionTestObjectID, -1)
+		require.NoError(t, err)
+		want = append(want, corespdb.OldVersion{
+			ObjectID: oldVersionTestObjectID, RedundancyIndex: -1, Version: version - 1, PieceCount: uint32(len(before.PieceChecksumList)),
+		})
+		start, errs := make(chan struct{}), make(chan error)
+		for i := 0; i < 8; i++ {
+			go func() {
+				<-start
+				if i%2 == 0 {
+					errs <- store.PromoteShadowObjectIntegrity(oldVersionTestObjectID, -1, version)
+					return
+				}
+				_, err := store.GetSealedIntegrity(oldVersionTestObject(version, pieces), -1)
+				errs <- err
+			}()
+		}
+		close(start)
+		for i := 0; i < 8; i++ {
+			require.NoError(t, <-errs)
+		}
+		requireOldVersionTestIntegrity(t, store, -1, version, pieces)
+		require.Equal(t, want, oldVersionTestRecords(t, store))
+	}
+}
+
+// afterOldVersionTestRead runs the function once, after the first read of the table in a transaction.
+func afterOldVersionTestRead(t *testing.T, store *SpDBImpl, table string, run func()) {
+	t.Helper()
+	var hasRun atomic.Bool
+	require.NoError(t, store.db.Callback().Query().After("gorm:query").Register("after_read", func(tx *gorm.DB) {
+		if _, isTx := tx.Statement.ConnPool.(gorm.TxCommitter); isTx && tx.Statement.Table == table && !hasRun.Swap(true) {
+			run()
+		}
+	}))
+}
+
+// The checksums of a later version stay when a caller continues with an earlier one.
+func TestLaterVersionStays(t *testing.T) {
+	t.Run("the shadow row of an earlier version", func(t *testing.T) {
+		store := oldVersionTestStore(t)
+		setOldVersionTestIntegrity(t, store, 4, 2, 3)
+		setOldVersionTestShadow(t, store, 2, 1, 1)
+
+		require.NoError(t, store.PromoteShadowObjectIntegrity(oldVersionTestObjectID, 2, 1))
+
+		requireOldVersionTestIntegrity(t, store, 4, 2, 3)
+		_, err := store.GetObjectIntegrity(oldVersionTestObjectID, 2)
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		_, err = store.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
+		require.NoError(t, err)
+		require.Empty(t, oldVersionTestRecords(t, store))
+	})
+	t.Run("a later row that is inserted after the read", func(t *testing.T) {
+		store := oldVersionTestStore(t)
+		afterOldVersionTestRead(t, store, "integrity_meta_00", func() { setOldVersionTestIntegrity(t, store, 2, 2, 3) })
+
+		require.NoError(t, store.SetSealedIntegrity(&corespdb.IntegrityMeta{
+			ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, PieceChecksumList: oldVersionTestChecksums(1, 1), Version: 1,
+		}))
+
+		requireOldVersionTestIntegrity(t, store, 2, 2, 3)
+		meta, err := store.GetObjectIntegrity(oldVersionTestObjectID, 2)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), meta.Version)
+	})
+	t.Run("the shadow row of the next update", func(t *testing.T) {
+		store := oldVersionTestStore(t)
+		setOldVersionTestIntegrity(t, store, 2, 0, 3)
+		setOldVersionTestShadow(t, store, 2, 1, 2)
+		// the upload of the next update waits for the transaction
+		next, done := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(oldVersionTestObjectID), Version: 2, IsUpdating: true}, make(chan error)
+		afterOldVersionTestRead(t, store, "shadow_integrity_meta", func() {
+			go func() {
+				done <- store.SetPendingIntegrity(next, &corespdb.IntegrityMeta{
+					ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, PieceChecksumList: oldVersionTestChecksums(2, 1), ObjectSize: 1,
+				})
+			}()
+			time.Sleep(200 * time.Millisecond)
+		})
+
+		require.NoError(t, store.PromoteShadowObjectIntegrity(oldVersionTestObjectID, 2, 1))
+		require.NoError(t, <-done)
+
+		requireOldVersionTestIntegrity(t, store, 2, 1, 2)
+		shadow, err := store.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), shadow.Version)
+		require.Equal(t, []corespdb.OldVersion{
+			{ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, Version: 0, PieceCount: 3},
+		}, oldVersionTestRecords(t, store))
+	})
+}
+
+// The shadow row of an update that is not sealed stays, also if the update has the same data as the sealed version.
+func TestGetSealedIntegrityLeavesUnsealedUpdate(t *testing.T) {
+	store := oldVersionTestStore(t)
+	require.NoError(t, store.SetShadowObjectIntegrity(&corespdb.ShadowIntegrityMeta{
+		ObjectID: oldVersionTestObjectID, RedundancyIndex: 2, PieceChecksumList: oldVersionTestChecksums(1, 2), Version: 2, ObjectSize: 2,
+	}))
+
+	_, err := store.GetSealedIntegrity(oldVersionTestObject(1, 2), 2)
+
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	shadow, err := store.GetShadowObjectIntegrity(oldVersionTestObjectID, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), shadow.Version)
 }

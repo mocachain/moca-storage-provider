@@ -109,6 +109,10 @@ func (s *SpDBImpl) GetObjectIntegrity(objectID uint64, redundancyIndex int32) (m
 		RedundancyIndex:   queryReturn.RedundancyIndex,
 		IntegrityChecksum: integrityChecksum,
 		ObjectSize:        queryReturn.ObjectSize,
+		Version:           corespdb.UnknownVersion,
+	}
+	if queryReturn.Version != nil {
+		meta.Version = *queryReturn.Version
 	}
 	meta.PieceChecksumList, err = util.StringToBytesSlice(queryReturn.PieceChecksumList)
 	if err != nil {
@@ -127,6 +131,21 @@ func MysqlErrCode(err error) int {
 
 var ErrDuplicateEntryCode = 1062
 
+// newIntegrityMetaTable returns the row of the integrity meta info
+func newIntegrityMetaTable(meta *corespdb.IntegrityMeta) *IntegrityMetaTable {
+	row := &IntegrityMetaTable{
+		ObjectID:          meta.ObjectID,
+		RedundancyIndex:   meta.RedundancyIndex,
+		PieceChecksumList: util.BytesSliceToString(meta.PieceChecksumList),
+		IntegrityChecksum: hex.EncodeToString(meta.IntegrityChecksum),
+		ObjectSize:        meta.ObjectSize,
+	}
+	if meta.Version != corespdb.UnknownVersion {
+		row.Version = &meta.Version
+	}
+	return row
+}
+
 // SetObjectIntegrity puts(overwrites) integrity hash info to db
 func (s *SpDBImpl) SetObjectIntegrity(meta *corespdb.IntegrityMeta) (err error) {
 	startTime := time.Now()
@@ -142,13 +161,7 @@ func (s *SpDBImpl) SetObjectIntegrity(meta *corespdb.IntegrityMeta) (err error) 
 			time.Since(startTime).Seconds())
 	}()
 
-	insertIntegrityMetaRecord := &IntegrityMetaTable{
-		ObjectID:          meta.ObjectID,
-		RedundancyIndex:   meta.RedundancyIndex,
-		PieceChecksumList: util.BytesSliceToString(meta.PieceChecksumList),
-		IntegrityChecksum: hex.EncodeToString(meta.IntegrityChecksum),
-		ObjectSize:        meta.ObjectSize,
-	}
+	insertIntegrityMetaRecord := newIntegrityMetaTable(meta)
 	shardTableName := GetIntegrityMetasTableName(meta.ObjectID)
 	result := s.db.Table(shardTableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(insertIntegrityMetaRecord)
 	if result.Error != nil {

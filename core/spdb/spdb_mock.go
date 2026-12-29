@@ -722,18 +722,18 @@ func (mr *MockSPDBMockRecorder) GetReplicatePieceChecksum(objectID, segmentIdx, 
 }
 
 // GetSealedIntegrity mocks base method.
-func (m *MockSPDB) GetSealedIntegrity(objectID uint64, redundancyIndex int32, integrityChecksum []byte) (*IntegrityMeta, error) {
+func (m *MockSPDB) GetSealedIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetSealedIntegrity", objectID, redundancyIndex, integrityChecksum)
+	ret := m.ctrl.Call(m, "GetSealedIntegrity", object, redundancyIndex)
 	ret0, _ := ret[0].(*IntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetSealedIntegrity indicates an expected call of GetSealedIntegrity.
-func (mr *MockSPDBMockRecorder) GetSealedIntegrity(objectID, redundancyIndex, integrityChecksum any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) GetSealedIntegrity(object, redundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).GetSealedIntegrity), objectID, redundancyIndex, integrityChecksum)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).GetSealedIntegrity), object, redundancyIndex)
 }
 
 // GetShadowObjectIntegrity mocks base method.
@@ -1364,6 +1364,20 @@ func (m *MockSPDB) SetReplicatePieceChecksum(objectID uint64, segmentIdx uint32,
 func (mr *MockSPDBMockRecorder) SetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx, checksum, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetReplicatePieceChecksum", reflect.TypeOf((*MockSPDB)(nil).SetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx, checksum, version)
+}
+
+// SetSealedIntegrity mocks base method.
+func (m *MockSPDB) SetSealedIntegrity(integrity *IntegrityMeta) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetSealedIntegrity", integrity)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetSealedIntegrity indicates an expected call of SetSealedIntegrity.
+func (mr *MockSPDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetSealedIntegrity), integrity)
 }
 
 // UpdateAllSp mocks base method.
@@ -2219,18 +2233,18 @@ func (mr *MockSignatureDBMockRecorder) GetReplicatePieceChecksum(objectID, segme
 }
 
 // GetSealedIntegrity mocks base method.
-func (m *MockSignatureDB) GetSealedIntegrity(objectID uint64, redundancyIndex int32, integrityChecksum []byte) (*IntegrityMeta, error) {
+func (m *MockSignatureDB) GetSealedIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetSealedIntegrity", objectID, redundancyIndex, integrityChecksum)
+	ret := m.ctrl.Call(m, "GetSealedIntegrity", object, redundancyIndex)
 	ret0, _ := ret[0].(*IntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetSealedIntegrity indicates an expected call of GetSealedIntegrity.
-func (mr *MockSignatureDBMockRecorder) GetSealedIntegrity(objectID, redundancyIndex, integrityChecksum any) *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) GetSealedIntegrity(object, redundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetSealedIntegrity), objectID, redundancyIndex, integrityChecksum)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetSealedIntegrity), object, redundancyIndex)
 }
 
 // GetShadowObjectIntegrity mocks base method.
@@ -2376,6 +2390,20 @@ func (m *MockSignatureDB) SetReplicatePieceChecksum(objectID uint64, segmentIdx 
 func (mr *MockSignatureDBMockRecorder) SetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx, checksum, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetReplicatePieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).SetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx, checksum, version)
+}
+
+// SetSealedIntegrity mocks base method.
+func (m *MockSignatureDB) SetSealedIntegrity(integrity *IntegrityMeta) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetSealedIntegrity", integrity)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetSealedIntegrity indicates an expected call of SetSealedIntegrity.
+func (mr *MockSignatureDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).SetSealedIntegrity), integrity)
 }
 
 // UpdateIntegrityMeta mocks base method.

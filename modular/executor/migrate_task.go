@@ -432,11 +432,12 @@ func (e *ExecuteModular) setMigratePiecesMetadata(objectInfo *storagetypes.Objec
 		return ErrMigratedPieceChecksum
 	}
 
-	if err = e.baseApp.GfSpDB().SetObjectIntegrity(&corespdb.IntegrityMeta{
+	if err = e.baseApp.GfSpDB().SetSealedIntegrity(&corespdb.IntegrityMeta{
 		ObjectID:          objectID,
 		RedundancyIndex:   redundancyIdx,
 		IntegrityChecksum: migratedIntegrityHash,
 		PieceChecksumList: pieceChecksums,
+		Version:           objectInfo.GetVersion(),
 	}); err != nil {
 		log.Errorw("failed to set object integrity into sp db", "object_id", objectID,
 			"object_name", objectInfo.GetObjectName(), "error", err)

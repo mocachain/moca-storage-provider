@@ -489,8 +489,7 @@ func (d *DownloadModular) HandleChallengePiece(ctx context.Context, challengePie
 
 	pieceKey := d.baseApp.PieceOp().ChallengePieceKey(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetSegmentIdx(), challengePieceTask.GetRedundancyIdx(), challengePieceTask.GetObjectInfo().GetVersion())
 	getIntegrityTime := time.Now()
-	integrity, err = d.baseApp.GfSpDB().GetSealedIntegrity(challengePieceTask.GetObjectInfo().Id.Uint64(), challengePieceTask.GetRedundancyIdx(),
-		util.GetExpectedChecksum(challengePieceTask.GetObjectInfo().GetChecksums(), challengePieceTask.GetRedundancyIdx()))
+	integrity, err = d.baseApp.GfSpDB().GetSealedIntegrity(challengePieceTask.GetObjectInfo(), challengePieceTask.GetRedundancyIdx())
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		integrity, err = d.rebuildSealedIntegrity(context.WithoutCancel(ctx), challengePieceTask)
 	}
@@ -555,9 +554,10 @@ func (d *DownloadModular) rebuildSealedIntegrity(ctx context.Context, challengeP
 		IntegrityChecksum: sealedChecksum,
 		PieceChecksumList: pieceChecksums,
 		ObjectSize:        objectInfo.GetPayloadSize(),
+		Version:           objectInfo.GetVersion(),
 	}
 	log.CtxInfow(ctx, "rebuilt the integrity meta from the pieces", "object_id", objectInfo.Id, "redundancy_index", redundancyIdx)
-	return integrity, d.baseApp.GfSpDB().SetObjectIntegrity(integrity)
+	return integrity, d.baseApp.GfSpDB().SetSealedIntegrity(integrity)
 }
 
 func (d *DownloadModular) PostChallengePiece(context.Context, task.ChallengePieceTask) {

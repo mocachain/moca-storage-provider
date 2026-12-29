@@ -127,7 +127,7 @@ type SignatureDB interface {
 	ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error)
 	// PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of
 	// the object, and records the version before it as an old version. Without a shadow integrity meta info of the
-	// version it does nothing.
+	// version, or if the SP has the integrity meta info of a later version, it does nothing.
 	PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
 
 	/*
@@ -149,9 +149,13 @@ type SignatureDB interface {
 	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
 	// AppendPendingPieceChecksum appends to the PieceChecksumList of the upload of the object, or creates it.
 	AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error
-	// GetSealedIntegrity gets the integrity meta info whose piece checksums make the given integrity checksum, the
-	// one of the sealed object. If only the shadow integrity meta info does, it becomes the one of the object.
-	GetSealedIntegrity(objectID uint64, redundancyIndex int32, integrityChecksum []byte) (*IntegrityMeta, error)
+	// GetSealedIntegrity gets the integrity meta info of the sealed object: the one whose piece checksums make the
+	// integrity checksum that the object has on chain. If only the shadow integrity meta info of the sealed version
+	// does, it becomes the one of the object.
+	GetSealedIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
+	// SetSealedIntegrity makes the integrity meta info of the sealed version the one of the object, and records those
+	// of earlier versions that it replaces as old versions. If the SP has the one of a later version, it does nothing.
+	SetSealedIntegrity(integrity *IntegrityMeta) error
 	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
 	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error
 	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
