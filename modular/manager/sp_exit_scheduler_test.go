@@ -207,6 +207,45 @@ func TestSPExitSchedulerWaitsForTheSuccessorOfAFamily(t *testing.T) {
 	}
 }
 
+// The chain completes the exit of an sp when it is the primary sp of no family. A family without gvgs is handed over too.
+func TestSPExitSchedulerProduceSwapOutPlanIncludesFamilyWithoutGVGs(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	manager := setup(t)
+	manager.baseApp.SetOperatorAddress("operator-1")
+	chain := consensus.NewMockConsensus(ctrl)
+	manager.baseApp.SetConsensus(chain)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	manager.baseApp.SetGfSpClient(client)
+	db := spdb.NewMockSPDB(ctrl)
+	manager.baseApp.SetGfSpDB(db)
+	virtualGroupManager := vgmgr.NewMockVirtualGroupManager(ctrl)
+	manager.virtualGroupManager = virtualGroupManager
+
+	chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return([]*virtualgrouptypes.GlobalVirtualGroupFamily{{Id: 5, PrimarySpId: 1}}, nil)
+	chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(5)).Return(nil, nil)
+	chain.EXPECT().ListGlobalVirtualGroupFamilies(gomock.Any()).Return([]*virtualgrouptypes.GlobalVirtualGroupFamily{{Id: 5, PrimarySpId: 1}}, nil)
+	virtualGroupManager.EXPECT().PickSPByFilter(gomock.Any()).Return(&sptypes.StorageProvider{Id: 8, Endpoint: "endpoint-8"}, nil)
+	client.EXPECT().GetSwapOutApproval(gomock.Any(), "endpoint-8", gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, swapOut *virtualgrouptypes.MsgSwapOut) (*virtualgrouptypes.MsgSwapOut, error) {
+			approved := *swapOut
+			approved.SuccessorSpApproval = &common.Approval{Sig: []byte("sig")}
+			return &approved, nil
+		})
+	want := &virtualgrouptypes.MsgSwapOut{
+		StorageProvider: "operator-1", GlobalVirtualGroupFamilyId: 5, SuccessorSpId: 8, SuccessorSpApproval: &common.Approval{Sig: []byte("sig")},
+	}
+	client.EXPECT().SwapOut(gomock.Any(), want).Return("hash", nil)
+	chain.EXPECT().ConfirmTransaction(gomock.Any(), "hash").Return(nil, nil).AnyTimes()
+	db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+
+	plan, err := (&SPExitScheduler{
+		manager: manager, selfSP: &sptypes.StorageProvider{Id: 1, OperatorAddress: "operator-1"},
+	}).produceSwapOutPlan(false)
+	require.NoError(t, err)
+	require.Len(t, plan.swapOutUnitMap, 1)
+	require.Equal(t, want, plan.swapOutUnitMap[makeSwapOutKey(want)].swapOut)
+}
+
 func TestSPExitSchedulerListSecondaryGVGsFromChainScansFamiliesOnce(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -585,6 +624,35 @@ func TestAddSwapOutToTaskRunnerUsesIndex(t *testing.T) {
 			}, scheduler.taskRunner.swapOutUnitMap[makeSwapOutKey(notice)].swapOut)
 		})
 	}
+}
+
+// The swap out of a family without gvgs is completed at the first notice. The index has the completion later.
+func TestAddSwapOutToTaskRunnerCompletesAFamilyWithoutGVGs(t *testing.T) {
+	noSendAndConfirmBackoff(t)
+	s, _, chain, client := newFollowScheduler(t)
+	s.taskRunner = NewDestSPTaskRunner(s.manager, nil)
+	chain.EXPECT().QuerySP(gomock.Any(), "operator-3").Return(&sptypes.StorageProvider{Id: 3, OperatorAddress: "operator-3"}, nil).AnyTimes()
+	chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(7)).Return(nil, nil).AnyTimes()
+	client.EXPECT().ListSwapOutEventsUntilLatest(gomock.Any(), uint32(3)).Return([]*metadatatypes.ListSwapOutEvents{
+		{Events: &virtualgrouptypes.EventSwapOut{StorageProviderId: 3, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 1}},
+	}, nil).AnyTimes()
+	family := &virtualgrouptypes.GlobalVirtualGroupFamily{Id: 7, PrimarySpId: 3}
+	chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(7)).Return(nil, mockErr)
+	chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(7)).Return(family, nil).AnyTimes()
+	notice := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-3", GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 1}
+
+	require.ErrorIs(t, s.AddSwapOutToTaskRunner(notice), mockErr)
+	complete := &virtualgrouptypes.MsgCompleteSwapOut{StorageProvider: s.manager.baseApp.OperatorAddress(), GlobalVirtualGroupFamilyId: 7}
+	client.EXPECT().CompleteSwapOut(gomock.Any(), complete).Return("", mockErr).Times(confirmRetryNumber)
+	require.ErrorIs(t, s.AddSwapOutToTaskRunner(notice), mockErr)
+	client.EXPECT().CompleteSwapOut(gomock.Any(), complete).DoAndReturn(
+		func(context.Context, *virtualgrouptypes.MsgCompleteSwapOut) (string, error) {
+			family.PrimarySpId = 1
+			return "", nil
+		})
+	require.NoError(t, s.AddSwapOutToTaskRunner(notice))
+	require.NoError(t, s.AddSwapOutToTaskRunner(notice))
+	require.Empty(t, s.taskRunner.swapOutUnitMap)
 }
 
 // newFollowScheduler returns the scheduler of sp 1, whose exit loop has reached block 40 and whose swap out loop has
