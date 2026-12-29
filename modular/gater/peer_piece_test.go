@@ -493,6 +493,26 @@ func TestPeerPiece_RecoveryHandler(t *testing.T) {
 	}
 }
 
+// An expired recovery request is refused, with or without an object.
+func TestPeerPiece_RecoveryHandlerExpired(t *testing.T) {
+	chain := newPeerChain(peerGVGPrimary)
+	chain.signer = 3
+	for _, named := range []*storagetypes.ObjectInfo{chain.object, nil} {
+		g, reads := setupPeer(t, chain)
+		task := &gfsptask.GfSpRecoverPieceTask{
+			Task: &gfsptask.GfSpTask{UpdateTime: time.Now().Unix() - int64(MaxSpRequestExpiryAgeInSec) - 60}, ObjectInfo: named, EcIdx: 1,
+		}
+		req := httptest.NewRequest(http.MethodGet, scheme+testDomain+RecoverObjectPiecePath, nil)
+		req.Header.Set(GnfdRecoveryMsgHeader, signPeerTask(t, task))
+		w := httptest.NewRecorder()
+		mockGetRecoverDataHandlerRoute(t, g).ServeHTTP(w, req)
+
+		assert.Equal(t, int(ErrTaskMsgExpired.GetHttpStatusCode()), w.Code)
+		assert.Contains(t, w.Body.String(), ErrTaskMsgExpired.GetDescription())
+		assert.Empty(t, *reads)
+	}
+}
+
 // TestPeerPiece_MigrationHandler sends migrate piece requests for bucket 5, which migrates from sp 1 to sp 8.
 func TestPeerPiece_MigrationHandler(t *testing.T) {
 	bucketTask := gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary}

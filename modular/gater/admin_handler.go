@@ -839,7 +839,7 @@ func (g *GateModular) getRecoverDataHandler(w http.ResponseWriter, r *http.Reque
 	taskUpdateTime := recoveryTask.GetUpdateTime()
 	timeDifference := time.Duration(time.Now().Unix()-taskUpdateTime) * time.Second
 	if int32(timeDifference.Seconds()) > MaxSpRequestExpiryAgeInSec {
-		log.CtxErrorw(reqCtx.Context(), "the update time of recovery task has exceeded the expiration time", "object", recoveryTask.ObjectInfo.ObjectName)
+		log.CtxErrorw(reqCtx.Context(), "the update time of recovery task has exceeded the expiration time", "object", recoveryTask.GetObjectInfo().GetObjectName())
 		err = ErrTaskMsgExpired
 		return
 	}
