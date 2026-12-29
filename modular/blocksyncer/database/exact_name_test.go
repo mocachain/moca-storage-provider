@@ -105,15 +105,20 @@ func TestIndexUpdatesByExactName(t *testing.T) {
 	require.NoError(t, db.Db.Table("groups").Where("update_at = 7").Pluck("group_name", &updated).Error)
 	require.Equal(t, []string{"group"}, updated)
 
-	run(db.DeletePrefixTree(ctx, []*bsdb.SlashPrefixTreeNode{{BucketName: bucket, FullName: lower, IsObject: true}}))
+	prefixes := func(column, name string) (count int64) {
+		t.Helper()
+		require.NoError(t, db.Db.Table(bsdb.GetPrefixesTableName(bucket)).Where(bsdb.ExactName(column, name)).Count(&count).Error)
+		return count
+	}
+	run(db.DeletePrefixTreeNode(ctx, &bsdb.SlashPrefixTreeNode{BucketName: bucket, FullName: lower, IsObject: true}))
 	for path, want := range map[string]int64{"photos/": 2, "PHOTOS/": 1, "Photos/": 0} {
-		count, err := db.GetPrefixTreeCount(ctx, path, bucket)
-		require.NoError(t, err)
-		require.Equal(t, want, count, path)
+		require.Equal(t, want, prefixes("path_name", path), path)
 	}
 
-	run(db.CreatePrefixTree(ctx, []*bsdb.SlashPrefixTreeNode{{BucketName: bucket, FullName: "photos/", IsFolder: true}}))
-	node, err := db.GetPrefixTree(ctx, "PHOTOS/", bucket)
-	require.NoError(t, err)
-	require.Nil(t, node)
+	for _, name := range []string{"photos/", "PHOTOS/", "photos/"} {
+		run(db.CreatePrefixTreeNode(ctx, &bsdb.SlashPrefixTreeNode{BucketName: bucket, FullName: name, IsFolder: true}))
+	}
+	for name, want := range map[string]int64{"photos/": 1, "PHOTOS/": 1, "Photos/": 0} {
+		require.Equal(t, want, prefixes("full_name", name), name)
+	}
 }

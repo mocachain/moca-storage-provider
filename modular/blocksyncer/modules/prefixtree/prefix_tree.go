@@ -1,9 +1,10 @@
 package prefixtree
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
+	"slices"
 	"strings"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -13,6 +14,7 @@ import (
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -36,7 +38,7 @@ var BuildPrefixTreeEvents = map[string]bool{
 	EventRejectSealObject:   true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !BuildPrefixTreeEvents[event.Type] {
 		return nil, nil
 	}
@@ -54,260 +56,80 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 			log.Errorw("type assert error", "type", "EventCreateObject", "event", typedEvent)
 			return nil, errors.New("create object event assert error")
 		}
-		return m.handleCreateObject(ctx, createObject)
+		return m.CreateObject(ctx, createObject.BucketName, createObject.ObjectName, common.BigToHash(createObject.ObjectId.BigInt())), nil
 	case EventCopyObject:
 		copyObject, ok := typedEvent.(*storagetypes.EventCopyObject)
 		if !ok {
 			log.Errorw("type assert error", "type", "EventCopyObject", "event", typedEvent)
 			return nil, errors.New("copy object event assert error")
 		}
-		return m.handleCreateObject(ctx, &storagetypes.EventCreateObject{
-			BucketName: copyObject.DstBucketName,
-			ObjectName: copyObject.DstObjectName,
-			ObjectId:   copyObject.DstObjectId,
-		})
+		return m.CreateObject(ctx, copyObject.DstBucketName, copyObject.DstObjectName, common.BigToHash(copyObject.DstObjectId.BigInt())), nil
 	case EventDeleteObject:
 		deleteObject, ok := typedEvent.(*storagetypes.EventDeleteObject)
 		if !ok {
 			log.Errorw("type assert error", "type", "EventDeleteObject", "event", typedEvent)
 			return nil, errors.New("delete object event assert error")
 		}
-		return m.handleDeleteObject(ctx, deleteObject)
+		return m.deleteObject(ctx, deleteObject.BucketName, deleteObject.ObjectName), nil
 	case EventCancelCreateObject:
 		cancelObject, ok := typedEvent.(*storagetypes.EventCancelCreateObject)
 		if !ok {
 			log.Errorw("type assert error", "type", "EventCancelCreateObject", "event", typedEvent)
 			return nil, errors.New("cancel create object event assert error")
 		}
-		return m.handleCancelCreateObject(ctx, cancelObject)
+		return m.deleteObject(ctx, cancelObject.BucketName, cancelObject.ObjectName), nil
 	case EventRejectSealObject:
 		rejectSealObject, ok := typedEvent.(*storagetypes.EventRejectSealObject)
 		if !ok {
 			log.Errorw("type assert error", "type", "EventRejectSealObject", "event", typedEvent)
 			return nil, errors.New("reject seal object event assert error")
 		}
-		return m.handleRejectSealObject(ctx, rejectSealObject)
+		// the object stays when only an update of its content is rejected
+		if rejectSealObject.ForUpdate {
+			return nil, nil
+		}
+		return m.deleteObject(ctx, rejectSealObject.BucketName, rejectSealObject.ObjectName), nil
 	default:
 		return nil, nil
 	}
 }
 
-// HandleEvent handles the events relevant to the building of the PrefixTree.
-// It checks the type of the event and calls the appropriate handler for it.
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
+// CreateObject adds the rows of a file and of the folders on its path that do not exist yet.
+func (m *Module) CreateObject(ctx context.Context, bucketName, objectName string, objectID common.Hash) database.SQLStatements {
+	var res database.SQLStatements
+	nodes := pathNodes(bucketName, objectName)
+	nodes[len(nodes)-1].ObjectID = objectID
+	for _, node := range nodes {
+		res.Add(m.db.CreatePrefixTreeNode(ctx, node))
+	}
+	return res
 }
 
-// handleCreateObject handles EventCreateObject.
-// It builds the directory tree structure for the object if necessary.
-func (m *Module) handleCreateObject(ctx context.Context, createObject *storagetypes.EventCreateObject) (map[string][]interface{}, error) {
+// deleteObject deletes the rows of a file and of the folders on its path that are empty without it.
+func (m *Module) deleteObject(ctx context.Context, bucketName, objectName string) database.SQLStatements {
+	var res database.SQLStatements
+	for _, node := range slices.Backward(pathNodes(bucketName, objectName)) {
+		res.Add(m.db.DeletePrefixTreeNode(ctx, node))
+	}
+	return res
+}
+
+// pathNodes returns the nodes on the path of a file: "a/", "a/b/" and the file for "a/b/file".
+func pathNodes(bucketName, objectName string) []*bsdb.SlashPrefixTreeNode {
 	var nodes []*bsdb.SlashPrefixTreeNode
-	objectPath := createObject.ObjectName
-	bucketName := createObject.BucketName
-	objectID := createObject.ObjectId
-
-	// Split full path to get the directories
-	pathParts := strings.Split(objectPath, "/")
-
-	// Traverse from the deepest directory up to the root
-	for i := len(pathParts) - 1; i > 0; i-- {
-		path := strings.Join(pathParts[:i], "/") + "/"
-		// Check if the current directory exists
-		// If the context doesn't contain this folder
-		if m.GetCtx(GenerateFolderExistKey(path)) == nil {
-			// folder is not existed in the context value
-			tree, err := m.db.GetPrefixTree(ctx, path, bucketName)
-			if err != nil {
-				log.Errorw("failed to get prefix tree", "error", err)
-				return nil, err
-			}
-			if tree == nil {
-				// Create the tree node and set it to exist in the context
-				m.SetCtx(GenerateFolderExistKey(path), 1)
-				// If the directory does not exist, create it
-				newNode := &bsdb.SlashPrefixTreeNode{
-					PathName:   strings.Join(pathParts[:i-1], "/") + "/",
-					FullName:   path,
-					Name:       pathParts[i-1] + "/",
-					IsObject:   false,
-					IsFolder:   true,
-					BucketName: bucketName,
-					ObjectName: "",
-				}
-				nodes = append(nodes, newNode)
-			} else {
-				// If the directory exists, we can break the loop
-				break
-			}
-		} else {
-			// If the context contains this folder
-			if intVal, ok := m.GetCtx(GenerateFolderExistKey(path)).(int64); ok {
-				// If intVal = 0 which means this folder already been deleted, we are supposed to create a new one
-				if intVal == 0 {
-					m.SetCtx(GenerateFolderExistKey(path), 1)
-					// If the directory does not exist, create it
-					newNode := &bsdb.SlashPrefixTreeNode{
-						PathName:   strings.Join(pathParts[:i-1], "/") + "/",
-						FullName:   path,
-						Name:       pathParts[i-1] + "/",
-						IsObject:   false,
-						IsFolder:   true,
-						BucketName: bucketName,
-						ObjectName: "",
-					}
-					nodes = append(nodes, newNode)
-				}
-			} else {
-				// If the directory exists, we can break the loop
-				break
-			}
-		}
-		// check if this folder count key exist in the context
-		// if yes, we will get count from context and update it to count + 1
-		// if not, we will generate folder count key and set value count + 1 in the context
-		if m.GetCtx(GenerateFolderCountKey(path)) == nil {
-			count, err := m.db.GetPrefixTreeCount(ctx, path, bucketName)
-			if err != nil {
-				log.Errorw("failed to get prefix tree count", "error", err)
-				return nil, err
-			}
-			m.SetCtx(GenerateFolderCountKey(path), count+1)
-		} else {
-			if intVal, ok := m.GetCtx(GenerateFolderCountKey(path)).(int64); ok {
-				m.SetCtx(GenerateFolderCountKey(path), intVal+1)
-			}
-		}
+	start := 0
+	for _, name := range strings.SplitAfter(objectName, "/") {
+		end := start + len(name)
+		nodes = append(nodes, &bsdb.SlashPrefixTreeNode{
+			PathName:   cmp.Or(objectName[:start], "/"),
+			FullName:   objectName[:end],
+			Name:       name,
+			IsFolder:   true,
+			BucketName: bucketName,
+		})
+		start = end
 	}
-
-	// if object is not exist in the context
-	if m.GetCtx(GenerateObjectExistKey(common.BigToHash(objectID.BigInt()).String())) == nil {
-		object, err := m.db.GetPrefixTreeObject(ctx, common.BigToHash(objectID.BigInt()), bucketName)
-		if err != nil {
-			log.Errorw("failed to get prefix tree object", "error", err)
-			return nil, err
-		}
-		if object == nil {
-			m.SetCtx(GenerateObjectExistKey(common.BigToHash(objectID.BigInt()).String()), 1)
-			objectNode := &bsdb.SlashPrefixTreeNode{
-				PathName:   strings.Join(pathParts[:len(pathParts)-1], "/") + "/",
-				FullName:   objectPath,
-				Name:       pathParts[len(pathParts)-1],
-				IsObject:   true,
-				IsFolder:   false,
-				BucketName: bucketName,
-				ObjectID:   common.BigToHash(objectID.BigInt()),
-				ObjectName: objectPath,
-			}
-			nodes = append(nodes, objectNode)
-		}
-	} else {
-		// If the context contains this object
-		if intVal, ok := m.GetCtx(GenerateObjectExistKey(common.BigToHash(objectID.BigInt()).String())).(int); ok {
-			// if intVal = 0 which means this folder already been deleted, we are supposed to create a new one
-			if intVal == 0 {
-				m.SetCtx(GenerateObjectExistKey(common.BigToHash(objectID.BigInt()).String()), 1)
-				objectNode := &bsdb.SlashPrefixTreeNode{
-					PathName:   strings.Join(pathParts[:len(pathParts)-1], "/") + "/",
-					FullName:   objectPath,
-					Name:       pathParts[len(pathParts)-1],
-					IsObject:   true,
-					IsFolder:   false,
-					BucketName: bucketName,
-					ObjectID:   common.BigToHash(objectID.BigInt()),
-					ObjectName: objectPath,
-				}
-				nodes = append(nodes, objectNode)
-			}
-		}
-	}
-	if len(nodes) == 0 {
-		return nil, nil
-	}
-	k, v := m.db.CreatePrefixTree(ctx, nodes)
-	return map[string][]interface{}{
-		k: v,
-	}, nil
-}
-
-// handleDeleteObject handles EventDeleteObject.
-// It removes the directory tree structure associated with the object.
-func (m *Module) handleDeleteObject(ctx context.Context, deleteObject *storagetypes.EventDeleteObject) (map[string][]interface{}, error) {
-	return m.deleteObject(ctx, deleteObject.ObjectName, deleteObject.BucketName, common.BigToHash(deleteObject.ObjectId.BigInt()))
-}
-
-// handleCancelCreateObject handles EventCancelCreateObject.
-// It removes the directory tree structure associated with the object.
-func (m *Module) handleCancelCreateObject(ctx context.Context, cancelCreateObject *storagetypes.EventCancelCreateObject) (map[string][]interface{}, error) {
-	return m.deleteObject(ctx, cancelCreateObject.ObjectName, cancelCreateObject.BucketName, common.BigToHash(cancelCreateObject.ObjectId.BigInt()))
-}
-
-// handleRejectSealObject handles EventRejectSealObject.
-// It removes the directory tree structure associated with the object.
-func (m *Module) handleRejectSealObject(ctx context.Context, rejectSealObject *storagetypes.EventRejectSealObject) (map[string][]interface{}, error) {
-	return m.deleteObject(ctx, rejectSealObject.ObjectName, rejectSealObject.BucketName, common.BigToHash(rejectSealObject.ObjectId.BigInt()))
-}
-
-// deleteObject according to the given object path and bucket name.
-func (m *Module) deleteObject(ctx context.Context, objectPath, bucketName string, objectID common.Hash) (map[string][]interface{}, error) {
-	var nodes []*bsdb.SlashPrefixTreeNode
-	var err error
-	// Split full path to get the directories
-	pathParts := strings.Split(objectPath, "/")
-	nodes = append(nodes, &bsdb.SlashPrefixTreeNode{
-		FullName:   objectPath,
-		IsObject:   true,
-		BucketName: bucketName,
-	})
-
-	// Check and delete any empty parent directories
-	for i := len(pathParts) - 1; i > 0; i-- {
-		var count int64
-		path := strings.Join(pathParts[:i], "/") + "/"
-		// If the context don't contain this count, we need to update all the folder count under this path
-		if m.GetCtx(GenerateFolderCountKey(path)) == nil {
-			count, err = m.db.GetPrefixTreeCount(ctx, path, bucketName)
-			if err != nil {
-				log.Errorw("failed to get prefix tree count", "error", err)
-				return nil, err
-			}
-			m.SetCtx(GenerateFolderCountKey(path), count-1)
-		} else {
-			// If the context contains this folder
-			if intVal, ok := m.GetCtx(GenerateFolderCountKey(path)).(int64); ok {
-				count = intVal
-				m.SetCtx(GenerateFolderCountKey(path), intVal-1)
-			}
-		}
-		if count <= 1 {
-			nodes = append(nodes, &bsdb.SlashPrefixTreeNode{
-				FullName:   path,
-				IsObject:   false,
-				BucketName: bucketName,
-			})
-			m.SetCtx(GenerateFolderExistKey(path), 0)
-		} else {
-			// Found a non-empty directory, stop here
-			break
-		}
-	}
-	if len(nodes) == 0 {
-		return nil, nil
-	}
-	k, v := m.db.DeletePrefixTree(ctx, nodes)
-	m.SetCtx(GenerateObjectExistKey(objectID.String()), 0)
-	return map[string][]interface{}{
-		k: v,
-	}, nil
-}
-
-func GenerateFolderExistKey(folder string) string {
-	return fmt.Sprintf("slash_prefix_tree:folder:exist:%s", folder)
-}
-
-func GenerateObjectExistKey(object string) string {
-	return fmt.Sprintf("slash_prefix_tree:object:exist:%s", object)
-}
-
-func GenerateFolderCountKey(folder string) string {
-	return fmt.Sprintf("slash_prefix_tree:folder:count:%s", folder)
+	file := nodes[len(nodes)-1]
+	file.IsFolder, file.IsObject, file.ObjectName = false, true, objectName
+	return nodes
 }

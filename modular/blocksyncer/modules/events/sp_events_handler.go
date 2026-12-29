@@ -11,6 +11,7 @@ import (
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/log"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/store/bsdb"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	vgtypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -42,7 +43,7 @@ var SpExitEvents = map[string]bool{
 	EventRejectMigrateBucket:     true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !SpExitEvents[event.Type] {
 		return nil, nil
 	}
@@ -124,11 +125,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	}
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventMigrationBucket) map[string][]interface{} {
+func (m *Module) handleMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventMigrationBucket) database.SQLStatements {
 	eventMigrateBucketItem := &bsdb.EventMigrationBucket{
 		BucketID:       common.BigToHash(migrationBucket.BucketId.BigInt()),
 		Operator:       common.HexToAddress(migrationBucket.Operator),
@@ -141,13 +138,10 @@ func (m *Module) handleMigrationBucket(ctx context.Context, block *tmctypes.Resu
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventMigrationBucket(ctx, eventMigrateBucketItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventMigrationBucket(ctx, eventMigrateBucketItem))
 }
 
-func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeMigrationBucket *storagetypes.EventCompleteMigrationBucket) map[string][]interface{} {
+func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeMigrationBucket *storagetypes.EventCompleteMigrationBucket) database.SQLStatements {
 	eventCompleteMigrateBucketItem := &bsdb.EventCompleteMigrationBucket{
 		BucketID:                   common.BigToHash(completeMigrationBucket.BucketId.BigInt()),
 		Operator:                   common.HexToAddress(completeMigrationBucket.Operator),
@@ -161,13 +155,10 @@ func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmcty
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventCompleteMigrationBucket(ctx, eventCompleteMigrateBucketItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventCompleteMigrationBucket(ctx, eventCompleteMigrateBucketItem))
 }
 
-func (m *Module) handleSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, swapOut *vgtypes.EventSwapOut) map[string][]interface{} {
+func (m *Module) handleSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, swapOut *vgtypes.EventSwapOut) database.SQLStatements {
 	eventSwapOut := &bsdb.EventSwapOut{
 		StorageProviderId:          swapOut.StorageProviderId,
 		GlobalVirtualGroupFamilyId: swapOut.GlobalVirtualGroupFamilyId,
@@ -179,13 +170,10 @@ func (m *Module) handleSwapOut(ctx context.Context, block *tmctypes.ResultBlock,
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventSwapOut(ctx, eventSwapOut)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventSwapOut(ctx, eventSwapOut))
 }
 
-func (m *Module) handleCancelSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelSwapOut *vgtypes.EventCancelSwapOut) map[string][]interface{} {
+func (m *Module) handleCancelSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelSwapOut *vgtypes.EventCancelSwapOut) database.SQLStatements {
 	eventCancelSwapOut := &bsdb.EventCancelSwapOut{
 		StorageProviderId:          cancelSwapOut.StorageProviderId,
 		GlobalVirtualGroupFamilyId: cancelSwapOut.GlobalVirtualGroupFamilyId,
@@ -197,13 +185,10 @@ func (m *Module) handleCancelSwapOut(ctx context.Context, block *tmctypes.Result
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventCancelSwapOut(ctx, eventCancelSwapOut)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventCancelSwapOut(ctx, eventCancelSwapOut))
 }
 
-func (m *Module) handleCompleteSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeSwapOut *vgtypes.EventCompleteSwapOut) map[string][]interface{} {
+func (m *Module) handleCompleteSwapOut(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeSwapOut *vgtypes.EventCompleteSwapOut) database.SQLStatements {
 	eventCompleteSwapOut := &bsdb.EventCompleteSwapOut{
 		StorageProviderId:          completeSwapOut.StorageProviderId,
 		SrcStorageProviderId:       completeSwapOut.SrcStorageProviderId,
@@ -215,13 +200,10 @@ func (m *Module) handleCompleteSwapOut(ctx context.Context, block *tmctypes.Resu
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventCompleteSwapOut(ctx, eventCompleteSwapOut)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventCompleteSwapOut(ctx, eventCompleteSwapOut))
 }
 
-func (m *Module) handleStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, storageProviderExit *vgtypes.EventStorageProviderExit) map[string][]interface{} {
+func (m *Module) handleStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, storageProviderExit *vgtypes.EventStorageProviderExit) database.SQLStatements {
 	eventSPExit := &bsdb.EventStorageProviderExit{
 		StorageProviderId: storageProviderExit.StorageProviderId,
 		OperatorAddress:   common.HexToAddress(storageProviderExit.OperatorAddress),
@@ -231,13 +213,10 @@ func (m *Module) handleStorageProviderExit(ctx context.Context, block *tmctypes.
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventSPExit(ctx, eventSPExit)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventSPExit(ctx, eventSPExit))
 }
 
-func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeStorageProviderExit *vgtypes.EventCompleteStorageProviderExit) map[string][]interface{} {
+func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeStorageProviderExit *vgtypes.EventCompleteStorageProviderExit) database.SQLStatements {
 	eventSPCompleteExit := &bsdb.EventCompleteStorageProviderExit{
 		StorageProviderId: completeStorageProviderExit.StorageProviderId,
 		OperatorAddress:   common.HexToAddress(completeStorageProviderExit.OperatorAddress),
@@ -248,13 +227,10 @@ func (m *Module) handleCompleteStorageProviderExit(ctx context.Context, block *t
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventSPCompleteExit(ctx, eventSPCompleteExit)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventSPCompleteExit(ctx, eventSPCompleteExit))
 }
 
-func (m *Module) handleCancelMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelMigrationBucket *storagetypes.EventCancelMigrationBucket) map[string][]interface{} {
+func (m *Module) handleCancelMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelMigrationBucket *storagetypes.EventCancelMigrationBucket) database.SQLStatements {
 	eventCancelMigrationBucket := &bsdb.EventCancelMigrationBucket{
 		BucketID:   common.BigToHash(cancelMigrationBucket.BucketId.BigInt()),
 		Operator:   common.HexToAddress(cancelMigrationBucket.Operator),
@@ -266,13 +242,10 @@ func (m *Module) handleCancelMigrationBucket(ctx context.Context, block *tmctype
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventCancelMigrationBucket(ctx, eventCancelMigrationBucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventCancelMigrationBucket(ctx, eventCancelMigrationBucket))
 }
 
-func (m *Module) handleRejectMigrateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventRejectMigrateBucket) map[string][]interface{} {
+func (m *Module) handleRejectMigrateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventRejectMigrateBucket) database.SQLStatements {
 	eventRejectMigrateBucketItem := &bsdb.EventRejectMigrateBucket{
 		BucketID:   common.BigToHash(migrationBucket.BucketId.BigInt()),
 		Operator:   common.HexToAddress(migrationBucket.Operator),
@@ -284,8 +257,5 @@ func (m *Module) handleRejectMigrateBucket(ctx context.Context, block *tmctypes.
 		CreateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.SaveEventRejectMigrationBucket(ctx, eventRejectMigrateBucketItem)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveEventRejectMigrationBucket(ctx, eventRejectMigrateBucketItem))
 }

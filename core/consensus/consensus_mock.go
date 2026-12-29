@@ -16,9 +16,10 @@ import (
 	types "github.com/cosmos/cosmos-sdk/types"
 	types0 "github.com/cosmos/cosmos-sdk/x/staking/types"
 	types1 "github.com/mocachain/moca/v2/x/payment/types"
-	types2 "github.com/mocachain/moca/v2/x/sp/types"
-	types3 "github.com/mocachain/moca/v2/x/storage/types"
-	types4 "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	types2 "github.com/mocachain/moca/v2/x/permission/types"
+	types3 "github.com/mocachain/moca/v2/x/sp/types"
+	types4 "github.com/mocachain/moca/v2/x/storage/types"
+	types5 "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -136,10 +137,10 @@ func (mr *MockConsensusMockRecorder) ListBondedValidators(ctx any) *gomock.Call 
 }
 
 // ListGlobalVirtualGroupFamilies mocks base method.
-func (m *MockConsensus) ListGlobalVirtualGroupFamilies(ctx context.Context) ([]*types4.GlobalVirtualGroupFamily, error) {
+func (m *MockConsensus) ListGlobalVirtualGroupFamilies(ctx context.Context) ([]*types5.GlobalVirtualGroupFamily, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListGlobalVirtualGroupFamilies", ctx)
-	ret0, _ := ret[0].([]*types4.GlobalVirtualGroupFamily)
+	ret0, _ := ret[0].([]*types5.GlobalVirtualGroupFamily)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -151,10 +152,10 @@ func (mr *MockConsensusMockRecorder) ListGlobalVirtualGroupFamilies(ctx any) *go
 }
 
 // ListGlobalVirtualGroupsByFamilyID mocks base method.
-func (m *MockConsensus) ListGlobalVirtualGroupsByFamilyID(ctx context.Context, vgfID uint32) ([]*types4.GlobalVirtualGroup, error) {
+func (m *MockConsensus) ListGlobalVirtualGroupsByFamilyID(ctx context.Context, vgfID uint32) ([]*types5.GlobalVirtualGroup, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListGlobalVirtualGroupsByFamilyID", ctx, vgfID)
-	ret0, _ := ret[0].([]*types4.GlobalVirtualGroup)
+	ret0, _ := ret[0].([]*types5.GlobalVirtualGroup)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -166,10 +167,10 @@ func (mr *MockConsensusMockRecorder) ListGlobalVirtualGroupsByFamilyID(ctx, vgfI
 }
 
 // ListSPs mocks base method.
-func (m *MockConsensus) ListSPs(ctx context.Context) ([]*types2.StorageProvider, error) {
+func (m *MockConsensus) ListSPs(ctx context.Context) ([]*types3.StorageProvider, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListSPs", ctx)
-	ret0, _ := ret[0].([]*types2.StorageProvider)
+	ret0, _ := ret[0].([]*types3.StorageProvider)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -181,10 +182,10 @@ func (mr *MockConsensusMockRecorder) ListSPs(ctx any) *gomock.Call {
 }
 
 // ListVirtualGroupFamilies mocks base method.
-func (m *MockConsensus) ListVirtualGroupFamilies(ctx context.Context, spID uint32) ([]*types4.GlobalVirtualGroupFamily, error) {
+func (m *MockConsensus) ListVirtualGroupFamilies(ctx context.Context, spID uint32) ([]*types5.GlobalVirtualGroupFamily, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListVirtualGroupFamilies", ctx, spID)
-	ret0, _ := ret[0].([]*types4.GlobalVirtualGroupFamily)
+	ret0, _ := ret[0].([]*types5.GlobalVirtualGroupFamily)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -226,10 +227,10 @@ func (mr *MockConsensusMockRecorder) ListenRejectUnSealObject(ctx, objectID, tim
 }
 
 // QueryBucketExtraInfo mocks base method.
-func (m *MockConsensus) QueryBucketExtraInfo(ctx context.Context, bucket string) (*types3.BucketExtraInfo, error) {
+func (m *MockConsensus) QueryBucketExtraInfo(ctx context.Context, bucket string) (*types4.BucketExtraInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryBucketExtraInfo", ctx, bucket)
-	ret0, _ := ret[0].(*types3.BucketExtraInfo)
+	ret0, _ := ret[0].(*types4.BucketExtraInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -241,10 +242,10 @@ func (mr *MockConsensusMockRecorder) QueryBucketExtraInfo(ctx, bucket any) *gomo
 }
 
 // QueryBucketInfo mocks base method.
-func (m *MockConsensus) QueryBucketInfo(ctx context.Context, bucket string) (*types3.BucketInfo, error) {
+func (m *MockConsensus) QueryBucketInfo(ctx context.Context, bucket string) (*types4.BucketInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryBucketInfo", ctx, bucket)
-	ret0, _ := ret[0].(*types3.BucketInfo)
+	ret0, _ := ret[0].(*types4.BucketInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -256,11 +257,11 @@ func (mr *MockConsensusMockRecorder) QueryBucketInfo(ctx, bucket any) *gomock.Ca
 }
 
 // QueryBucketInfoAndObjectInfo mocks base method.
-func (m *MockConsensus) QueryBucketInfoAndObjectInfo(ctx context.Context, bucket, object string) (*types3.BucketInfo, *types3.ObjectInfo, error) {
+func (m *MockConsensus) QueryBucketInfoAndObjectInfo(ctx context.Context, bucket, object string) (*types4.BucketInfo, *types4.ObjectInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryBucketInfoAndObjectInfo", ctx, bucket, object)
-	ret0, _ := ret[0].(*types3.BucketInfo)
-	ret1, _ := ret[1].(*types3.ObjectInfo)
+	ret0, _ := ret[0].(*types4.BucketInfo)
+	ret1, _ := ret[1].(*types4.ObjectInfo)
 	ret2, _ := ret[2].(error)
 	return ret0, ret1, ret2
 }
@@ -272,10 +273,10 @@ func (mr *MockConsensusMockRecorder) QueryBucketInfoAndObjectInfo(ctx, bucket, o
 }
 
 // QueryBucketInfoById mocks base method.
-func (m *MockConsensus) QueryBucketInfoById(ctx context.Context, bucketId uint64) (*types3.BucketInfo, error) {
+func (m *MockConsensus) QueryBucketInfoById(ctx context.Context, bucketId uint64) (*types4.BucketInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryBucketInfoById", ctx, bucketId)
-	ret0, _ := ret[0].(*types3.BucketInfo)
+	ret0, _ := ret[0].(*types4.BucketInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -287,10 +288,10 @@ func (mr *MockConsensusMockRecorder) QueryBucketInfoById(ctx, bucketId any) *gom
 }
 
 // QueryGlobalVirtualGroup mocks base method.
-func (m *MockConsensus) QueryGlobalVirtualGroup(ctx context.Context, gvgID uint32) (*types4.GlobalVirtualGroup, error) {
+func (m *MockConsensus) QueryGlobalVirtualGroup(ctx context.Context, gvgID uint32) (*types5.GlobalVirtualGroup, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryGlobalVirtualGroup", ctx, gvgID)
-	ret0, _ := ret[0].(*types4.GlobalVirtualGroup)
+	ret0, _ := ret[0].(*types5.GlobalVirtualGroup)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -302,10 +303,10 @@ func (mr *MockConsensusMockRecorder) QueryGlobalVirtualGroup(ctx, gvgID any) *go
 }
 
 // QueryObjectInfo mocks base method.
-func (m *MockConsensus) QueryObjectInfo(ctx context.Context, bucket, object string) (*types3.ObjectInfo, error) {
+func (m *MockConsensus) QueryObjectInfo(ctx context.Context, bucket, object string) (*types4.ObjectInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryObjectInfo", ctx, bucket, object)
-	ret0, _ := ret[0].(*types3.ObjectInfo)
+	ret0, _ := ret[0].(*types4.ObjectInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -317,11 +318,11 @@ func (mr *MockConsensusMockRecorder) QueryObjectInfo(ctx, bucket, object any) *g
 }
 
 // QueryObjectInfoAndGVG mocks base method.
-func (m *MockConsensus) QueryObjectInfoAndGVG(ctx context.Context, bucket, object string) (*types3.ObjectInfo, *types4.GlobalVirtualGroup, error) {
+func (m *MockConsensus) QueryObjectInfoAndGVG(ctx context.Context, bucket, object string) (*types4.ObjectInfo, *types5.GlobalVirtualGroup, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryObjectInfoAndGVG", ctx, bucket, object)
-	ret0, _ := ret[0].(*types3.ObjectInfo)
-	ret1, _ := ret[1].(*types4.GlobalVirtualGroup)
+	ret0, _ := ret[0].(*types4.ObjectInfo)
+	ret1, _ := ret[1].(*types5.GlobalVirtualGroup)
 	ret2, _ := ret[2].(error)
 	return ret0, ret1, ret2
 }
@@ -333,10 +334,10 @@ func (mr *MockConsensusMockRecorder) QueryObjectInfoAndGVG(ctx, bucket, object a
 }
 
 // QueryObjectInfoByID mocks base method.
-func (m *MockConsensus) QueryObjectInfoByID(ctx context.Context, objectID string) (*types3.ObjectInfo, error) {
+func (m *MockConsensus) QueryObjectInfoByID(ctx context.Context, objectID string) (*types4.ObjectInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryObjectInfoByID", ctx, objectID)
-	ret0, _ := ret[0].(*types3.ObjectInfo)
+	ret0, _ := ret[0].(*types4.ObjectInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -362,11 +363,26 @@ func (mr *MockConsensusMockRecorder) QueryPaymentStreamRecord(ctx, account any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryPaymentStreamRecord", reflect.TypeOf((*MockConsensus)(nil).QueryPaymentStreamRecord), ctx, account)
 }
 
+// QueryPolicyByID mocks base method.
+func (m *MockConsensus) QueryPolicyByID(ctx context.Context, policyID string) (*types2.Policy, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QueryPolicyByID", ctx, policyID)
+	ret0, _ := ret[0].(*types2.Policy)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QueryPolicyByID indicates an expected call of QueryPolicyByID.
+func (mr *MockConsensusMockRecorder) QueryPolicyByID(ctx, policyID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryPolicyByID", reflect.TypeOf((*MockConsensus)(nil).QueryPolicyByID), ctx, policyID)
+}
+
 // QuerySP mocks base method.
-func (m *MockConsensus) QuerySP(arg0 context.Context, arg1 string) (*types2.StorageProvider, error) {
+func (m *MockConsensus) QuerySP(arg0 context.Context, arg1 string) (*types3.StorageProvider, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QuerySP", arg0, arg1)
-	ret0, _ := ret[0].(*types2.StorageProvider)
+	ret0, _ := ret[0].(*types3.StorageProvider)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -378,10 +394,10 @@ func (mr *MockConsensusMockRecorder) QuerySP(arg0, arg1 any) *gomock.Call {
 }
 
 // QuerySPByID mocks base method.
-func (m *MockConsensus) QuerySPByID(arg0 context.Context, arg1 uint32) (*types2.StorageProvider, error) {
+func (m *MockConsensus) QuerySPByID(arg0 context.Context, arg1 uint32) (*types3.StorageProvider, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QuerySPByID", arg0, arg1)
-	ret0, _ := ret[0].(*types2.StorageProvider)
+	ret0, _ := ret[0].(*types3.StorageProvider)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -408,10 +424,10 @@ func (mr *MockConsensusMockRecorder) QuerySPFreeQuota(arg0, arg1 any) *gomock.Ca
 }
 
 // QuerySPPrice mocks base method.
-func (m *MockConsensus) QuerySPPrice(ctx context.Context, operatorAddress string) (types2.SpStoragePrice, error) {
+func (m *MockConsensus) QuerySPPrice(ctx context.Context, operatorAddress string) (types3.SpStoragePrice, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QuerySPPrice", ctx, operatorAddress)
-	ret0, _ := ret[0].(types2.SpStoragePrice)
+	ret0, _ := ret[0].(types3.SpStoragePrice)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -423,10 +439,10 @@ func (mr *MockConsensusMockRecorder) QuerySPPrice(ctx, operatorAddress any) *gom
 }
 
 // QueryShadowObjectInfo mocks base method.
-func (m *MockConsensus) QueryShadowObjectInfo(ctx context.Context, bucket, object string) (*types3.ShadowObjectInfo, error) {
+func (m *MockConsensus) QueryShadowObjectInfo(ctx context.Context, bucket, object string) (*types4.ShadowObjectInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryShadowObjectInfo", ctx, bucket, object)
-	ret0, _ := ret[0].(*types3.ShadowObjectInfo)
+	ret0, _ := ret[0].(*types4.ShadowObjectInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -438,10 +454,10 @@ func (mr *MockConsensusMockRecorder) QueryShadowObjectInfo(ctx, bucket, object a
 }
 
 // QueryStorageParams mocks base method.
-func (m *MockConsensus) QueryStorageParams(ctx context.Context) (*types3.Params, error) {
+func (m *MockConsensus) QueryStorageParams(ctx context.Context) (*types4.Params, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryStorageParams", ctx)
-	ret0, _ := ret[0].(*types3.Params)
+	ret0, _ := ret[0].(*types4.Params)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -453,10 +469,10 @@ func (mr *MockConsensusMockRecorder) QueryStorageParams(ctx any) *gomock.Call {
 }
 
 // QueryStorageParamsByTimestamp mocks base method.
-func (m *MockConsensus) QueryStorageParamsByTimestamp(ctx context.Context, timestamp int64) (*types3.Params, error) {
+func (m *MockConsensus) QueryStorageParamsByTimestamp(ctx context.Context, timestamp int64) (*types4.Params, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryStorageParamsByTimestamp", ctx, timestamp)
-	ret0, _ := ret[0].(*types3.Params)
+	ret0, _ := ret[0].(*types4.Params)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -468,10 +484,10 @@ func (mr *MockConsensusMockRecorder) QueryStorageParamsByTimestamp(ctx, timestam
 }
 
 // QuerySwapInInfo mocks base method.
-func (m *MockConsensus) QuerySwapInInfo(ctx context.Context, familyID, gvgID uint32) (*types4.SwapInInfo, error) {
+func (m *MockConsensus) QuerySwapInInfo(ctx context.Context, familyID, gvgID uint32) (*types5.SwapInInfo, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QuerySwapInInfo", ctx, familyID, gvgID)
-	ret0, _ := ret[0].(*types4.SwapInInfo)
+	ret0, _ := ret[0].(*types5.SwapInInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -483,10 +499,10 @@ func (mr *MockConsensusMockRecorder) QuerySwapInInfo(ctx, familyID, gvgID any) *
 }
 
 // QueryVirtualGroupFamily mocks base method.
-func (m *MockConsensus) QueryVirtualGroupFamily(ctx context.Context, vgfID uint32) (*types4.GlobalVirtualGroupFamily, error) {
+func (m *MockConsensus) QueryVirtualGroupFamily(ctx context.Context, vgfID uint32) (*types5.GlobalVirtualGroupFamily, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryVirtualGroupFamily", ctx, vgfID)
-	ret0, _ := ret[0].(*types4.GlobalVirtualGroupFamily)
+	ret0, _ := ret[0].(*types5.GlobalVirtualGroupFamily)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -498,10 +514,10 @@ func (mr *MockConsensusMockRecorder) QueryVirtualGroupFamily(ctx, vgfID any) *go
 }
 
 // QueryVirtualGroupParams mocks base method.
-func (m *MockConsensus) QueryVirtualGroupParams(ctx context.Context) (*types4.Params, error) {
+func (m *MockConsensus) QueryVirtualGroupParams(ctx context.Context) (*types5.Params, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueryVirtualGroupParams", ctx)
-	ret0, _ := ret[0].(*types4.Params)
+	ret0, _ := ret[0].(*types5.Params)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

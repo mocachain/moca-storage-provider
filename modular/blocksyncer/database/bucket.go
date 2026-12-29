@@ -40,14 +40,6 @@ func (db *DB) UpdateBucketByNameToSQL(ctx context.Context, bucket *models.Bucket
 	return stat.SQL.String(), stat.Vars
 }
 
-func (db *DB) UpdateBucketOffChainStatus(ctx context.Context, bucket *models.Bucket) (string, []interface{}) {
-	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table((&models.Bucket{}).TableName()).
-		Where("bucket_name = ?", bucket.BucketName).
-		Select("off_chain_status", "update_at", "update_tx_hash", "update_time").
-		Updates(bucket).Statement
-	return stat.SQL.String(), stat.Vars
-}
-
 func (db *DB) UpdateBucketOffChainStatusBit(ctx context.Context, bucketName string, status int, enabled bool, updateAt int64, txHash common.Hash, updateTime int64) (string, []interface{}) {
 	expression := "off_chain_status & ?"
 	value := ^status
@@ -72,38 +64,6 @@ func (db *DB) BatchUpdateBucketSize(ctx context.Context, buckets []*models.Bucke
 		Columns:   []clause.Column{{Name: "bucket_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"storage_size", "charge_size"}),
 	}).Create(buckets).Error
-}
-
-func (db *DB) BatchDeletePrefixTreeNodeByBucketAndPathAndFullName(ctx context.Context, prefixTree []*bsdb.SlashPrefixTreeNode) error {
-	shardTableName := bsdb.GetPrefixesTableName(prefixTree[0].BucketName)
-	tx := db.Db.Table(shardTableName)
-	stmt := tx.Where("bucket_name = ? AND path_name = ? and full_name = ?",
-		prefixTree[0].BucketName,
-		prefixTree[0].PathName,
-		prefixTree[0].FullName)
-
-	for _, object := range prefixTree[1:] {
-		stmt = stmt.Or("bucket_name = ? AND path_name = ? and full_name = ?",
-			object.BucketName,
-			object.PathName,
-			object.FullName)
-	}
-
-	return stmt.Unscoped().Delete(&bsdb.SlashPrefixTreeNode{}).Error
-}
-
-func (db *DB) BatchDeletePrefixTreeNodeByID(ctx context.Context, prefixTree []*bsdb.SlashPrefixTreeNode) error {
-	shardTableName := bsdb.GetPrefixesTableName(prefixTree[0].BucketName)
-	tx := db.Db.Table(shardTableName)
-	stmt := tx.Where("id = ?",
-		prefixTree[0].ID)
-
-	for _, object := range prefixTree[1:] {
-		stmt = stmt.Or("id = ?",
-			object.ID)
-	}
-
-	return stmt.Unscoped().Delete(&bsdb.SlashPrefixTreeNode{}).Error
 }
 
 func (db *DB) GetDataMigrationRecord(ctx context.Context, processKey string) (*bsdb.DataMigrationRecord, error) {
@@ -139,18 +99,4 @@ func (db *DB) UpdateChargeSizeToSQL(ctx context.Context, objectID common.Hash, b
 	vars := []interface{}{objectID, objectID, bucketName}
 	finalSql := fmt.Sprintf(sql, operation, tableName, tableName)
 	return finalSql, vars
-}
-
-// GetBucketByBucketName get bucket by bucket name
-func (db *DB) GetBucketByBucketName(ctx context.Context, bucketName string) (*models.Bucket, error) {
-	var (
-		bucket *models.Bucket
-		err    error
-	)
-	err = db.Db.WithContext(ctx).Table((&models.Bucket{}).TableName()).
-		Where("bucket_name = ? AND removed = ?", bucketName, false).Take(&bucket).Error
-	if err != nil {
-		return nil, err
-	}
-	return bucket, nil
 }

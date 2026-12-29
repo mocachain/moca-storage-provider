@@ -2,9 +2,11 @@ package database
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/models"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -19,42 +21,26 @@ func (db *DB) UpdateObject(ctx context.Context, object *models.Object) error {
 	return nil
 }
 
-func (db *DB) GetObject(ctx context.Context, objectId common.Hash) (*models.Object, error) {
-	var object models.Object
-	bucketName, err := db.GetBucketNameByObjectID(objectId)
-	if err != nil {
-		return nil, err
-	}
-
-	err = db.Db.WithContext(ctx).Table(bsdb.GetObjectsTableName(bucketName)).Where(
-		"object_id = ? AND removed IS NOT TRUE", objectId).Find(&object).Error
-	if err != nil {
-		return nil, err
-	}
-	return &object, nil
-}
-
-// GetBucketNameByObjectID get bucket name info by an object id
-func (b *DB) GetBucketNameByObjectID(objectID common.Hash) (string, error) {
-	var (
-		objectIdMap *bsdb.ObjectIDMap
-		err         error
-	)
-
-	err = b.Db.Table((&bsdb.ObjectIDMap{}).TableName()).
-		Select("*").
-		Where("object_id = ?", objectID).
-		Take(&objectIdMap).Error
-
-	return objectIdMap.BucketName, err
-}
-
 func (db *DB) SaveObjectToSQL(ctx context.Context, object *models.Object) (string, []interface{}) {
 	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(bsdb.GetObjectsTableName(object.BucketName)).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "object_id"}},
 		UpdateAll: true,
 	}).Create(object).Statement
 	return stat.SQL.String(), stat.Vars
+}
+
+// CompleteCopiedObjectToSQL fills in what a copy takes from its source and from its bucket. An empty
+// object needs no seal, so it is charged from here on.
+func (db *DB) CompleteCopiedObjectToSQL(ctx context.Context, object *models.Object, srcBucketName string, srcObjectID common.Hash) (string, []interface{}) {
+	sql := `UPDATE %s AS copy JOIN %s AS source ON source.object_id = ? JOIN buckets AS bucket ON bucket.bucket_name = copy.bucket_name SET
+		copy.payload_size = source.payload_size, copy.content_type = source.content_type, copy.checksums = source.checksums,
+		copy.redundancy_type = source.redundancy_type, copy.source_type = source.source_type,
+		copy.bucket_id = bucket.bucket_id, copy.owner = bucket.owner,
+		copy.status = IF(source.payload_size = 0, ?, copy.status),
+		bucket.charge_size = bucket.charge_size + IF(source.payload_size = 0, 128000, 0)
+		WHERE copy.object_id = ?`
+	vars := []interface{}{srcObjectID, storagetypes.OBJECT_STATUS_SEALED.String(), object.ObjectID}
+	return fmt.Sprintf(sql, bsdb.GetObjectsTableName(object.BucketName), bsdb.GetObjectsTableName(srcBucketName)), vars
 }
 
 func (db *DB) UpdateObjectToSQL(ctx context.Context, object *models.Object) (string, []interface{}) {

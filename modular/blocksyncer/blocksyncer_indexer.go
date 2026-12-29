@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"gorm.io/gorm"
 
 	localDB "github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
+	registrar "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 )
@@ -54,10 +57,6 @@ type Impl struct {
 	ServiceName string
 }
 
-type ctxClearer interface {
-	ClearCtx()
-}
-
 func (i *Impl) ExportEpoch(block *coretypes.ResultBlock) error {
 	return nil
 }
@@ -73,18 +72,16 @@ func (i *Impl) ExportBlock(block *coretypes.ResultBlock, events *coretypes.Resul
 }
 
 // ExtractEvent accepts the transaction and handles events contained inside the transaction.
-func (i *Impl) ExtractEvent(ctx context.Context, block *coretypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
-	allSQL := make(map[string][]interface{})
+func (i *Impl) ExtractEvent(ctx context.Context, block *coretypes.ResultBlock, txHash common.Hash, event sdk.Event) (localDB.SQLStatements, error) {
+	var allSQL localDB.SQLStatements
 	for _, module := range i.Modules {
-		if eventModule, ok := module.(modules.EventModule); ok {
+		if eventModule, ok := module.(registrar.EventModule); ok {
 			sqls, err := eventModule.ExtractEventStatements(ctx, block, txHash, event)
 			if err != nil {
 				log.Errorw("failed to handle event", "module", module.Name(), "event", event, "error", err)
 				return nil, err
 			}
-			for k, v := range sqls {
-				allSQL[k] = v
-			}
+			allSQL = append(allSQL, sqls...)
 		}
 	}
 	return allSQL, nil
@@ -151,39 +148,24 @@ func (i *Impl) Process(height uint64) error {
 
 	finalizeBlockEvents := events.FinalizeBlockEvents
 	txCount := len(txs)
-	allSQL := make([]map[string][]interface{}, 0)
 
-	// Global context added in the module to store event information for each block height.
-	// Example: Prefix tree module stores the count of folders and object creation status within the same block height.
-	// Context information is managed using Set(), Get(), and Clear() functions.
-	// This addition introduces a new process to the procedure and enables event handlers within the same block height to communicate with each other.
 	ctx := context.Background()
 	// 1. handle events in txs
-	sqls, err := i.ExportEventsInTxs(ctx, block, txs, txHash)
+	allSQL, err := i.ExportEventsInTxs(ctx, block, txs, txHash)
 	if err != nil {
 		log.Errorf("failed to export events in txs: %s", err)
 		return err
 	}
-	if len(sqls) > 0 {
-		allSQL = append(allSQL, sqls...)
-	}
 
 	// 2. handle events in Block
-	if len(finalizeBlockEvents) > 0 {
-		sqls, err = i.ExportEventsWithoutTx(ctx, block, finalizeBlockEvents)
-		if err != nil {
-			log.Errorf("failed to export events without tx: %s", err)
-			return err
-		}
-		if len(sqls) > 0 {
-			allSQL = append(allSQL, sqls...)
-		}
+	sqls, err := i.ExportEventsWithoutTx(ctx, block, finalizeBlockEvents)
+	if err != nil {
+		log.Errorf("failed to export events without tx: %s", err)
+		return err
 	}
+	allSQL = append(allSQL, sqls...)
 
-	sql, val := i.SaveEpoch(block)
-	allSQL = append(allSQL, map[string][]interface{}{
-		sql: val,
-	})
+	allSQL.Add(i.SaveEpoch(block))
 
 	sqlCount := len(allSQL)
 	log.Infof("height :%d tx count:%d sql count:%d", height, txCount, sqlCount)
@@ -191,7 +173,7 @@ func (i *Impl) Process(height uint64) error {
 
 	dbStartTime := time.Now()
 	tx := i.DB.Begin(context.TODO())
-	for _, statements := range chunkSQL(allSQL, int(i.CommitNumber)) {
+	for statements := range slices.Chunk(allSQL, int(i.CommitNumber)) {
 		finalSQL, finalVal := flattenSQL(statements)
 		if txErr := tx.Db.Session(&gorm.Session{DryRun: false}).Exec(finalSQL, finalVal...).Error; txErr != nil {
 			log.Errorw("failed to exec sql", "error", txErr)
@@ -222,38 +204,17 @@ func (i *Impl) Process(height uint64) error {
 		txHashMap.Delete(heightKey)
 	}
 
-	// after each block height ends, clear the corresponding key value in ctx
-	for _, module := range i.Modules {
-		if eventModule, ok := module.(ctxClearer); ok {
-			eventModule.ClearCtx()
-		}
-	}
-
 	return nil
 }
 
-func flattenSQL(allSQL []map[string][]interface{}) (string, []interface{}) {
-	finalSQL := ""
+func flattenSQL(statements localDB.SQLStatements) (string, []interface{}) {
+	var finalSQL strings.Builder
 	finalVal := make([]interface{}, 0)
-	for _, statements := range allSQL {
-		for statement, values := range statements {
-			finalSQL += fmt.Sprintf("%s;   ", statement)
-			finalVal = append(finalVal, values...)
-		}
+	for _, statement := range statements {
+		finalSQL.WriteString(statement.SQL + ";   ")
+		finalVal = append(finalVal, statement.Vars...)
 	}
-	return finalSQL, finalVal
-}
-
-func chunkSQL(allSQL []map[string][]interface{}, chunkSize int) [][]map[string][]interface{} {
-	chunks := make([][]map[string][]interface{}, 0, (len(allSQL)+chunkSize-1)/chunkSize)
-	for start := 0; start < len(allSQL); start += chunkSize {
-		end := start + chunkSize
-		if end > len(allSQL) {
-			end = len(allSQL)
-		}
-		chunks = append(chunks, allSQL[start:end])
-	}
-	return chunks
+	return finalSQL.String(), finalVal
 }
 
 // SaveEpoch accept a block result data and persist basic info into db to record current sync progress
@@ -305,8 +266,8 @@ type TxHashEvent struct {
 }
 
 // ExportEventsInTxs accepts a slice of events in tx in order to save in database.
-func (i *Impl) ExportEventsInTxs(ctx context.Context, block *coretypes.ResultBlock, txs map[common.Hash][]abci.Event, txHash tmtypes.Txs) ([]map[string][]interface{}, error) {
-	allSQL := make([]map[string][]interface{}, 0)
+func (i *Impl) ExportEventsInTxs(ctx context.Context, block *coretypes.ResultBlock, txs map[common.Hash][]abci.Event, txHash tmtypes.Txs) (localDB.SQLStatements, error) {
+	var allSQL localDB.SQLStatements
 	for _, t := range txHash {
 		k := common.BytesToHash(t.Hash())
 		v, ok := txs[k]
@@ -319,9 +280,7 @@ func (i *Impl) ExportEventsInTxs(ctx context.Context, block *coretypes.ResultBlo
 			if err != nil {
 				return nil, err
 			}
-			if len(sqls) != 0 {
-				allSQL = append(allSQL, sqls)
-			}
+			allSQL = append(allSQL, sqls...)
 		}
 	}
 	return allSQL, nil
@@ -329,17 +288,15 @@ func (i *Impl) ExportEventsInTxs(ctx context.Context, block *coretypes.ResultBlo
 
 // ExportEventsWithoutTx accepts a slice of events not in tx in order to save in database.
 // events here don't have txHash
-func (i *Impl) ExportEventsWithoutTx(ctx context.Context, block *coretypes.ResultBlock, events []abci.Event) ([]map[string][]interface{}, error) {
+func (i *Impl) ExportEventsWithoutTx(ctx context.Context, block *coretypes.ResultBlock, events []abci.Event) (localDB.SQLStatements, error) {
 	// call the event handlers
-	allSQL := make([]map[string][]interface{}, 0)
+	var allSQL localDB.SQLStatements
 	for _, event := range events {
 		sqls, err := i.ExtractEvent(ctx, block, common.Hash{}, sdk.Event(event))
 		if err != nil {
 			return nil, err
 		}
-		if len(sqls) != 0 {
-			allSQL = append(allSQL, sqls)
-		}
+		allSQL = append(allSQL, sqls...)
 	}
 	return allSQL, nil
 }

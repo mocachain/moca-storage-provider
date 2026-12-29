@@ -2,6 +2,7 @@ package permission
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	tmtypes "github.com/cometbft/cometbft/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	junodatabase "github.com/forbole/juno/v4/database"
 	junomysql "github.com/forbole/juno/v4/database/mysql"
 	"github.com/stretchr/testify/require"
@@ -39,8 +41,36 @@ func TestPolicyExpirationAtEpochIsStoredAsPast(t *testing.T) {
 		Statements:     []*permissiontypes.Statement{{ExpirationTime: &epoch}},
 	})
 	require.NoError(t, err)
-	require.Len(t, statements, 2)
-	for sql, values := range statements {
-		require.Contains(t, values, int64(1), sql)
+	require.Len(t, statements, 3)
+	require.Contains(t, statements[1].SQL, "DELETE FROM `statements`")
+	for _, insert := range []database.SQLStatement{statements[0], statements[2]} {
+		require.Contains(t, insert.Vars, int64(1), insert.SQL)
+	}
+}
+
+func TestPrincipalTextHasOneForm(t *testing.T) {
+	const address = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+	bech32, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), sdk.MustAccAddressFromHex(address))
+	require.NoError(t, err)
+	account, group := permissiontypes.PRINCIPAL_TYPE_GNFD_ACCOUNT, permissiontypes.PRINCIPAL_TYPE_GNFD_GROUP
+	for _, tc := range []struct {
+		principalType permissiontypes.PrincipalType
+		typed, stored string
+	}{
+		{account, address, address},
+		{account, strings.ToLower(address), address},
+		{account, strings.ToLower(address[2:]), address},
+		{account, bech32, address},
+		{group, "31", "31"},
+		{group, "037", "31"}, // octal
+		{group, "0x001f", "31"},
+	} {
+		text, err := principalText(&permissiontypes.Principal{Type: tc.principalType, Value: tc.typed})
+		require.NoError(t, err, tc.typed)
+		require.Equal(t, tc.stored, text, tc.typed)
+	}
+	for _, principalType := range []permissiontypes.PrincipalType{account, group} {
+		_, err := principalText(&permissiontypes.Principal{Type: principalType, Value: "grn:g::group"})
+		require.Error(t, err)
 	}
 }

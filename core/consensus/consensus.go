@@ -8,6 +8,7 @@ import (
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 
 	paymenttypes "github.com/mocachain/moca/v2/x/payment/types"
+	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -69,6 +70,8 @@ type Consensus interface {
 	QueryObjectInfoAndGVG(ctx context.Context, bucket, object string) (*storagetypes.ObjectInfo, *virtualgrouptypes.GlobalVirtualGroup, error)
 	// QueryObjectInfoByID returns the object info by object ID.
 	QueryObjectInfoByID(ctx context.Context, objectID string) (*storagetypes.ObjectInfo, error)
+	// QueryPolicyByID returns the policy by policy ID.
+	QueryPolicyByID(ctx context.Context, policyID string) (*permissiontypes.Policy, error)
 	// QueryBucketInfoAndObjectInfo returns the bucket and object info by bucket and object name.
 	QueryBucketInfoAndObjectInfo(ctx context.Context, bucket, object string) (*storagetypes.BucketInfo, *storagetypes.ObjectInfo, error)
 	// QueryPaymentStreamRecord returns the account payment status.
@@ -167,6 +170,9 @@ func (*NullConsensus) QueryObjectInfoAndGVG(context.Context, string, string) (*s
 	return nil, nil, nil
 }
 func (*NullConsensus) QueryObjectInfoByID(context.Context, string) (*storagetypes.ObjectInfo, error) {
+	return nil, nil
+}
+func (*NullConsensus) QueryPolicyByID(context.Context, string) (*permissiontypes.Policy, error) {
 	return nil, nil
 }
 func (*NullConsensus) QueryBucketInfoAndObjectInfo(context.Context, string, string) (*storagetypes.BucketInfo, *storagetypes.ObjectInfo, error) {

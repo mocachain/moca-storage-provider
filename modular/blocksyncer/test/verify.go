@@ -707,7 +707,7 @@ func verify35(t *testing.T, db *gorm.DB) error {
 		eq("bucket_name", o.BucketName, "cxz"),
 		eq("object_name", o.ObjectName, "full-node-acc00000012ssss01-b0/"),
 		eq("operator", o.Operator, common.HexToAddress("0xC4a7F70B823D35c52bB89205475868E767e64bA0")),
-		eq("owner", o.Owner, common.HexToAddress("0xC56259Acb9c37F96a4476875d486D478a32Dbc26")),
+		eq("owner", o.Owner, common.HexToAddress("0x869c40d496a79634BEf43af8EEb817F2b8A1CB2c")),
 		eq("payload_size", o.PayloadSize, 1024),
 		eq("status", o.Status, "OBJECT_STATUS_CREATED"),
 	)

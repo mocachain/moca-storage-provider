@@ -13,6 +13,8 @@ import (
 
 	"github.com/forbole/juno/v4/common"
 	"github.com/forbole/juno/v4/models"
+
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 )
 
 var (
@@ -39,7 +41,7 @@ var VirtualGroupEvents = map[string]bool{
 	EventUpdateGlobalVirtualGroupFamily: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !VirtualGroupEvents[event.Type] {
 		return nil, nil
 	}
@@ -118,11 +120,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleCreateLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createLocalVirtualGroup *vgtypes.EventCreateLocalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleCreateLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createLocalVirtualGroup *vgtypes.EventCreateLocalVirtualGroup) database.SQLStatements {
 	lvgGroup := &models.LocalVirtualGroup{
 		LocalVirtualGroupId:  createLocalVirtualGroup.Id,
 		GlobalVirtualGroupId: createLocalVirtualGroup.GlobalVirtualGroupId,
@@ -138,13 +136,10 @@ func (m *Module) handleCreateLocalVirtualGroup(ctx context.Context, block *tmcty
 		Removed:      false,
 	}
 
-	k, v := m.db.SaveLVGToSQL(ctx, lvgGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveLVGToSQL(ctx, lvgGroup))
 }
 
-func (m *Module) handleUpdateLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateLocalVirtualGroup *vgtypes.EventUpdateLocalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleUpdateLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateLocalVirtualGroup *vgtypes.EventUpdateLocalVirtualGroup) database.SQLStatements {
 	lvgGroup := &models.LocalVirtualGroup{
 		LocalVirtualGroupId:  updateLocalVirtualGroup.Id,
 		BucketID:             common.BigToHash(updateLocalVirtualGroup.BucketId.BigInt()),
@@ -156,13 +151,10 @@ func (m *Module) handleUpdateLocalVirtualGroup(ctx context.Context, block *tmcty
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateLVGToSQL(ctx, lvgGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateLVGToSQL(ctx, lvgGroup))
 }
 
-func (m *Module) handleCreateGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createGlobalVirtualGroup *vgtypes.EventCreateGlobalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleCreateGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createGlobalVirtualGroup *vgtypes.EventCreateGlobalVirtualGroup) database.SQLStatements {
 
 	//spIdArray := pq.StringArray{}
 	//for _, val := range createGlobalVirtualGroup.SecondarySpIds {
@@ -187,13 +179,10 @@ func (m *Module) handleCreateGlobalVirtualGroup(ctx context.Context, block *tmct
 		Removed:      false,
 	}
 
-	k, v := m.db.SaveGVGToSQL(ctx, gvgGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveGVGToSQL(ctx, gvgGroup))
 }
 
-func (m *Module) handleDeleteGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteGlobalVirtualGroup *vgtypes.EventDeleteGlobalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleDeleteGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteGlobalVirtualGroup *vgtypes.EventDeleteGlobalVirtualGroup) database.SQLStatements {
 	gvgGroup := &models.GlobalVirtualGroup{
 		GlobalVirtualGroupId: deleteGlobalVirtualGroup.Id,
 
@@ -203,13 +192,10 @@ func (m *Module) handleDeleteGlobalVirtualGroup(ctx context.Context, block *tmct
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.DeleteGVGToSQL(ctx, gvgGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.DeleteGVGToSQL(ctx, gvgGroup))
 }
 
-func (m *Module) handleUpdateGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGlobalVirtualGroup *vgtypes.EventUpdateGlobalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleUpdateGlobalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGlobalVirtualGroup *vgtypes.EventUpdateGlobalVirtualGroup) database.SQLStatements {
 	gvgGroup := &models.GlobalVirtualGroup{
 		GlobalVirtualGroupId: updateGlobalVirtualGroup.Id,
 		StoredSize:           updateGlobalVirtualGroup.StoreSize,
@@ -222,13 +208,10 @@ func (m *Module) handleUpdateGlobalVirtualGroup(ctx context.Context, block *tmct
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateGVGToSQL(ctx, gvgGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateGVGToSQL(ctx, gvgGroup))
 }
 
-func (m *Module) handleCreateGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createGlobalVirtualGroupFamily *vgtypes.EventCreateGlobalVirtualGroupFamily) map[string][]interface{} {
+func (m *Module) handleCreateGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createGlobalVirtualGroupFamily *vgtypes.EventCreateGlobalVirtualGroupFamily) database.SQLStatements {
 	vgfGroup := &models.GlobalVirtualGroupFamily{
 		GlobalVirtualGroupFamilyId: createGlobalVirtualGroupFamily.Id,
 		PrimarySpId:                createGlobalVirtualGroupFamily.PrimarySpId,
@@ -244,13 +227,10 @@ func (m *Module) handleCreateGlobalVirtualGroupFamily(ctx context.Context, block
 		Removed:      false,
 	}
 
-	k, v := m.db.SaveVGFToSQL(ctx, vgfGroup)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveVGFToSQL(ctx, vgfGroup))
 }
 
-func (m *Module) handleDeleteLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteLocalVirtualGroup *vgtypes.EventDeleteLocalVirtualGroup) map[string][]interface{} {
+func (m *Module) handleDeleteLocalVirtualGroup(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteLocalVirtualGroup *vgtypes.EventDeleteLocalVirtualGroup) database.SQLStatements {
 	data := &models.LocalVirtualGroup{
 		LocalVirtualGroupId: deleteLocalVirtualGroup.Id,
 		BucketID:            common.BigToHash(deleteLocalVirtualGroup.BucketId.BigInt()),
@@ -261,13 +241,10 @@ func (m *Module) handleDeleteLocalVirtualGroup(ctx context.Context, block *tmcty
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.DeleteLVGToSQL(ctx, data)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.DeleteLVGToSQL(ctx, data))
 }
 
-func (m *Module) handleDeleteGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteGlobalVirtualGroupFamily *vgtypes.EventDeleteGlobalVirtualGroupFamily) map[string][]interface{} {
+func (m *Module) handleDeleteGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteGlobalVirtualGroupFamily *vgtypes.EventDeleteGlobalVirtualGroupFamily) database.SQLStatements {
 	data := &models.GlobalVirtualGroupFamily{
 		GlobalVirtualGroupFamilyId: deleteGlobalVirtualGroupFamily.Id,
 
@@ -276,13 +253,10 @@ func (m *Module) handleDeleteGlobalVirtualGroupFamily(ctx context.Context, block
 		UpdateTxHash: txHash,
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
-	k, v := m.db.UpdateVGFToSQL(ctx, data)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateVGFToSQL(ctx, data))
 }
 
-func (m *Module) handleUpdateGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGlobalVirtualGroupFamily *vgtypes.EventUpdateGlobalVirtualGroupFamily) map[string][]interface{} {
+func (m *Module) handleUpdateGlobalVirtualGroupFamily(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateGlobalVirtualGroupFamily *vgtypes.EventUpdateGlobalVirtualGroupFamily) database.SQLStatements {
 	data := &models.GlobalVirtualGroupFamily{
 		GlobalVirtualGroupFamilyId: updateGlobalVirtualGroupFamily.Id,
 		PrimarySpId:                updateGlobalVirtualGroupFamily.PrimarySpId,
@@ -293,8 +267,5 @@ func (m *Module) handleUpdateGlobalVirtualGroupFamily(ctx context.Context, block
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateVGFToSQL(ctx, data)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateVGFToSQL(ctx, data))
 }

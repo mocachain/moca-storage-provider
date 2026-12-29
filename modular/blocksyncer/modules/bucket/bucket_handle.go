@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"gorm.io/gorm"
-
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmctypes "github.com/cometbft/cometbft/rpc/core/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -15,6 +13,7 @@ import (
 	"github.com/forbole/juno/v4/models"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	blockcommon "github.com/mocachain/moca-storage-provider/modular/blocksyncer/modules/common"
 )
 
@@ -56,22 +55,12 @@ const (
 	OffChainStatusSpAsDelegatedAgentDisabled // 1 << 1
 )
 
-// AddStatus updates the current status by adding the specified status to it.
-func AddStatus(currentStatus int, statusToAdd int) int {
-	return currentStatus | statusToAdd
-}
-
-// RemoveStatus removes the specified status from the current status.
-func RemoveStatus(currentStatus int, statusToRemove int) int {
-	return currentStatus &^ statusToRemove
-}
-
 // IsStatusSet checks if the specified status is set in the current status.
 func IsStatusSet(currentStatus int, statusToCheck int) bool {
 	return currentStatus&statusToCheck == statusToCheck
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !BucketEvents[event.Type] {
 		return nil, nil
 	}
@@ -165,11 +154,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleCreateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createBucket *storagetypes.EventCreateBucket) map[string][]interface{} {
+func (m *Module) handleCreateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, createBucket *storagetypes.EventCreateBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:                   common.BigToHash(createBucket.BucketId.BigInt()),
 		BucketName:                 createBucket.BucketName,
@@ -190,13 +175,10 @@ func (m *Module) handleCreateBucket(ctx context.Context, block *tmctypes.ResultB
 		UpdateTxHash: txHash,
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
-	k, v := m.db.SaveBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.SaveBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleDeleteBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteBucket *storagetypes.EventDeleteBucket) map[string][]interface{} {
+func (m *Module) handleDeleteBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, deleteBucket *storagetypes.EventDeleteBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:                   common.BigToHash(deleteBucket.BucketId.BigInt()),
 		BucketName:                 deleteBucket.BucketName,
@@ -209,13 +191,10 @@ func (m *Module) handleDeleteBucket(ctx context.Context, block *tmctypes.ResultB
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleDiscontinueBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, discontinueBucket *storagetypes.EventDiscontinueBucket) map[string][]interface{} {
+func (m *Module) handleDiscontinueBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, discontinueBucket *storagetypes.EventDiscontinueBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:     common.BigToHash(discontinueBucket.BucketId.BigInt()),
 		BucketName:   discontinueBucket.BucketName,
@@ -228,13 +207,10 @@ func (m *Module) handleDiscontinueBucket(ctx context.Context, block *tmctypes.Re
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleUpdateBucketInfo(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateBucket *storagetypes.EventUpdateBucketInfo) map[string][]interface{} {
+func (m *Module) handleUpdateBucketInfo(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateBucket *storagetypes.EventUpdateBucketInfo) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketName:                 updateBucket.BucketName,
 		BucketID:                   common.BigToHash(updateBucket.BucketId.BigInt()),
@@ -248,13 +224,10 @@ func (m *Module) handleUpdateBucketInfo(ctx context.Context, block *tmctypes.Res
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleEventMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventMigrationBucket) map[string][]interface{} {
+func (m *Module) handleEventMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, migrationBucket *storagetypes.EventMigrationBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:   common.BigToHash(migrationBucket.BucketId.BigInt()),
 		BucketName: migrationBucket.BucketName,
@@ -265,13 +238,10 @@ func (m *Module) handleEventMigrationBucket(ctx context.Context, block *tmctypes
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleEventCancelMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelMigrationBucket *storagetypes.EventCancelMigrationBucket) map[string][]interface{} {
+func (m *Module) handleEventCancelMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, cancelMigrationBucket *storagetypes.EventCancelMigrationBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:   common.BigToHash(cancelMigrationBucket.BucketId.BigInt()),
 		BucketName: cancelMigrationBucket.BucketName,
@@ -282,13 +252,10 @@ func (m *Module) handleEventCancelMigrationBucket(ctx context.Context, block *tm
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleEventRejectMigrateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, rejectMigrateBucket *storagetypes.EventRejectMigrateBucket) map[string][]interface{} {
+func (m *Module) handleEventRejectMigrateBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, rejectMigrateBucket *storagetypes.EventRejectMigrateBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:   common.BigToHash(rejectMigrateBucket.BucketId.BigInt()),
 		BucketName: rejectMigrateBucket.BucketName,
@@ -299,13 +266,10 @@ func (m *Module) handleEventRejectMigrateBucket(ctx context.Context, block *tmct
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeMigrationBucket *storagetypes.EventCompleteMigrationBucket) map[string][]interface{} {
+func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, completeMigrationBucket *storagetypes.EventCompleteMigrationBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketID:                   common.BigToHash(completeMigrationBucket.BucketId.BigInt()),
 		BucketName:                 completeMigrationBucket.BucketName,
@@ -317,30 +281,16 @@ func (m *Module) handleCompleteMigrationBucket(ctx context.Context, block *tmcty
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleToggleSPAsDelegatedAgent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, toggleSPAsDelegatedAgent *storagetypes.EventToggleSPAsDelegatedAgent) map[string][]interface{} {
-	_, err := m.db.GetBucketByBucketName(ctx, toggleSPAsDelegatedAgent.BucketName)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		log.Errorw("failed to get bucket for delegated-agent status update", "bucket_name", toggleSPAsDelegatedAgent.BucketName, "error", err)
-		return nil
-	}
-	k, v := m.db.UpdateBucketOffChainStatusBit(ctx, toggleSPAsDelegatedAgent.BucketName,
+func (m *Module) handleToggleSPAsDelegatedAgent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, toggleSPAsDelegatedAgent *storagetypes.EventToggleSPAsDelegatedAgent) database.SQLStatements {
+	return database.OneStatement(m.db.UpdateBucketOffChainStatusBit(ctx, toggleSPAsDelegatedAgent.BucketName,
 		int(OffChainStatusSpAsDelegatedAgentDisabled), toggleSPAsDelegatedAgent.SpAsDelegatedAgentDisabled,
-		block.Block.Height, txHash, block.Block.Time.UTC().Unix())
-	return map[string][]interface{}{
-		k: v,
-	}
+		block.Block.Height, txHash, block.Block.Time.UTC().Unix()))
 }
 
-func (m *Module) handleMirrorBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorBucket *storagetypes.EventMirrorBucket) map[string][]interface{} {
+func (m *Module) handleMirrorBucket(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorBucket *storagetypes.EventMirrorBucket) database.SQLStatements {
 	bucket := &models.Bucket{
 		BucketName:   mirrorBucket.BucketName,
 		BucketID:     common.BigToHash(mirrorBucket.BucketId.BigInt()),
@@ -350,13 +300,10 @@ func (m *Module) handleMirrorBucket(ctx context.Context, block *tmctypes.ResultB
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }
 
-func (m *Module) handleMirrorBucketResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorBucketResult *storagetypes.EventMirrorBucketResult) map[string][]interface{} {
+func (m *Module) handleMirrorBucketResult(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorBucketResult *storagetypes.EventMirrorBucketResult) database.SQLStatements {
 	sourceType := storagetypes.SOURCE_TYPE_ORIGIN.String()
 	if mirrorBucketResult.Status == 0 {
 		if mapped, ok := blockcommon.MapDestChainIDToSourceType(mirrorBucketResult.DestChainId); ok {
@@ -373,8 +320,5 @@ func (m *Module) handleMirrorBucketResult(ctx context.Context, block *tmctypes.R
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
-	k, v := m.db.UpdateBucketToSQL(ctx, bucket)
-	return map[string][]interface{}{
-		k: v,
-	}
+	return database.OneStatement(m.db.UpdateBucketToSQL(ctx, bucket))
 }

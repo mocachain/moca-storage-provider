@@ -12,6 +12,7 @@ import (
 	"github.com/forbole/juno/v4/log"
 	"github.com/forbole/juno/v4/models"
 
+	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/database"
 	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/util"
 	"github.com/mocachain/moca/v2/types"
 	"github.com/mocachain/moca/v2/types/resource"
@@ -24,7 +25,7 @@ var GeneralEvents = map[string]bool{
 	EventSetTag: true,
 }
 
-func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (map[string][]interface{}, error) {
+func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !GeneralEvents[event.Type] {
 		return nil, nil
 	}
@@ -54,12 +55,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 	return nil, nil
 }
 
-func (m *Module) HandleEvent(ctx context.Context, block *tmctypes.ResultBlock, _ common.Hash, event sdk.Event) error {
-	return nil
-}
-
-func (m *Module) handleSetTag(ctx context.Context, block *tmctypes.ResultBlock, grn types.GRN, tags *storagetypes.ResourceTags) map[string][]interface{} {
-	res := make(map[string][]interface{})
+func (m *Module) handleSetTag(ctx context.Context, block *tmctypes.ResultBlock, grn types.GRN, tags *storagetypes.ResourceTags) database.SQLStatements {
 	switch grn.ResourceType() {
 	case resource.RESOURCE_TYPE_BUCKET:
 		bucketName, _ := grn.GetBucketName() // err will never happen here
@@ -70,9 +66,7 @@ func (m *Module) handleSetTag(ctx context.Context, block *tmctypes.ResultBlock, 
 			UpdateTime: block.Block.Time.UTC().Unix(),
 		}
 
-		k, v := m.db.UpdateBucketByNameToSQL(ctx, bucket)
-		res[k] = v
-		return res
+		return database.OneStatement(m.db.UpdateBucketByNameToSQL(ctx, bucket))
 	case resource.RESOURCE_TYPE_OBJECT:
 		bucketName, objectName, _ := grn.GetBucketAndObjectName() // err will never happen here
 		object := &models.Object{
@@ -83,9 +77,7 @@ func (m *Module) handleSetTag(ctx context.Context, block *tmctypes.ResultBlock, 
 			Tags:       util.GetTagJson(tags),
 		}
 
-		k, v := m.db.UpdateObjectByBucketNameAndObjectNameToSQL(ctx, object)
-		res[k] = v
-		return res
+		return database.OneStatement(m.db.UpdateObjectByBucketNameAndObjectNameToSQL(ctx, object))
 	case resource.RESOURCE_TYPE_GROUP:
 		groupOwner, groupName, _ := grn.GetGroupOwnerAndAccount() // err will never happen here
 		// update group item
@@ -97,12 +89,8 @@ func (m *Module) handleSetTag(ctx context.Context, block *tmctypes.ResultBlock, 
 			UpdateAt:   block.Block.Height,
 			UpdateTime: block.Block.Time.UTC().Unix(),
 		}
-		k, v := m.db.UpdateGroupByOwnerAndNameToSQL(ctx, groupItem)
-		res[k] = v
-		return res
-	case resource.RESOURCE_TYPE_UNSPECIFIED:
-		return res
+		return database.OneStatement(m.db.UpdateGroupByOwnerAndNameToSQL(ctx, groupItem))
+	default:
+		return nil
 	}
-
-	return res
 }
