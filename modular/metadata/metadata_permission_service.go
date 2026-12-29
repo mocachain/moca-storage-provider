@@ -61,7 +61,7 @@ func (r *MetadataModular) GfSpVerifyPermission(ctx context.Context, req *storage
 	}
 
 	if req.ObjectName == "" {
-		effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType, nil)
+		effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to verify bucket permission", "error", err)
 			return nil, err
@@ -180,7 +180,7 @@ func (r *MetadataModular) verifyBucket(ctx context.Context, req *types.GfSpVerif
 		log.CtxError(ctx, "no such bucket")
 		return permtypes.EFFECT_DENY, ErrNoSuchBucket
 	}
-	effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType, nil)
+	effect, err = r.VerifyBucketPermission(ctx, bucketInfo, operator, req.ActionType)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket permission", "error", err)
 		return effect, err
@@ -221,7 +221,7 @@ func (r *MetadataModular) verifyGroup(ctx context.Context, req *types.GfSpVerify
 
 // VerifyBucketPermission verify bucket permission
 func (r *MetadataModular) VerifyBucketPermission(ctx context.Context, bucketInfo *bsdb.Bucket, operator sdk.AccAddress,
-	action permtypes.ActionType, options *permtypes.VerifyOptions,
+	action permtypes.ActionType,
 ) (permtypes.Effect, error) {
 	var (
 		err    error
@@ -246,7 +246,7 @@ func (r *MetadataModular) VerifyBucketPermission(ctx context.Context, bucketInfo
 	}
 
 	// verify policy
-	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, options)
+	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, "")
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -266,7 +266,6 @@ func (r *MetadataModular) VerifyObjectPermission(ctx context.Context, bucketInfo
 		visibility   bool
 		err          error
 		ownerAcc     sdk.AccAddress
-		opts         *permtypes.VerifyOptions
 		bucketEffect permtypes.Effect
 		objectEffect permtypes.Effect
 	)
@@ -293,17 +292,14 @@ func (r *MetadataModular) VerifyObjectPermission(ctx context.Context, bucketInfo
 	}
 
 	// verify policy
-	opts = &permtypes.VerifyOptions{
-		Resource: chaintypes.NewObjectGRN(objectInfo.BucketName, objectInfo.ObjectName).String(),
-	}
-	bucketEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action, opts)
+	bucketEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(bucketInfo.BucketID.Big()), gnfdresource.RESOURCE_TYPE_BUCKET, operator, action,
+		chaintypes.NewObjectGRN(objectInfo.BucketName, objectInfo.ObjectName).String())
 	if err != nil || bucketEffect == permtypes.EFFECT_DENY {
 		log.CtxErrorw(ctx, "failed to verify object policy", "error", err)
 		return permtypes.EFFECT_DENY, err
 	}
 
-	objectEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(objectInfo.ObjectID.Big()), gnfdresource.RESOURCE_TYPE_OBJECT, operator, action,
-		nil)
+	objectEffect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(objectInfo.ObjectID.Big()), gnfdresource.RESOURCE_TYPE_OBJECT, operator, action, "")
 	if err != nil || objectEffect == permtypes.EFFECT_DENY {
 		log.CtxErrorw(ctx, "failed to verify object policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -330,7 +326,7 @@ func (r *MetadataModular) VerifyGroupPermission(ctx context.Context, groupInfo *
 	}
 
 	// verify policy
-	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(groupInfo.GroupID.Big()), gnfdresource.RESOURCE_TYPE_GROUP, operator, action, nil)
+	effect, err = r.VerifyPolicy(ctx, math.NewUintFromBigInt(groupInfo.GroupID.Big()), gnfdresource.RESOURCE_TYPE_GROUP, operator, action, "")
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify bucket policy", "error", err)
 		return permtypes.EFFECT_DENY, err
@@ -342,9 +338,9 @@ func (r *MetadataModular) VerifyGroupPermission(ctx context.Context, groupInfo *
 	return permtypes.EFFECT_DENY, nil
 }
 
-// VerifyPolicy verify policy of permission
+// VerifyPolicy verify policy of permission. grn names the resource that a bucket's policy is asked about.
 func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint, resourceType resource.ResourceType,
-	operator sdk.AccAddress, action permtypes.ActionType, opts *permtypes.VerifyOptions,
+	operator sdk.AccAddress, action permtypes.ActionType, grn string,
 ) (permtypes.Effect, error) {
 	var (
 		err                    error
@@ -376,7 +372,7 @@ func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint
 		}
 	}
 	if statements != nil {
-		effect = permission.Eval(action, time.Now(), opts, statements)
+		effect = permission.Eval(action, grn, time.Now(), statements)
 		if effect != permtypes.EFFECT_UNSPECIFIED {
 			return effect, nil
 		}
@@ -428,7 +424,7 @@ func (r *MetadataModular) VerifyPolicy(ctx context.Context, resourceID math.Uint
 	}
 	if statements != nil {
 		for _, perm := range filteredPermissionList {
-			effect = perm.Eval(action, time.Now(), opts, statements)
+			effect = perm.Eval(action, grn, time.Now(), statements)
 			if effect != permtypes.EFFECT_UNSPECIFIED {
 				if effect == permtypes.EFFECT_ALLOW {
 					allowed = true

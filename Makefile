@@ -171,6 +171,7 @@ mock-gen:
 	mockgen -source=core/spdb/spdb.go -destination=core/spdb/spdb_mock.go -package=spdb
 	mockgen -source=store/bsdb/database.go -destination=store/bsdb/database_mock.go -package=bsdb
 	mockgen -source=core/task/task.go -destination=core/task/task_mock.go -package=task
+	mockgen -destination=base/gnfd/storage_query_client_mock_test.go -package=gnfd github.com/mocachain/moca/v2/x/storage/types QueryClient
 
 # The blocksyncer tests need a MySQL server: use the one already on
 # 127.0.0.1:3306 (root/root), else start a loopback-bound mysql:8.0 container.

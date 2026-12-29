@@ -9,8 +9,12 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/tx"
+	chainClient "github.com/mocachain/moca/v2/sdk/client"
+	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -231,6 +235,53 @@ func TestConfirmTxRejectsMalformedHash(t *testing.T) {
 			assert.Empty(t, client.getTxCalls)
 			assert.Empty(t, client.eventsCalls)
 			assert.Zero(t, w.n)
+		})
+	}
+}
+
+func TestVerifyPutObjectPermission(t *testing.T) {
+	const account, bucket, object = "0x1111111111111111111111111111111111111111", "bucket", "photos/a.jpg"
+	type answer struct {
+		effect permissiontypes.Effect
+		err    error
+	}
+	allow := &answer{effect: permissiontypes.EFFECT_ALLOW}
+	deny := &answer{effect: permissiontypes.EFFECT_DENY}
+	noSuchObject := &answer{err: status.Error(codes.Unknown, storagetypes.ErrNoSuchObject.Error())}
+	unavailable := &answer{err: status.Error(codes.Unavailable, "connection refused")}
+
+	tests := []struct {
+		name     string
+		byBucket *answer
+		byName   *answer // nil if the chain must not be asked for the name
+		want     bool
+		wantErr  bool
+	}{
+		{name: "grant on the bucket", byBucket: allow, want: true},
+		{name: "grant on the object", byBucket: deny, byName: allow, want: true},
+		{name: "no grant", byBucket: deny, byName: deny},
+		{name: "no grant, the object does not exist yet", byBucket: deny, byName: noSuchObject},
+		{name: "first query fails", byBucket: unavailable, wantErr: true},
+		{name: "second query fails", byBucket: deny, byName: unavailable, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := NewMockQueryClient(gomock.NewController(t))
+			expect := func(objectName string, a *answer) *gomock.Call {
+				return client.EXPECT().VerifyPermission(gomock.Any(), &storagetypes.QueryVerifyPermissionRequest{
+					Operator: account, BucketName: bucket, ObjectName: objectName, ActionType: permissiontypes.ACTION_CREATE_OBJECT,
+				}).Return(&storagetypes.QueryVerifyPermissionResponse{Effect: a.effect}, a.err)
+			}
+			first := expect("", tt.byBucket)
+			if tt.byName != nil {
+				expect(object, tt.byName).After(first)
+			}
+			g := &Gnfd{client: &MocaClient{chainClient: &chainClient.MocaClient{StorageQueryClient: client}}}
+
+			got, err := g.VerifyPutObjectPermission(context.Background(), account, bucket, object)
+
+			assert.Equal(t, tt.wantErr, err != nil)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

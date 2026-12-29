@@ -71,7 +71,7 @@ func TestMetadataModular_GfSpVerifyPermission_VerifyBucketPermission_Success(t *
 					ID:             1,
 					PolicyID:       common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002"),
 					Effect:         "EFFECT_ALLOW",
-					ActionValue:    64,
+					ActionValue:    256,
 					Resources:      nil,
 					ExpirationTime: 0,
 					LimitSize:      0,
@@ -84,7 +84,7 @@ func TestMetadataModular_GfSpVerifyPermission_VerifyBucketPermission_Success(t *
 		Operator:   "0x11E0A11A7A01E2E757447B52FBD7152004AC699e",
 		BucketName: "barry",
 		ObjectName: "",
-		ActionType: 6,
+		ActionType: 8,
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, "EFFECT_ALLOW", effect.Effect.String())
@@ -232,7 +232,7 @@ func TestMetadataModular_GfSpVerifyPermission_VerifyBucketPermission_Success3(t 
 					ID:             1,
 					PolicyID:       common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002"),
 					Effect:         "EFFECT_ALLOW",
-					ActionValue:    64,
+					ActionValue:    256,
 					Resources:      nil,
 					ExpirationTime: 0,
 					LimitSize:      0,
@@ -245,7 +245,7 @@ func TestMetadataModular_GfSpVerifyPermission_VerifyBucketPermission_Success3(t 
 		Operator:   "0x11E0A11A7A01E2E757447B52FBD7152004AC699e",
 		BucketName: "barry",
 		ObjectName: "",
-		ActionType: 6,
+		ActionType: 8,
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, "EFFECT_ALLOW", effect.Effect.String())
@@ -427,7 +427,7 @@ func TestMetadataModular_GfSpVerifyPermission_VerifyObjectPermission_Success(t *
 					PolicyID:       common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002"),
 					Effect:         "EFFECT_ALLOW",
 					ActionValue:    512,
-					Resources:      []string{"grn"},
+					Resources:      []string{"grn:o::barry/*"},
 					ExpirationTime: 0,
 					LimitSize:      0,
 					Removed:        false,
@@ -1220,7 +1220,7 @@ func TestMetadataModularGfSpGfSpVerifyPermissionByID_VerifyObjectPermission_Succ
 					PolicyID:       common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002"),
 					Effect:         "EFFECT_ALLOW",
 					ActionValue:    512,
-					Resources:      []string{"grn"},
+					Resources:      []string{"grn:o::barry/*"},
 					ExpirationTime: 0,
 					LimitSize:      0,
 					Removed:        false,
@@ -1416,7 +1416,7 @@ func TestMetadataModularGfSpGfSpVerifyPermissionByID_VerifyBucket_Success(t *tes
 					PolicyID:       common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002"),
 					Effect:         "EFFECT_ALLOW",
 					ActionValue:    512,
-					Resources:      []string{"grn"},
+					Resources:      []string{"grn:o::barry/*"},
 					ExpirationTime: 0,
 					LimitSize:      0,
 					Removed:        false,

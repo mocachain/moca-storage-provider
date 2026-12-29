@@ -947,6 +947,29 @@ func Test_VerifyAuth_PutObject(t *testing.T) {
 	assert.Equal(t, true, verifyResult)
 }
 
+func Test_VerifyAuth_PutObject_AsksForTheObject(t *testing.T) {
+	privateKey, _ := crypto.GenerateKey()
+	userAddress := crypto.PubkeyToAddress(privateKey.PublicKey).Hex()
+
+	for _, authType := range []coremodule.AuthOpType{coremodule.AuthOpTypePutObject, coremodule.AuthOpTypeAgentPutObject} {
+		for _, allow := range []bool{true, false} {
+			a := setup(t)
+			mockedConsensus := consensus.NewMockConsensus(gomock.NewController(t))
+			mockedConsensus.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), "test_bucket", "test_object").Return(&storagetypes.BucketInfo{},
+				&storagetypes.ObjectInfo{ObjectStatus: storagetypes.OBJECT_STATUS_CREATED}, nil).AnyTimes()
+			mockedConsensus.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).AnyTimes()
+			mockedConsensus.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(
+				&virtualgrouptypes.GlobalVirtualGroupFamily{PrimarySpId: 1}, nil).AnyTimes()
+			mockedConsensus.EXPECT().VerifyPutObjectPermission(gomock.Any(), userAddress, "test_bucket", "test_object").Return(allow, nil).Times(1)
+			a.baseApp.SetConsensus(mockedConsensus)
+
+			got, err := a.VerifyAuthentication(context.Background(), authType, userAddress, "test_bucket", "test_object")
+			assert.NoError(t, err)
+			assert.Equal(t, allow, got)
+		}
+	}
+}
+
 func Test_VerifyAuth_GetUploadingState(t *testing.T) {
 	authType := coremodule.AuthOpTypeGetUploadingState
 	VerifyObjectAndBucketAndSPID(t, authType)

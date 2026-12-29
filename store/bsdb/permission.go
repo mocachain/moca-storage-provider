@@ -96,36 +96,17 @@ func (b *BsDBImpl) GetPermissionsByResourceAndPrincipleType(resourceType, princi
 	return permissions, err
 }
 
-// Eval is used to evaluate the execution results of permission policies.
-func (p Permission) Eval(action permtypes.ActionType, blockTime time.Time, opts *permtypes.VerifyOptions, statements []*Statement) permtypes.Effect {
-	var (
-		allowed bool
-		e       permtypes.Effect
-	)
-
-	// 1. the policy is expired, need delete
-	if p.ExpirationTime != 0 && time.Unix(p.ExpirationTime, 0).Before(blockTime) {
-		// Notice: We do not actively delete policies that expire for users.
-		return permtypes.EFFECT_UNSPECIFIED
-	}
-
-	// 2. check all the statements
+// Eval returns the effect of the policy, as the chain's own Policy.Eval decides it. grn names the
+// resource that a bucket's policy is asked about. Statements of other policies are skipped.
+func (p Permission) Eval(action permtypes.ActionType, grn string, blockTime time.Time, statements []*Statement) permtypes.Effect {
+	policy := &permtypes.Policy{ExpirationTime: chainTime(p.ExpirationTime)}
 	for _, s := range statements {
-		if s.ExpirationTime != 0 && time.Unix(s.ExpirationTime, 0).Before(blockTime) {
-			continue
-		}
-		e = s.Eval(action, opts)
-		if e == permtypes.EFFECT_DENY {
-			return permtypes.EFFECT_DENY
-		} else if e == permtypes.EFFECT_ALLOW {
-			allowed = true
+		if s.PolicyID == p.PolicyID {
+			policy.Statements = append(policy.Statements, s.toChain())
 		}
 	}
-
-	if allowed {
-		return permtypes.EFFECT_ALLOW
-	}
-	return permtypes.EFFECT_UNSPECIFIED
+	effect, _ := policy.Eval(action, blockTime, &permtypes.VerifyOptions{Resource: grn})
+	return effect
 }
 
 // ListObjectPolicies list policies by object info
