@@ -208,6 +208,9 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 	if err != nil && gc.isRecovering(chainGVG.GetId(), redundancyIndex) {
 		return nil
 	}
+	if gc.isTakingOver(chainGVG, redundancyIndex, holder, spID) {
+		return nil
+	}
 	log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
 		"object_info", objectInfo, "redundancy_index", redundancyIndex, "gvg", chainGVG, "sp_id", spID)
 	return ErrInvalidRedundancyIndex
@@ -232,6 +235,18 @@ func (gc *GCWorker) isRecovering(gvgID uint32, redundancyIndex int32) bool {
 		return !errors.Is(err, gorm.ErrRecordNotFound)
 	}
 	return gvgStats.RedundancyIndex == redundancyIndex
+}
+
+// isTakingOver reports whether this SP has a migrate unit of the slot from the SP that holds it: this SP is the successor
+// of a swap-out, and copies the pieces before it completes the swap-out. It also reports true when the unit cannot be
+// read.
+func (gc *GCWorker) isTakingOver(gvg *virtualgrouptypes.GlobalVirtualGroup, redundancyIndex int32, holder, spID uint32) bool {
+	unit, err := gc.e.baseApp.GfSpDB().QueryMigrateGVGUnit(
+		manager.MakeGVGMigrateKey(gvg.GetId(), gvg.GetFamilyId(), redundancyIndex))
+	if err != nil {
+		return !errors.Is(err, gorm.ErrRecordNotFound)
+	}
+	return unit.SrcSPID == holder && unit.DestSPID == spID
 }
 
 func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {

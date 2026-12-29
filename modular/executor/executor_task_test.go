@@ -842,6 +842,7 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				e.baseApp.SetPieceStore(m3)
 
 				m4 := corespdb.NewMockSPDB(ctrl)
+				m4.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 				m4.EXPECT().DeleteObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 				m4.EXPECT().ListIntegrityMetaByObjectIDRange(gomock.Any(), gomock.Any(), gomock.Any()).Return(waitingIntegrityPieces, nil).AnyTimes()
 				m4.EXPECT().ListReplicatePieceChecksumByObjectIDRange(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
@@ -921,6 +922,7 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				e.baseApp.SetPieceStore(m3)
 
 				m4 := corespdb.NewMockSPDB(ctrl)
+				m4.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 				m4.EXPECT().ListIntegrityMetaByObjectIDRange(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 				m4.EXPECT().ListReplicatePieceChecksumByObjectIDRange(gomock.Any(), gomock.Any()).Return(waitingGCPieces, nil).AnyTimes()
 				m4.EXPECT().DeleteReplicatePieceChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()

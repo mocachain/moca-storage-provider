@@ -994,16 +994,15 @@ func (runner *DestSPTaskRunner) UpdateMigrateGVGStatus(migrateKey string, st Mig
 	return runner.manager.baseApp.GfSpDB().UpdateMigrateGVGUnitStatus(migrateKey, int(st))
 }
 
-// AddNewMigrateGVGUnit is used to add new gvg task to task runner.
+// AddNewMigrateGVGUnit is used to add new gvg task to task runner. The unit is in the db before it is scheduled,
+// because the gc keeps the pieces that a unit in the db copies.
 func (runner *DestSPTaskRunner) AddNewMigrateGVGUnit(remotedGVGUnit *SPExitGVGExecuteUnit) error {
-	runner.mutex.Lock()
-	if _, found := runner.keyIndexMap[remotedGVGUnit.Key()]; found {
-		runner.mutex.Unlock()
+	runner.mutex.RLock()
+	_, found := runner.keyIndexMap[remotedGVGUnit.Key()]
+	runner.mutex.RUnlock()
+	if found {
 		return nil
 	}
-	runner.gvgUnits = append(runner.gvgUnits, remotedGVGUnit)
-	runner.keyIndexMap[remotedGVGUnit.Key()] = len(runner.gvgUnits) - 1
-	runner.mutex.Unlock()
 
 	// add to db
 	if err := runner.manager.baseApp.GfSpDB().InsertMigrateGVGUnit(&spdb.MigrateGVGUnitMeta{
@@ -1022,6 +1021,12 @@ func (runner *DestSPTaskRunner) AddNewMigrateGVGUnit(remotedGVGUnit *SPExitGVGEx
 		return err
 	}
 
+	runner.mutex.Lock()
+	defer runner.mutex.Unlock()
+	if _, found = runner.keyIndexMap[remotedGVGUnit.Key()]; !found {
+		runner.gvgUnits = append(runner.gvgUnits, remotedGVGUnit)
+		runner.keyIndexMap[remotedGVGUnit.Key()] = len(runner.gvgUnits) - 1
+	}
 	return nil
 }
 

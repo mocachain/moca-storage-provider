@@ -18,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/modular/manager"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -39,6 +40,8 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		swapInErr  error
 		recovering *corespdb.RecoverGVGStats // nil if the recovery progress must not be read
 		statsErr   error
+		unit       *corespdb.MigrateGVGUnitMeta // the migrate unit of the slot, nil if there is none
+		unitErr    error
 		wantDelete bool
 	}{
 		{name: "primary, held here", index: -1, local: group(self, other)},
@@ -58,6 +61,10 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		{name: "primary, in recovery", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: -1}},
 		{name: "secondary, in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 0}},
 		{name: "another slot in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 1}, wantDelete: true},
+		{name: "primary, swap out to this sp", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: other, DestSPID: self}},
+		{name: "secondary, swap out to this sp", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: other, DestSPID: self}},
+		{name: "swap out of an sp that held the slot before", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: 7, DestSPID: self}, wantDelete: true},
+		{name: "migrate unit not readable", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unitErr: mockErr},
 		{name: "recovery progress not readable", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: mockErr},
 	}
 	for _, tt := range cases {
@@ -88,6 +95,10 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 			if tt.recovering != nil || tt.statsErr != nil {
 				db.EXPECT().GetRecoverGVGStats(uint32(3)).Return(tt.recovering, tt.statsErr)
 			}
+			if tt.unit == nil && tt.unitErr == nil {
+				tt.unitErr = gorm.ErrRecordNotFound
+			}
+			db.EXPECT().QueryMigrateGVGUnit(manager.MakeGVGMigrateKey(3, 2, tt.index)).Return(tt.unit, tt.unitErr).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
 			err := NewGCWorker(e).checkGVGMatchSP(context.Background(), object, tt.index)
@@ -169,6 +180,7 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			db := corespdb.NewMockSPDB(ctrl)
 			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).AnyTimes()
 			db.EXPECT().GetRecoverGVGStats(group.Id).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+			db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
 			e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: bucketID})

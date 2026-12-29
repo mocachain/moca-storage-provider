@@ -84,6 +84,7 @@ func TestGCBucketMigrationTaskListsEachGroupFromItsFirstObject(t *testing.T) {
 	db := corespdb.NewMockSPDB(ctrl)
 	db.EXPECT().DeleteObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 	e.baseApp.SetGfSpDB(db)
 
 	e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: gcBucketID})

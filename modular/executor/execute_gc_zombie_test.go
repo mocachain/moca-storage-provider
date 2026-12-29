@@ -148,6 +148,7 @@ func TestGCZombiePieceTaskAsksTheChainBeforeItDeletes(t *testing.T) {
 				{ObjectID: 5, SegmentIndex: 0, RedundancyIndex: c.slot},
 			}, nil)
 			db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+			db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			db.EXPECT().DeleteReplicatePieceChecksum(uint64(5), uint32(0), c.slot).Return(nil).Times(len(c.want))
 			e.baseApp.SetGfSpDB(db)
 

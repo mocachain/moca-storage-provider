@@ -18,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
+	"github.com/mocachain/moca-storage-provider/modular/manager"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -49,6 +50,7 @@ type gcCase struct {
 	swapIn       *virtualgrouptypes.SwapInInfo         // the swap-in of the gvg or its family on the chain, nil: none
 	migrated     bool                                  // the gc task of a migrated bucket runs too
 	recovery     *corespdb.RecoverGVGStats             // the progress record of a recovery of the gvg, nil: none
+	unit         *corespdb.MigrateGVGUnitMeta          // the migrate unit of a swap-out to this SP, nil: none
 
 	integrity []int32 // the redundancy indexes of the integrity metas of the object
 	pieces    []int32 // the redundancy indexes of the piece checksums of the object
@@ -210,6 +212,12 @@ func runGCTasks(t *testing.T, c gcCase) []string {
 		}
 		return c.recovery, nil
 	}).AnyTimes()
+	db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).DoAndReturn(func(key string) (*corespdb.MigrateGVGUnitMeta, error) {
+		if c.unit == nil || key != manager.MakeGVGMigrateKey(c.gvg.Id, c.gvg.FamilyId, c.unit.RedundancyIndex) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return c.unit, nil
+	}).AnyTimes()
 	e.baseApp.SetGfSpDB(db)
 
 	ctx := context.Background()
@@ -357,6 +365,20 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			integrity: []int32{2},
 		},
 		{
+			name:   "swap-out of a secondary slot to this SP is pending",
+			keptBy: "this SP has a migrate unit of the slot from its holder",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(3, gcOtherSP), unit: &corespdb.MigrateGVGUnitMeta{RedundancyIndex: 2, SrcSPID: gcOtherSP, DestSPID: gcSelf},
+			integrity: []int32{2}, pieces: []int32{2},
+		},
+		{
+			name:   "swap-out of a family to this SP is pending",
+			keptBy: "this SP has a migrate unit of the slot from its holder",
+			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(gcOtherSP, 3), unit: &corespdb.MigrateGVGUnitMeta{RedundancyIndex: primary, SrcSPID: gcOtherSP, DestSPID: gcSelf},
+			integrity: []int32{primary},
+		},
+		{
 			name:   "recovery of a slot that this SP has no reservation for",
 			keptBy: "this SP has a progress record of the slot",
 			chain:  gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
@@ -409,6 +431,13 @@ func TestGCKeepsNeededPieces(t *testing.T) {
 			chain: gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
 			gvg: gcGVG(3, gcOtherSP), integrity: []int32{2}, pieces: []int32{2},
 			want: []string{"integrity meta 7/2", "piece checksum 7/0/2", "piece e7_s0_p2", "piece e7_s1_p2"},
+		},
+		{
+			name:  "another SP holds the slot that this SP took over before",
+			chain: gcObject(gcObjectID, sealed, false), index: gcObject(gcObjectID, sealed, false),
+			gvg: gcGVG(3, gcOtherSP), unit: &corespdb.MigrateGVGUnitMeta{RedundancyIndex: 2, SrcSPID: 4, DestSPID: gcSelf},
+			integrity: []int32{2},
+			want:      []string{"integrity meta 7/2", "piece e7_s0_p2", "piece e7_s1_p2"},
 		},
 		{
 			name:  "bucket has migrated to another SP",
