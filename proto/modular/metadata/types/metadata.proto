@@ -861,6 +861,8 @@ message GfSpListSwapOutEventsRequest {
   uint64 block_id = 1;
   // sp_id is the unique identification for sp
   uint32 sp_id = 2;
+  // until_latest also lists the events of the blocks after block_id
+  bool until_latest = 3;
 }
 
 // ListSwapOutEvents is the combination of swap out events
@@ -915,6 +917,8 @@ message GfSpListSpExitEventsRequest {
   uint64 block_id = 1;
   // sp_id is the unique identification for sp
   uint32 sp_id = 2;
+  // until_latest also lists the events of the blocks after block_id
+  bool until_latest = 3;
 }
 
 // ListSpExitEvents is the combination of sp exit events
@@ -930,6 +934,8 @@ message ListSpExitEvents {
 message GfSpListSpExitEventsResponse {
   // ListSpExitEvents is the combination of sp exit events
   ListSpExitEvents events = 1;
+  // last_block_id is the last block whose events are listed
+  uint64 last_block_id = 2;
 }
 
 // GfSpGetSPInfoRequest is request type for the GfSpGetSPInfo RPC method

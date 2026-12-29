@@ -387,7 +387,11 @@ func (r *MetadataModular) GfSpListSwapOutEvents(ctx context.Context, req *types.
 		return nil, ErrExceedBlockHeight
 	}
 	log.Debugw("GfSpListSwapOutEvents", "sp-id", req.SpId, "block-id", req.BlockId)
-	events, completeEvents, cancelEvents, err = r.baseApp.GfBsDB().ListSwapOutEvents(req.BlockId, req.SpId)
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	events, completeEvents, cancelEvents, err = r.baseApp.GfBsDB().ListSwapOutEvents(lastBlock, req.SpId)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list migrate swap out events", "error", err)
 		return nil, err
@@ -538,7 +542,11 @@ func (r *MetadataModular) GfSpListSpExitEvents(ctx context.Context, req *types.G
 		return nil, ErrExceedBlockHeight
 	}
 
-	event, completeEvent, err = r.baseApp.GfBsDB().ListSpExitEvents(req.BlockId, req.SpId)
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	event, completeEvent, err = r.baseApp.GfBsDB().ListSpExitEvents(lastBlock, req.SpId)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list sp exit events", "error", err)
 		return nil, err
@@ -562,7 +570,7 @@ func (r *MetadataModular) GfSpListSpExitEvents(ctx context.Context, req *types.G
 	resp = &types.GfSpListSpExitEventsResponse{Events: &types.ListSpExitEvents{
 		Event:         spEvent,
 		CompleteEvent: spCompleteEvent,
-	}}
+	}, LastBlockId: lastBlock}
 	log.CtxInfow(ctx, "succeed to list sp exit events", "request", req, "response", resp)
 	return resp, nil
 }

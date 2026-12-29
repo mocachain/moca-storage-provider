@@ -15,6 +15,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 
 	"github.com/mocachain/moca/v2/types/common"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -164,6 +165,46 @@ func TestSPExitSchedulerProduceSwapOutPlanSkipsFamilyWithoutSuccessor(t *testing
 		keys = append(keys, key)
 	}
 	require.ElementsMatch(t, []string{makeSwapOutKey(familySwapOut), makeSwapOutKey(secondarySwapOut)}, keys)
+}
+
+// The exit isn't planned without a family whose only successor is not available for the moment.
+func TestSPExitSchedulerWaitsForTheSuccessorOfAFamily(t *testing.T) {
+	for name, tc := range map[string]struct {
+		others  []*sptypes.StorageProvider
+		listErr error
+	}{
+		"in maintenance": {others: []*sptypes.StorageProvider{{Id: 1}, {Id: 2}, {Id: 3}, {Id: 8, Status: sptypes.STATUS_IN_MAINTENANCE}}},
+		"unhealthy":      {others: []*sptypes.StorageProvider{{Id: 1}, {Id: 2}, {Id: 3}, {Id: 8, Status: sptypes.STATUS_IN_SERVICE}}},
+		"unknown":        {listErr: mockErr},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, db, chain, client := newFollowScheduler(t)
+			virtualGroupManager := vgmgr.NewMockVirtualGroupManager(gomock.NewController(t))
+			s.manager.virtualGroupManager = virtualGroupManager
+			client.EXPECT().ListSpExitEventsUntilLatest(gomock.Any(), uint64(41), uint32(1)).Return(
+				&metadatatypes.ListSpExitEvents{Event: &virtualgrouptypes.EventStorageProviderExit{StorageProviderId: 1}}, uint64(900), nil).Times(2)
+			chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).
+				Return([]*virtualgrouptypes.GlobalVirtualGroupFamily{{Id: 5, PrimarySpId: 1}}, nil).Times(2)
+			chain.EXPECT().ListGlobalVirtualGroupsByFamilyID(gomock.Any(), uint32(5)).
+				Return([]*virtualgrouptypes.GlobalVirtualGroup{{Id: 51, FamilyId: 5, PrimarySpId: 1, SecondarySpIds: []uint32{2, 3}}}, nil).Times(2)
+
+			virtualGroupManager.EXPECT().PickSPByFilter(gomock.Any()).Return(nil, errors.New("no sp to pick"))
+			chain.EXPECT().ListSPs(gomock.Any()).Return(tc.others, tc.listErr)
+			require.Error(t, s.followSPExit(t.Context()))
+			require.False(t, s.isExiting)
+			require.Equal(t, uint64(40), s.lastSubscribedSPExitBlockHeight)
+
+			virtualGroupManager.EXPECT().PickSPByFilter(gomock.Any()).Return(&sptypes.StorageProvider{Id: 8, Endpoint: "endpoint-8"}, nil)
+			chain.EXPECT().ListGlobalVirtualGroupFamilies(gomock.Any()).Return(nil, nil)
+			client.EXPECT().GetSwapOutApproval(gomock.Any(), "endpoint-8", gomock.Any()).Return(&virtualgrouptypes.MsgSwapOut{}, nil)
+			client.EXPECT().SwapOut(gomock.Any(), gomock.Any()).Return("", nil)
+			db.EXPECT().InsertSwapOutUnit(gomock.Any()).Return(nil)
+			db.EXPECT().UpdateSPExitSubscribeProgress(uint64(900)).Return(nil)
+			require.NoError(t, s.followSPExit(t.Context()))
+			require.True(t, s.isExiting)
+			require.Contains(t, s.swapOutPlan.swapOutUnitMap, makeSwapOutKey(&virtualgrouptypes.MsgSwapOut{GlobalVirtualGroupFamilyId: 5}))
+		})
+	}
 }
 
 func TestSPExitSchedulerListSecondaryGVGsFromChainScansFamiliesOnce(t *testing.T) {
@@ -476,4 +517,152 @@ func TestGetSwapOutApprovalAndSendTxSendsOwnMessage(t *testing.T) {
 		&virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{18}, SuccessorSpId: 2})
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// newFollowScheduler returns the scheduler of sp 1, whose exit loop has reached block 40 and whose swap out loop has
+// reached block 30.
+func newFollowScheduler(t *testing.T) (*SPExitScheduler, *spdb.MockSPDB, *consensus.MockConsensus, *gfspclient.MockGfSpClientAPI) {
+	ctrl := gomock.NewController(t)
+	db, chain, client := spdb.NewMockSPDB(ctrl), consensus.NewMockConsensus(ctrl), gfspclient.NewMockGfSpClientAPI(ctrl)
+	manager := setup(t)
+	manager.baseApp.SetGfSpDB(db)
+	manager.baseApp.SetConsensus(chain)
+	manager.baseApp.SetGfSpClient(client)
+	return &SPExitScheduler{
+		manager: manager, selfSP: &sptypes.StorageProvider{Id: 1, OperatorAddress: "operator-1"},
+		lastSubscribedSPExitBlockHeight: 40, lastSubscribedSwapOutBlockHeight: 30,
+	}, db, chain, client
+}
+
+// The exit of this sp is followed up to the latest block in the index. A block whose exit cannot be planned is asked
+// for again.
+func TestSPExitSchedulerFollowSPExit(t *testing.T) {
+	s, db, chain, client := newFollowScheduler(t)
+	started := &metadatatypes.ListSpExitEvents{Event: &virtualgrouptypes.EventStorageProviderExit{StorageProviderId: 1}}
+	completed := &metadatatypes.ListSpExitEvents{
+		Event: started.Event, CompleteEvent: &virtualgrouptypes.EventCompleteStorageProviderExit{StorageProviderId: 1},
+	}
+
+	client.EXPECT().ListSpExitEventsUntilLatest(gomock.Any(), uint64(41), uint32(1)).Return(nil, uint64(41), mockErr)
+	require.ErrorIs(t, s.followSPExit(t.Context()), mockErr)
+
+	client.EXPECT().ListSpExitEventsUntilLatest(gomock.Any(), uint64(41), uint32(1)).Return(started, uint64(900), nil).Times(2)
+	chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return(nil, mockErr)
+	require.ErrorIs(t, s.followSPExit(t.Context()), mockErr)
+	require.False(t, s.isExiting)
+	require.Equal(t, uint64(40), s.lastSubscribedSPExitBlockHeight)
+
+	chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return(nil, nil)
+	chain.EXPECT().ListGlobalVirtualGroupFamilies(gomock.Any()).Return(nil, nil)
+	db.EXPECT().UpdateSPExitSubscribeProgress(uint64(900)).Return(nil)
+	require.NoError(t, s.followSPExit(t.Context()))
+	require.True(t, s.isExiting)
+	plan := s.swapOutPlan
+	require.NotNil(t, plan)
+
+	// the exit is planned once
+	client.EXPECT().ListSpExitEventsUntilLatest(gomock.Any(), uint64(901), uint32(1)).Return(started, uint64(905), nil)
+	db.EXPECT().UpdateSPExitSubscribeProgress(uint64(905)).Return(nil)
+	require.NoError(t, s.followSPExit(t.Context()))
+	require.Same(t, plan, s.swapOutPlan)
+
+	client.EXPECT().ListSpExitEventsUntilLatest(gomock.Any(), uint64(906), uint32(1)).Return(completed, uint64(910), nil)
+	db.EXPECT().UpdateSPExitSubscribeProgress(uint64(910)).Return(nil)
+	require.NoError(t, s.followSPExit(t.Context()))
+	require.True(t, s.isExited)
+}
+
+// The completed swap outs are handled up to the block that the exit loop has reached. The last one completes the exit.
+func TestSPExitSchedulerFollowSwapOuts(t *testing.T) {
+	swapOut := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 2}
+	events := []*metadatatypes.ListSwapOutEvents{
+		{Events: &virtualgrouptypes.EventSwapOut{GlobalVirtualGroupFamilyId: 8}},
+		{CompleteEvents: &virtualgrouptypes.EventCompleteSwapOut{GlobalVirtualGroupFamilyId: 9}},
+		{CompleteEvents: &virtualgrouptypes.EventCompleteSwapOut{GlobalVirtualGroupFamilyId: 7}},
+	}
+
+	t.Run("exiting", func(t *testing.T) {
+		noSendAndConfirmBackoff(t)
+		s, db, chain, client := newFollowScheduler(t)
+		s.isExiting = true
+		s.swapOutPlan = NewSrcSPSwapOutPlan(s.manager, s, nil)
+		last := &virtualgrouptypes.MsgSwapOut{StorageProvider: "operator-1", GlobalVirtualGroupIds: []uint32{71}, SuccessorSpId: 3}
+		for _, planned := range []*virtualgrouptypes.MsgSwapOut{swapOut, last} {
+			s.swapOutPlan.swapOutUnitMap[makeSwapOutKey(planned)] = &SwapOutUnit{swapOut: planned}
+		}
+
+		client.EXPECT().ListSwapOutEvents(gomock.Any(), uint64(40), uint32(1)).Return(nil, mockErr)
+		require.ErrorIs(t, s.followSwapOuts(t.Context()), mockErr)
+
+		// one of the two swap outs is open
+		client.EXPECT().ListSwapOutEvents(gomock.Any(), uint64(40), uint32(1)).Return(events, nil)
+		db.EXPECT().UpdateSwapOutSubscribeProgress(uint64(40)).Return(nil)
+		require.NoError(t, s.followSwapOuts(t.Context()))
+		require.Equal(t, uint64(40), s.lastSubscribedSwapOutBlockHeight)
+
+		// nothing new
+		require.NoError(t, s.followSwapOuts(t.Context()))
+
+		// the transaction that completes the exit is not confirmed at block 41, and is at block 42
+		chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).Return(nil, nil).Times(2)
+		client.EXPECT().CompleteSPExit(gomock.Any(), &virtualgrouptypes.MsgCompleteStorageProviderExit{
+			StorageProvider: s.manager.baseApp.OperatorAddress(),
+		}).Return("hash", nil).Times(2)
+		confirmed := false
+		chain.EXPECT().ConfirmTransaction(gomock.Any(), "hash").DoAndReturn(func(context.Context, string) (*sdktypes.TxResponse, error) {
+			if !confirmed {
+				return nil, consensus.ErrTxExecutionFailed
+			}
+			return nil, nil
+		}).Times(2)
+		// the exit is completed once
+		for height := uint64(41); height < 44; height++ {
+			confirmed = height > 41
+			s.lastSubscribedSPExitBlockHeight = height
+			client.EXPECT().ListSwapOutEvents(gomock.Any(), height, uint32(1)).Return([]*metadatatypes.ListSwapOutEvents{{
+				Events:         &virtualgrouptypes.EventSwapOut{GlobalVirtualGroupIds: []uint32{71}},
+				CompleteEvents: &virtualgrouptypes.EventCompleteSwapOut{GlobalVirtualGroupIds: []uint32{71}},
+			}}, nil)
+			db.EXPECT().UpdateSwapOutSubscribeProgress(height).Return(nil)
+			require.NoError(t, s.followSwapOuts(t.Context()))
+			require.Equal(t, confirmed, s.swapOutPlan.exitCompleted)
+		}
+	})
+	t.Run("a family is left out of the plan", func(t *testing.T) {
+		noSendAndConfirmBackoff(t)
+		s, db, chain, client := newFollowScheduler(t)
+		s.isExiting = true
+		s.swapOutPlan = NewSrcSPSwapOutPlan(s.manager, s, nil)
+		client.EXPECT().ListSwapOutEvents(gomock.Any(), gomock.Any(), uint32(1)).Return(nil, nil).AnyTimes()
+		db.EXPECT().UpdateSwapOutSubscribeProgress(gomock.Any()).Return(nil).AnyTimes()
+		var families []*virtualgrouptypes.GlobalVirtualGroupFamily
+		var queryErr error
+		chain.EXPECT().ListVirtualGroupFamilies(gomock.Any(), uint32(1)).DoAndReturn(
+			func(context.Context, uint32) ([]*virtualgrouptypes.GlobalVirtualGroupFamily, error) {
+				return families, queryErr
+			}).AnyTimes()
+		nextBlock := func() {
+			s.lastSubscribedSPExitBlockHeight++
+			require.NoError(t, s.followSwapOuts(t.Context()))
+		}
+
+		families = []*virtualgrouptypes.GlobalVirtualGroupFamily{{Id: 5, PrimarySpId: 1}}
+		nextBlock()
+		families, queryErr = nil, mockErr
+		nextBlock()
+
+		// another sp has taken the family over
+		queryErr = nil
+		client.EXPECT().CompleteSPExit(gomock.Any(), gomock.Any()).Return("", mockErr).Times(confirmRetryNumber)
+		nextBlock()
+		client.EXPECT().CompleteSPExit(gomock.Any(), gomock.Any()).Return("", nil)
+		nextBlock()
+		nextBlock()
+	})
+	t.Run("not exiting", func(t *testing.T) {
+		s, db, _, client := newFollowScheduler(t)
+		client.EXPECT().ListSwapOutEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(events, nil).AnyTimes()
+		db.EXPECT().UpdateSwapOutSubscribeProgress(uint64(40)).Return(nil)
+		require.NoError(t, s.followSwapOuts(t.Context()))
+	})
 }

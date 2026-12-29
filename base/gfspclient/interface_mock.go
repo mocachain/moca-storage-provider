@@ -1672,6 +1672,27 @@ func (mr *MockGfSpClientAPIMockRecorder) ListSpExitEvents(ctx, blockID, spID any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSpExitEvents", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListSpExitEvents), varargs...)
 }
 
+// ListSpExitEventsUntilLatest mocks base method.
+func (m *MockGfSpClientAPI) ListSpExitEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) (*types.ListSpExitEvents, uint64, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, blockID, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListSpExitEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].(*types.ListSpExitEvents)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ListSpExitEventsUntilLatest indicates an expected call of ListSpExitEventsUntilLatest.
+func (mr *MockGfSpClientAPIMockRecorder) ListSpExitEventsUntilLatest(ctx, blockID, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, blockID, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSpExitEventsUntilLatest", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListSpExitEventsUntilLatest), varargs...)
+}
+
 // ListSwapOutEvents mocks base method.
 func (m *MockGfSpClientAPI) ListSwapOutEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
 	m.ctrl.T.Helper()
@@ -1690,6 +1711,26 @@ func (mr *MockGfSpClientAPIMockRecorder) ListSwapOutEvents(ctx, blockID, spID an
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, blockID, spID}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSwapOutEvents", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListSwapOutEvents), varargs...)
+}
+
+// ListSwapOutEventsUntilLatest mocks base method.
+func (m *MockGfSpClientAPI) ListSwapOutEventsUntilLatest(ctx context.Context, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListSwapOutEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].([]*types.ListSwapOutEvents)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListSwapOutEventsUntilLatest indicates an expected call of ListSwapOutEventsUntilLatest.
+func (mr *MockGfSpClientAPIMockRecorder) ListSwapOutEventsUntilLatest(ctx, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSwapOutEventsUntilLatest", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListSwapOutEventsUntilLatest), varargs...)
 }
 
 // ListUserPaymentAccounts mocks base method.
@@ -4451,6 +4492,27 @@ func (mr *MockMetadataAPIMockRecorder) ListSpExitEvents(ctx, blockID, spID any, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSpExitEvents", reflect.TypeOf((*MockMetadataAPI)(nil).ListSpExitEvents), varargs...)
 }
 
+// ListSpExitEventsUntilLatest mocks base method.
+func (m *MockMetadataAPI) ListSpExitEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) (*types.ListSpExitEvents, uint64, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, blockID, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListSpExitEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].(*types.ListSpExitEvents)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ListSpExitEventsUntilLatest indicates an expected call of ListSpExitEventsUntilLatest.
+func (mr *MockMetadataAPIMockRecorder) ListSpExitEventsUntilLatest(ctx, blockID, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, blockID, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSpExitEventsUntilLatest", reflect.TypeOf((*MockMetadataAPI)(nil).ListSpExitEventsUntilLatest), varargs...)
+}
+
 // ListSwapOutEvents mocks base method.
 func (m *MockMetadataAPI) ListSwapOutEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
 	m.ctrl.T.Helper()
@@ -4469,6 +4531,26 @@ func (mr *MockMetadataAPIMockRecorder) ListSwapOutEvents(ctx, blockID, spID any,
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, blockID, spID}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSwapOutEvents", reflect.TypeOf((*MockMetadataAPI)(nil).ListSwapOutEvents), varargs...)
+}
+
+// ListSwapOutEventsUntilLatest mocks base method.
+func (m *MockMetadataAPI) ListSwapOutEventsUntilLatest(ctx context.Context, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListSwapOutEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].([]*types.ListSwapOutEvents)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListSwapOutEventsUntilLatest indicates an expected call of ListSwapOutEventsUntilLatest.
+func (mr *MockMetadataAPIMockRecorder) ListSwapOutEventsUntilLatest(ctx, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListSwapOutEventsUntilLatest", reflect.TypeOf((*MockMetadataAPI)(nil).ListSwapOutEventsUntilLatest), varargs...)
 }
 
 // ListUserPaymentAccounts mocks base method.

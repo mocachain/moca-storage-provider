@@ -320,100 +320,72 @@ func (s *SPExitScheduler) AddSwapOutToTaskRunner(swapOut *virtualgrouptypes.MsgS
 }
 
 func (s *SPExitScheduler) subscribeEvents() {
-	go func() {
-		UpdateSPExitSubscribeProgressFunc := func() {
-			updateErr := s.manager.baseApp.GfSpDB().UpdateSPExitSubscribeProgress(s.lastSubscribedSPExitBlockHeight + 1)
-			if updateErr != nil {
-				log.Errorw("failed to update sp exit progress", "error", updateErr)
-			}
-			s.lastSubscribedSPExitBlockHeight++
-			log.Infow("sp exit subscribe progress", "last_subscribed_block_height", s.lastSubscribedSPExitBlockHeight)
-		}
-		subscribeSPExitEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeSPExitEventInterval) * time.Millisecond)
-		defer subscribeSPExitEventsTicker.Stop()
+	follow := func(name string, intervalMillisecond uint, handle func(context.Context) error, block *uint64) {
+		ticker := time.NewTicker(time.Duration(intervalMillisecond) * time.Millisecond)
+		defer ticker.Stop()
 
-		logNumber := 0
-		for range subscribeSPExitEventsTicker.C {
-			spExitEvents, subscribeError := s.manager.baseApp.GfSpClient().ListSpExitEvents(context.Background(), s.lastSubscribedSPExitBlockHeight+1, s.selfSP.GetId())
-			if subscribeError != nil {
-				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to subscribe sp exit event", "error", subscribeError)
+		failed := 0
+		for range ticker.C {
+			if err := handle(context.Background()); err != nil {
+				if failed%printLogPerN == 0 {
+					log.Errorw("failed to handle sp exit events", "subscriber", name, "last_subscribed_block_height", *block, "error", err)
 				}
-				continue
+				failed++
 			}
-			log.Infow("loop subscribe sp exit event", "sp_exit_events", spExitEvents, "block_id", s.lastSubscribedSPExitBlockHeight+1, "sp_address", s.manager.baseApp.OperatorAddress())
-			if spExitEvents.CompleteEvent != nil {
-				s.isExited = true
-				UpdateSPExitSubscribeProgressFunc()
-				continue
-			}
-			if spExitEvents.Event != nil { // focus on the start event.
-				if s.isExiting || s.isExited {
-					UpdateSPExitSubscribeProgressFunc()
-					continue
-				}
-				plan, err := s.produceSwapOutPlan(false)
-				if err != nil {
-					log.Errorw("failed to produce sp exit execute plan", "error", err)
-					continue
-				}
-				if startErr := plan.Start(); startErr != nil {
-					log.Errorw("failed to start sp exit execute plan", "error", startErr)
-					continue
-				}
-				s.swapOutPlan = plan
-				s.isExiting = true
-			}
-			UpdateSPExitSubscribeProgressFunc()
 		}
-	}()
-
-	go func() {
-		UpdateSwapOutSubscribeProgressFunc := func() {
-			updateErr := s.manager.baseApp.GfSpDB().UpdateSwapOutSubscribeProgress(s.lastSubscribedSwapOutBlockHeight + 1)
-			if updateErr != nil {
-				log.Errorw("failed to update swap out progress", "error", updateErr)
-			}
-			s.lastSubscribedSwapOutBlockHeight++
-			log.Infow("swap out subscribe progress", "last_subscribed_block_height", s.lastSubscribedSwapOutBlockHeight)
-		}
-		subscribeSwapOutEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeSwapOutEventInterval) * time.Millisecond)
-		defer subscribeSwapOutEventsTicker.Stop()
-
-		logNumber := 0
-		for range subscribeSwapOutEventsTicker.C {
-			if s.lastSubscribedSwapOutBlockHeight >= s.lastSubscribedSPExitBlockHeight {
-				continue
-			}
-
-			swapOutEvents, subscribeError := s.manager.baseApp.GfSpClient().ListSwapOutEvents(context.Background(), s.lastSubscribedSwapOutBlockHeight+1, s.selfSP.GetId())
-			if subscribeError != nil {
-				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to subscribe swap out event", "error", subscribeError)
-				}
-				continue
-			}
-			if s.isExited {
-				UpdateSwapOutSubscribeProgressFunc()
-				continue
-			}
-			log.Infow("loop subscribe swap out event", "swap_out_events", swapOutEvents, "block_id", s.lastSubscribedSwapOutBlockHeight+1, "sp_id", s.selfSP.GetId())
-			for _, swapOutEvent := range swapOutEvents {
-				if swapOutEvent.GetCompleteEvents() != nil { // focus on the complete event.
-					if err := s.updateSPExitExecutePlan(swapOutEvent.GetCompleteEvents()); err != nil {
-						continue
-					}
-				}
-			}
-			UpdateSwapOutSubscribeProgressFunc()
-		}
-	}()
+	}
+	go follow("sp exit", s.manager.subscribeSPExitEventInterval, s.followSPExit, &s.lastSubscribedSPExitBlockHeight)
+	go follow("swap out", s.manager.subscribeSwapOutEventInterval, s.followSwapOuts, &s.lastSubscribedSwapOutBlockHeight)
 }
 
-func (s *SPExitScheduler) updateSPExitExecutePlan(event *virtualgrouptypes.EventCompleteSwapOut) error {
-	return s.swapOutPlan.CheckAndSendCompleteSPExitTx(event)
+// followSPExit handles the exit events of this sp up to the latest block in the index. After an error the next call
+// starts at the same block.
+func (s *SPExitScheduler) followSPExit(ctx context.Context) error {
+	events, lastBlock, err := s.manager.baseApp.GfSpClient().ListSpExitEventsUntilLatest(ctx, s.lastSubscribedSPExitBlockHeight+1, s.selfSP.GetId())
+	if err != nil {
+		return err
+	}
+	if events.GetCompleteEvent() != nil {
+		s.isExited = true
+	} else if events.GetEvent() != nil && !s.isExiting && !s.isExited {
+		log.CtxInfow(ctx, "sp exit has started", "sp_exit_event", events.GetEvent(), "last_block", lastBlock)
+		plan, planErr := s.produceSwapOutPlan(false)
+		if planErr != nil {
+			return fmt.Errorf("failed to produce sp exit execute plan: %w", planErr)
+		}
+		if err = plan.Start(); err != nil {
+			return fmt.Errorf("failed to start sp exit execute plan: %w", err)
+		}
+		s.swapOutPlan = plan
+		s.isExiting = true
+	}
+	s.lastSubscribedSPExitBlockHeight = lastBlock
+	return s.manager.baseApp.GfSpDB().UpdateSPExitSubscribeProgress(lastBlock)
+}
+
+// followSwapOuts handles the completed swap outs of this sp up to the block that followSPExit has reached.
+func (s *SPExitScheduler) followSwapOuts(ctx context.Context) error {
+	lastBlock := s.lastSubscribedSPExitBlockHeight
+	if s.lastSubscribedSwapOutBlockHeight >= lastBlock {
+		return nil
+	}
+	// a swap out of an sp that is not exiting belongs to no plan
+	if s.swapOutPlan != nil && !s.isExited {
+		events, err := s.manager.baseApp.GfSpClient().ListSwapOutEvents(ctx, lastBlock, s.selfSP.GetId())
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			if event.GetCompleteEvents() != nil {
+				s.swapOutPlan.addCompleted(event.GetCompleteEvents())
+			}
+		}
+		if err = s.swapOutPlan.completeSPExit(ctx, s.selfSP.GetId()); err != nil {
+			log.CtxWarnw(ctx, "failed to complete the sp exit, try again at the next block", "last_block", lastBlock, "error", err)
+		}
+	}
+	s.lastSubscribedSwapOutBlockHeight = lastBlock
+	return s.manager.baseApp.GfSpDB().UpdateSwapOutSubscribeProgress(lastBlock)
 }
 
 func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutPlan, error) {
@@ -484,15 +456,6 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 			swapOut: swapOut,
 		}
 		plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
-	}
-
-	if len(plan.swapOutUnitMap) == 0 {
-		// the sp is empty, directly complete sp exit.
-		msg := &virtualgrouptypes.MsgCompleteStorageProviderExit{
-			StorageProvider: plan.manager.baseApp.OperatorAddress(),
-		}
-		sendTxError := SendAndConfirmCompleteSPExitTx(plan.manager.baseApp, msg)
-		log.Infow("sp is empty, send complete sp exit tx directly", "complete_sp_exit_msg", msg, "error", sendTxError)
 	}
 
 	log.Infow("succeed to produce swap out plan")
@@ -613,6 +576,8 @@ type SrcSPSwapOutPlan struct {
 	swapOutUnitMapMutex sync.RWMutex
 	swapOutUnitMap      map[string]*SwapOutUnit
 	completedSwapOut    map[string]*SwapOutUnit
+
+	exitCompleted bool // is used by the swap out loop only.
 }
 
 // NewSrcSPSwapOutPlan returns a src sp swap out plan.
@@ -626,36 +591,49 @@ func NewSrcSPSwapOutPlan(m *ManageModular, s *SPExitScheduler, v vgmgr.VirtualGr
 	}
 }
 
-func (plan *SrcSPSwapOutPlan) checkAllCompletedAndSendCompleteSPExitTx() error {
-	// check completed
-	for key := range plan.swapOutUnitMap {
-		if _, found := plan.completedSwapOut[key]; !found { // not completed
-			log.Infow("swap out list are not all completed", "not_completed_swap_out", key)
-			return nil
-		}
-	}
-
-	// all swap outs are completed
-	msg := &virtualgrouptypes.MsgCompleteStorageProviderExit{
-		StorageProvider: plan.manager.baseApp.OperatorAddress(),
-	}
-	err := SendAndConfirmCompleteSPExitTx(plan.manager.baseApp, msg)
-	log.Infow("send complete sp exit tx", "sp_exit", msg, "complete_sp_exit_msg", msg, "error", err)
-	return err
-}
-
-// CheckAndSendCompleteSPExitTx is used to update swap out status anc check whether all swap out are finished.
-// Send sp exit tx when all swap out are completed.
-func (plan *SrcSPSwapOutPlan) CheckAndSendCompleteSPExitTx(event *virtualgrouptypes.EventCompleteSwapOut) error {
+// addCompleted records the end of a swap out. A swap out that isn't in the plan ended before the plan was built.
+func (plan *SrcSPSwapOutPlan) addCompleted(event *virtualgrouptypes.EventCompleteSwapOut) {
 	plan.swapOutUnitMapMutex.Lock()
 	defer plan.swapOutUnitMapMutex.Unlock()
 
-	unit, found := plan.swapOutUnitMap[makeEventSwapOutKey(event)]
-	if !found {
-		return fmt.Errorf("not found swap out key")
+	key := makeEventSwapOutKey(event)
+	if unit, found := plan.swapOutUnitMap[key]; found {
+		plan.completedSwapOut[key] = unit
 	}
-	plan.completedSwapOut[makeEventSwapOutKey(event)] = unit
-	return plan.checkAllCompletedAndSendCompleteSPExitTx()
+}
+
+// openSwapOuts returns the number of swap outs of the plan that have not ended.
+func (plan *SrcSPSwapOutPlan) openSwapOuts() int {
+	plan.swapOutUnitMapMutex.RLock()
+	defer plan.swapOutUnitMapMutex.RUnlock()
+	return len(plan.swapOutUnitMap) - len(plan.completedSwapOut)
+}
+
+// completeSPExit ends the exit when all swap outs of the plan have ended and this sp is the primary of no family: another
+// sp takes over a family that the plan leaves out with a swap in.
+func (plan *SrcSPSwapOutPlan) completeSPExit(ctx context.Context, selfSPID uint32) error {
+	if plan.exitCompleted {
+		return nil
+	}
+	if open := plan.openSwapOuts(); open > 0 {
+		log.CtxInfow(ctx, "the exit waits for its swap outs", "open_swap_outs", open)
+		return nil
+	}
+	families, err := plan.manager.baseApp.Consensus().ListVirtualGroupFamilies(ctx, selfSPID)
+	if err != nil {
+		return err
+	}
+	if len(families) > 0 {
+		log.CtxInfow(ctx, "the exit waits for the swap in of its families", "families", len(families))
+		return nil
+	}
+	msg := &virtualgrouptypes.MsgCompleteStorageProviderExit{StorageProvider: plan.manager.baseApp.OperatorAddress()}
+	if err = SendAndConfirmCompleteSPExitTx(plan.manager.baseApp, msg); err != nil {
+		return err
+	}
+	plan.exitCompleted = true
+	log.CtxInfow(ctx, "succeed to complete the sp exit", "complete_sp_exit_msg", msg)
+	return nil
 }
 
 // it is called at start of the execute plan.

@@ -781,16 +781,21 @@ func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, bloc
 }
 
 func (s *GfSpClient) ListSwapOutEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
+	return s.listSwapOutEvents(ctx, &types.GfSpListSwapOutEventsRequest{BlockId: blockID, SpId: spID}, opts...)
+}
+
+// ListSwapOutEventsUntilLatest lists the swap outs that the sp has sent, up to the latest block in the index.
+func (s *GfSpClient) ListSwapOutEventsUntilLatest(ctx context.Context, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
+	return s.listSwapOutEvents(ctx, &types.GfSpListSwapOutEventsRequest{SpId: spID, UntilLatest: true}, opts...)
+}
+
+func (s *GfSpClient) listSwapOutEvents(ctx context.Context, req *types.GfSpListSwapOutEventsRequest, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
 	conn, connErr := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect metadata", "error", connErr)
 		return nil, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
 	}
 	defer conn.Close()
-	req := &types.GfSpListSwapOutEventsRequest{
-		BlockId: blockID,
-		SpId:    spID,
-	}
 	resp, err := types.NewGfSpMetadataServiceClient(conn).GfSpListSwapOutEvents(ctx, req)
 	if err != nil {
 		// log.CtxErrorw(ctx, "client failed to list migrate swap out events", "error", err)
@@ -800,22 +805,30 @@ func (s *GfSpClient) ListSwapOutEvents(ctx context.Context, blockID uint64, spID
 }
 
 func (s *GfSpClient) ListSpExitEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) (*types.ListSpExitEvents, error) {
+	resp, err := s.listSpExitEvents(ctx, &types.GfSpListSpExitEventsRequest{BlockId: blockID, SpId: spID}, opts...)
+	return resp.GetEvents(), err
+}
+
+// ListSpExitEventsUntilLatest lists the exit events of the sp up to the latest block in the index, which must have
+// reached block blockID. It also returns the last block whose events are listed.
+func (s *GfSpClient) ListSpExitEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) (*types.ListSpExitEvents, uint64, error) {
+	resp, err := s.listSpExitEvents(ctx, &types.GfSpListSpExitEventsRequest{BlockId: blockID, SpId: spID, UntilLatest: true}, opts...)
+	return resp.GetEvents(), max(resp.GetLastBlockId(), blockID), err
+}
+
+func (s *GfSpClient) listSpExitEvents(ctx context.Context, req *types.GfSpListSpExitEventsRequest, opts ...grpc.DialOption) (*types.GfSpListSpExitEventsResponse, error) {
 	conn, connErr := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect metadata", "error", connErr)
 		return nil, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", connErr)
 	}
 	defer conn.Close()
-	req := &types.GfSpListSpExitEventsRequest{
-		BlockId: blockID,
-		SpId:    spID,
-	}
 	resp, err := types.NewGfSpMetadataServiceClient(conn).GfSpListSpExitEvents(ctx, req)
 	if err != nil {
 		// log.CtxErrorw(ctx, "client failed to list sp exit events", "error", err)
 		return nil, ErrRPCUnknownWithDetail("client failed to list sp exit events, error: ", err)
 	}
-	return resp.Events, nil
+	return resp, nil
 }
 
 func (s *GfSpClient) GetObjectByID(ctx context.Context, objectID uint64, opts ...grpc.DialOption) (*storage_types.ObjectInfo, error) {

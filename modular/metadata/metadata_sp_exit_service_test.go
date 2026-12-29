@@ -752,6 +752,22 @@ func TestMetadataModularGfSpListSwapOutEvents_Fail3(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// The exit events are listed up to the requested block, or up to the latest block in the index.
+func TestMetadataModularGfSpListSpExitEvents_UntilLatest(t *testing.T) {
+	const requested, latest = uint64(999), uint64(100000)
+	for untilLatest, last := range map[bool]uint64{false: requested, true: latest} {
+		a := setup(t)
+		m := bsdb.NewMockBSDB(gomock.NewController(t))
+		a.baseApp.SetGfBsDB(m)
+		m.EXPECT().GetLatestBlockNumber().Return(latest, nil)
+		m.EXPECT().ListSpExitEvents(last, uint32(3)).Return(nil, nil, nil)
+
+		res, err := a.GfSpListSpExitEvents(t.Context(), &types.GfSpListSpExitEventsRequest{BlockId: requested, SpId: 3, UntilLatest: untilLatest})
+		require.NoError(t, err)
+		require.Equal(t, last, res.GetLastBlockId())
+	}
+}
+
 func TestMetadataModularGfSpListSpExitEvents_Success(t *testing.T) {
 	a := setup(t)
 	ctrl := gomock.NewController(t)
