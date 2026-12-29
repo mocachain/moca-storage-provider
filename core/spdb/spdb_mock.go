@@ -1192,6 +1192,21 @@ func (mr *MockSPDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange(startO
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceChecksumByObjectIDRange", reflect.TypeOf((*MockSPDB)(nil).ListReplicatePieceChecksumByObjectIDRange), startObjectID, endObjectID)
 }
 
+// ListReplicatePieceSegments mocks base method.
+func (m *MockSPDB) ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListReplicatePieceSegments", objectID, redundancyIdx, version)
+	ret0, _ := ret[0].([]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListReplicatePieceSegments indicates an expected call of ListReplicatePieceSegments.
+func (mr *MockSPDBMockRecorder) ListReplicatePieceSegments(objectID, redundancyIdx, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceSegments", reflect.TypeOf((*MockSPDB)(nil).ListReplicatePieceSegments), objectID, redundancyIdx, version)
+}
+
 // ListShadowIntegrityMeta mocks base method.
 func (m *MockSPDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
@@ -2364,6 +2379,21 @@ func (m *MockSignatureDB) ListReplicatePieceChecksumByObjectIDRange(startObjectI
 func (mr *MockSignatureDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceChecksumByObjectIDRange", reflect.TypeOf((*MockSignatureDB)(nil).ListReplicatePieceChecksumByObjectIDRange), startObjectID, endObjectID)
+}
+
+// ListReplicatePieceSegments mocks base method.
+func (m *MockSignatureDB) ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListReplicatePieceSegments", objectID, redundancyIdx, version)
+	ret0, _ := ret[0].([]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListReplicatePieceSegments indicates an expected call of ListReplicatePieceSegments.
+func (mr *MockSignatureDBMockRecorder) ListReplicatePieceSegments(objectID, redundancyIdx, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceSegments", reflect.TypeOf((*MockSignatureDB)(nil).ListReplicatePieceSegments), objectID, redundancyIdx, version)
 }
 
 // ListShadowIntegrityMeta mocks base method.

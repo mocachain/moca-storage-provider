@@ -103,6 +103,8 @@ type SignatureDB interface {
 	GetAllReplicatePieceChecksum(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error)
 	// GetAllReplicatePieceChecksumOptimized gets all piece hashes of the version of the object, in segment order.
 	GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error)
+	// ListReplicatePieceSegments lists the segments that have a piece hash of the version of the object, in order.
+	ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error)
 	// DeleteReplicatePieceChecksum deletes piece hashes.
 	DeleteReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) (err error)
 	// DeleteAllReplicatePieceChecksum deletes all piece hashes.

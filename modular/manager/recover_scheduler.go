@@ -13,6 +13,7 @@ import (
 
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
@@ -118,10 +119,31 @@ func (m *ManageModular) releaseRecovery(vgfID, gvgID uint32) error {
 }
 
 func (m *ManageModular) releaseGVGRecovery(gvgID uint32) error {
+	m.recoverRecordMux.Lock()
+	defer m.recoverRecordMux.Unlock()
 	if err := m.baseApp.GfSpDB().DeleteRecoverFailedObjectsByGVG(gvgID); err != nil {
 		return err
 	}
-	return m.baseApp.GfSpDB().DeleteRecoverGVGStats(gvgID)
+	if err := m.baseApp.GfSpDB().DeleteRecoverGVGStats(gvgID); err != nil {
+		return err
+	}
+	m.dropRecoveryTasks(gvgID)
+	return nil
+}
+
+// recordFailedObject notes that the recovery of an object failed, while the GVG of the object has a recovery.
+func (m *ManageModular) recordFailedObject(object *spdb.RecoverFailedObject) error {
+	m.recoverRecordMux.Lock()
+	defer m.recoverRecordMux.Unlock()
+	_, err := m.baseApp.GfSpDB().GetRecoverGVGStats(object.VirtualGroupID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Infow("the recovery of the gvg is released", "gvg_id", object.VirtualGroupID, "object_id", object.ObjectID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return m.baseApp.GfSpDB().InsertRecoverFailedObject(object)
 }
 
 // holdsSlot reports whether the SP is, on chain, the primary SP of the family or, when no family is
@@ -266,6 +288,7 @@ func (s *RecoverGVGScheduler) Start() {
 		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			log.Infow("the gvg recovery is released", "gvg_id", s.gvgID)
+			s.manager.dropRecoveryTasks(s.gvgID) // those of a batch that was being queued during the release
 			return
 		}
 		if err != nil {
@@ -327,16 +350,17 @@ func (s *RecoverGVGScheduler) Start() {
 
 			log.Infow("starting to recover object", "object_id", objectID, "segment_count", segmentCount)
 
-			curRecoveryTaskNum := s.manager.recoveryQueue.Len()
+			curRecoveryTaskNum := s.manager.recoveryQueueLen()
 			if int(segmentCount) >= recoveryCompacity {
 				o := &spdb.RecoverFailedObject{
 					ObjectID:        objectID,
 					VirtualGroupID:  object.Gvg.Id,
 					RedundancyIndex: gvgStats.RedundancyIndex,
 				}
-				err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(o)
+				err = s.manager.recordFailedObject(o)
 				if err != nil {
 					log.Errorw("failed to insert recover_failed_object", "object_id", objectID, "error", err)
+					exceedLimit = true
 					break
 				}
 				log.Infow("inserted recover failed object record to DB", "object_id", o.ObjectID)
@@ -355,7 +379,7 @@ func (s *RecoverGVGScheduler) Start() {
 					VirtualGroupID:  object.Gvg.Id,
 					RedundancyIndex: gvgStats.RedundancyIndex,
 				}
-				if err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
+				if err = s.manager.recordFailedObject(failedObject); err != nil {
 					log.Errorw("failed to record recovery enqueue failure", "object_id", objectID, "error", err)
 				}
 				exceedLimit = true
@@ -384,9 +408,9 @@ func (s *RecoverGVGScheduler) queueRecoveryObject(objectInfo *types.ObjectInfo, 
 		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, s.redundancyIndex, maxSegmentSize, MaxRecoveryTime, maxRecoveryRetry)
 		task.SetBySuccessorSP(true)
 		task.SetGVGID(s.gvgID)
-		if err := s.manager.recoveryQueue.Push(task); err != nil {
+		if err := s.manager.recoveryQueuePush(task); err != nil {
 			log.Errorw("failed to push to recovery queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			if errors.Is(err, ErrRepeatedTask) {
+			if errors.Is(err, gfsptqueue.ErrTaskRepeated) {
 				continue
 			}
 			return false
@@ -428,7 +452,7 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 					VirtualGroupID:  s.gvgID,
 					RedundancyIndex: s.redundancyIndex,
 				}
-				if err := s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
+				if err := s.manager.recordFailedObject(failedObject); err != nil {
 					log.Errorw("failed to insert recover_failed_object", "object_id", object.objectID, "error", err)
 					processed = false
 					break
@@ -477,6 +501,8 @@ type RecoverFailedObjectScheduler struct {
 	// reserved the slot again.
 	reservedAt []*spdb.RecoverGVGStats
 	verifiedAt uint64
+	// tries has the last try of each failed object: the number of segments that it was to recover.
+	tries map[objectVersion]int
 }
 
 func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32, verified *atomic.Uint64) *RecoverFailedObjectScheduler {
@@ -495,6 +521,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 		log.Errorw("failed to list recover gvg stats", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
 	}
 
+	s.tries = make(map[objectVersion]int)
 	ticker := time.NewTicker(recoverFailedObjectInterval)
 	defer func() {
 		ticker.Stop()
@@ -524,7 +551,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 			}
 			continue
 		}
-		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(maxRecoveryRetry, recoverBatchSize)
+		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(maxRecoveryRetry-1, recoverBatchSize)
 		if err != nil {
 			log.Errorw("failed to get recover failed object from DB")
 			continue
@@ -562,6 +589,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 			if verified {
 				log.Infow("object has been recovered", "object", objectInfo)
 				s.manager.recoverObjectStats.remove(objectInfo.Id.Uint64(), objectInfo.Version)
+				delete(s.tries, objectVersion{objectID: o.ObjectID, version: objectInfo.GetVersion()})
 				err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(o.ObjectID)
 				if err != nil {
 					log.Errorw("failed to delete recover failed object entry", "object_id", o.ObjectID)
@@ -572,14 +600,9 @@ func (s *RecoverFailedObjectScheduler) Start() {
 
 			s.seedFailedObjectStats(objectInfo, segmentCount)
 
-			if !s.queueFailedObjectRecovery(objectInfo, storageParams, o, storageParams.GetMaxSegmentSize(), segmentCount) {
+			if err = s.retryFailedObject(objectInfo, storageParams, o, segmentCount); err != nil {
+				log.Errorw("failed to queue the recovery of the object", "object_id", o.ObjectID, "error", err)
 				break out
-			}
-			o.RetryTime++
-			err = s.manager.baseApp.GfSpDB().UpdateRecoverFailedObject(o)
-			if err != nil {
-				log.Errorw("failed to update the recover failed object", "object_id", objectInfo.Id)
-				break
 			}
 		}
 	}
@@ -709,36 +732,75 @@ func (s *RecoverFailedObjectScheduler) recovered() bool {
 	return true
 }
 
-// queueFailedObjectRecovery re-queues the recovery tasks for a previously failed
-// object's segments that have not been recovered yet. It returns false if any
-// segment could not be verified or enqueued, so the caller leaves the object's
-// retry count untouched and re-attempts the whole object again on the next pass,
-// instead of treating a partial, failed attempt as a completed one.
-func (s *RecoverFailedObjectScheduler) queueFailedObjectRecovery(objectInfo *types.ObjectInfo, storageParams *types.Params, o *spdb.RecoverFailedObject, maxSegmentSize uint64, segmentCount uint32) bool {
+// retryFailedObject starts the next try of a previously failed object once no segment of its last try is in the queue
+// or handed out. The checksum records are read after that, so that they include those of the last try.
+// A try that ended without a new checksum record counts as a retry, and the last retry is not followed by another try.
+// After an error the object is tried again on the next pass.
+func (s *RecoverFailedObjectScheduler) retryFailedObject(objectInfo *types.ObjectInfo, storageParams *types.Params, o *spdb.RecoverFailedObject, segmentCount uint32) error {
 	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
-		_, err := s.manager.baseApp.GfSpDB().GetReplicatePieceChecksum(objectInfo.Id.Uint64(), segmentIdx, o.RedundancyIndex)
-		if err == nil {
-			log.Infow("piece is already recovered,", "object_id", objectInfo.Id, "segmentIdx", segmentIdx)
-			continue
+		if s.manager.recoveryQueueHas(gfsptask.GfSpRecoverPieceTaskKey(objectInfo.GetBucketName(), objectInfo.GetObjectName(),
+			objectInfo.Id.String(), segmentIdx, o.RedundancyIndex)) {
+			log.Debugw("the last try of the object is still running", "object_id", o.ObjectID, "segment_idx", segmentIdx)
+			return nil
 		}
-		if err != gorm.ErrRecordNotFound {
-			log.Infow("failed to get piece hash from DB", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			return false
-		}
+	}
+	missing, err := s.missingSegments(objectInfo, o.RedundancyIndex, segmentCount)
+	if err != nil {
+		return err
+	}
+	tasks := make([]*gfsptask.GfSpRecoverPieceTask, 0, len(missing))
+	for _, segmentIdx := range missing {
 		task := &gfsptask.GfSpRecoverPieceTask{}
-		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, o.RedundancyIndex, maxSegmentSize, MaxRecoveryTime, maxRecoveryRetry)
+		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, o.RedundancyIndex, storageParams.GetMaxSegmentSize(), MaxRecoveryTime, maxRecoveryRetry)
 		task.SetBySuccessorSP(true)
 		task.SetGVGID(o.VirtualGroupID)
-		if err := s.manager.recoveryQueue.Push(task); err != nil {
-			log.Errorw("failed to push to recovery queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			if errors.Is(err, ErrRepeatedTask) {
-				continue
-			}
-			return false
-		}
-		log.Infow("pushed piece to recover queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx)
+		tasks = append(tasks, task)
 	}
-	return true
+
+	version := objectVersion{objectID: o.ObjectID, version: objectInfo.GetVersion()}
+	if last, ok := s.tries[version]; ok && len(missing) >= last {
+		o.RetryTime++
+		if err = s.manager.baseApp.GfSpDB().UpdateRecoverFailedObject(o); err != nil {
+			return err
+		}
+		delete(s.tries, version)
+		if o.RetryTime >= maxRecoveryRetry {
+			log.Errorw("the object could not be recovered", "object_id", o.ObjectID, "missing_segments", len(missing))
+			return nil
+		}
+	}
+
+	for i, task := range tasks {
+		if err = s.manager.recoveryQueuePush(task); err != nil {
+			if i == 0 {
+				return err
+			}
+			log.Infow("the rest of the object waits for the next try", "object_id", o.ObjectID, "queued", i, "missing_segments", len(missing), "error", err)
+			break
+		}
+	}
+	s.tries[version] = len(missing)
+	log.Infow("started a try of the object", "object_id", o.ObjectID, "retry", o.RetryTime, "missing_segments", len(missing))
+	return nil
+}
+
+// missingSegments returns the segments of the object that have no checksum record of its version yet. If every segment
+// has one, it returns the last segment, whose task writes the integrity record of the object.
+func (s *RecoverFailedObjectScheduler) missingSegments(objectInfo *types.ObjectInfo, redundancyIndex int32, segmentCount uint32) ([]uint32, error) {
+	recorded, err := s.manager.baseApp.GfSpDB().ListReplicatePieceSegments(objectInfo.Id.Uint64(), redundancyIndex, objectInfo.GetVersion())
+	if err != nil {
+		return nil, err
+	}
+	missing := make([]uint32, 0, segmentCount)
+	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
+		if _, ok := slices.BinarySearch(recorded, segmentIdx); !ok {
+			missing = append(missing, segmentIdx)
+		}
+	}
+	if len(missing) == 0 && segmentCount > 0 {
+		missing = append(missing, segmentCount-1)
+	}
+	return missing, nil
 }
 
 // seedFailedObjectStats registers stats for objectInfo's current version if it
@@ -925,7 +987,7 @@ func (s *VerifyGVGScheduler) verifyObject(objectID uint64) error {
 	}
 	log.Errorw("verified object has not been recovered yet", "object", objectInfo)
 	s.verifyFailedObjects[objectID] = struct{}{}
-	return s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(&spdb.RecoverFailedObject{
+	return s.manager.recordFailedObject(&spdb.RecoverFailedObject{
 		ObjectID:        objectID,
 		VirtualGroupID:  s.gvgID,
 		RedundancyIndex: s.redundancyIndex,

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -71,7 +70,10 @@ func (m *ManageModular) DispatchTask(ctx context.Context, limit rcmgr.Limit) (ta
 			dispatchTask.SetError(nil)
 			dispatchTask.SetUpdateTime(time.Now().Unix())
 			dispatchTask.SetAddress(util.GetRPCRemoteAddress(ctx))
-			m.repushTask(dispatchTask)
+			if !m.repushTask(dispatchTask) {
+				log.CtxInfow(ctx, "skip a task that was dropped", "key_info", dispatchTask.Info())
+				continue
+			}
 			log.CtxDebugw(ctx, "dispatch task to executor", "key_info", dispatchTask.Info())
 			return dispatchTask, nil
 		}
@@ -917,8 +919,8 @@ func (m *ManageModular) HandleRecoverPieceTask(ctx context.Context, task task.Re
 		if task.BySuccessorSP() {
 			objectID := task.GetObjectInfo().Id.Uint64()
 			m.recoverObjectStats.addSegmentRecord(objectID, task.GetObjectInfo().Version, true, task.GetSegmentIdx())
-			return nil
 		}
+		return nil
 	}
 
 	if task.Error() != nil {
@@ -932,7 +934,7 @@ func (m *ManageModular) HandleRecoverPieceTask(ctx context.Context, task task.Re
 	}
 
 	task.SetUpdateTime(time.Now().Unix())
-	if err := m.recoveryQueue.Push(task); err != nil {
+	if err := m.recoveryQueuePush(task); err != nil {
 		log.CtxErrorw(ctx, "failed to push recovery object task to queue", "task_info", task.Info(), "error", err)
 		return err
 	}
@@ -943,23 +945,16 @@ func (m *ManageModular) HandleRecoverPieceTask(ctx context.Context, task task.Re
 }
 
 func (m *ManageModular) handleFailedRecoverPieceTask(ctx context.Context, handleTask task.RecoveryPieceTask) error {
-	oldTask := m.recoveryQueue.PopByKey(handleTask.Key())
+	oldTask, err := m.recoveryQueueRetry(handleTask.Key())
 	if oldTask == nil {
 		log.CtxErrorw(ctx, "task has been canceled", "task_info", handleTask.Info())
 		return ErrCanceledTask
 	}
 	handleTask = oldTask.(task.RecoveryPieceTask)
 	if !handleTask.ExceedRetry() {
-		handleTask.SetUpdateTime(time.Now().Unix())
-		err := m.recoveryQueue.Push(handleTask)
 		log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", err)
 	} else {
-		if !slices.Contains(m.recoveryFailedList, handleTask.GetObjectInfo().ObjectName) {
-			m.recoveryFailedList = append(m.recoveryFailedList, handleTask.GetObjectInfo().ObjectName)
-		}
-		m.recoverMtx.Lock()
-		delete(m.recoveryTaskMap, handleTask.Key().String())
-		m.recoverMtx.Unlock()
+		m.endFailedRecovery(handleTask)
 
 		if handleTask.BySuccessorSP() {
 			objectID := handleTask.GetObjectInfo().Id.Uint64()
@@ -970,7 +965,7 @@ func (m *ManageModular) handleFailedRecoverPieceTask(ctx context.Context, handle
 					VirtualGroupID:  handleTask.GetGVGID(),
 					RedundancyIndex: handleTask.GetEcIdx(),
 				}
-				err := m.baseApp.GfSpDB().InsertRecoverFailedObject(object)
+				err := m.recordFailedObject(object)
 				if err != nil {
 					log.CtxErrorw(ctx, "failed to insert recover failed object entry", "task_info", handleTask.Info(), "error", err)
 					return ErrGfSpDBWithDetail("failed to insert recover failed object entry, task_info: " + handleTask.Info() + ", error: " + err.Error())

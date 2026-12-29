@@ -450,6 +450,22 @@ func TestPromoteShadowObjectIntegrityAtOnce(t *testing.T) {
 	}
 }
 
+// Two of three segments have a checksum of version 1 when version 2 stores its checksum of the second one.
+func TestListReplicatePieceSegmentsOfVersion(t *testing.T) {
+	store := oldVersionTestStore(t)
+	for _, record := range []struct {
+		segment uint32
+		version int64
+	}{{0, 1}, {1, 1}, {1, 2}} {
+		require.NoError(t, store.SetReplicatePieceChecksum(oldVersionTestObjectID, record.segment, -1, []byte("checksum"), record.version))
+	}
+	for version, want := range map[int64][]uint32{1: {0}, 2: {1}, 3: {}} {
+		segments, err := store.ListReplicatePieceSegments(oldVersionTestObjectID, -1, version)
+		require.NoError(t, err)
+		require.Equal(t, want, segments, "version %d", version)
+	}
+}
+
 // afterOldVersionTestRead runs the function once, after the first read of the table in a transaction.
 func afterOldVersionTestRead(t *testing.T, store *SpDBImpl, table string, run func()) {
 	t.Helper()

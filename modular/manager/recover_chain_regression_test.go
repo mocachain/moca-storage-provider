@@ -29,6 +29,7 @@ func TestVerifyObjectRejectsMatchingRowWhenChainDiffers(t *testing.T) {
 	}, nil).AnyTimes()
 	m.baseApp.SetConsensus(chain)
 
+	db.EXPECT().GetRecoverGVGStats(uint32(7)).Return(&spdb.RecoverGVGStats{VirtualGroupID: 7, RedundancyIndex: -1}, nil)
 	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 701, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
 	scheduler := NewVerifyGVGScheduler(m, 7, -1, new(atomic.Uint64))
 

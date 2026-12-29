@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -11,7 +12,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,8 +23,12 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 )
 
@@ -444,6 +451,157 @@ func TestResumeRecoveries_ReleasesRecoveryWithoutReservation(t *testing.T) {
 			require.Zero(t, run.reserves+run.completes)
 			require.Zero(t, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers still running")
 		})
+	})
+}
+
+// After the release of a recovery its tasks are gone, and no report and no scheduler records a failed object for it. The
+// recovery of another GVG and the one of a piece for a download go on.
+func TestReleaseGVGRecovery_LeavesNothingBehind(t *testing.T) {
+	ctx := context.Background()
+	m := setup(t)
+	run := newSwapInRun(t, m, 4, 0)
+	db := m.baseApp.GfSpDB().(*spdb.MockSPDB)
+	db.EXPECT().InsertRecoverFailedObject(gomock.Any()).DoAndReturn(func(o *spdb.RecoverFailedObject) error {
+		run.mu.Lock()
+		defer run.mu.Unlock()
+		run.failed[o.ObjectID] = o.VirtualGroupID
+		return nil
+	}).AnyTimes()
+	m.recoverObjectStats = NewObjectsSegmentsStats()
+	m.recoveryTaskMap = make(map[string]string)
+	m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 100)
+	m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	newTask := func(objectID uint64, gvgID uint32, bySuccessor bool) *gfsptask.GfSpRecoverPieceTask {
+		task := &gfsptask.GfSpRecoverPieceTask{}
+		task.InitRecoverPieceTask(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(objectID), ObjectName: fmt.Sprint(objectID)}, &storagetypes.Params{},
+			coretask.DefaultSmallerPriority, 0, -1, 1, MaxRecoveryTime, 1)
+		task.SetBySuccessorSP(bySuccessor)
+		task.SetGVGID(gvgID)
+		m.recoverObjectStats.put(objectID, 0, 1)
+		return task
+	}
+	running, waiting, other, download := newTask(51, 5, true), newTask(52, 5, true), newTask(61, 6, true), newTask(53, 5, false)
+	for _, task := range []*gfsptask.GfSpRecoverPieceTask{running, waiting, other, download} {
+		require.NoError(t, m.HandleRecoverPieceTask(ctx, task))
+	}
+	fail := func(task *gfsptask.GfSpRecoverPieceTask) error {
+		base := *task.Task
+		report := *task
+		report.Task = &base
+		report.SetError(errors.New("no piece"))
+		return m.HandleRecoverPieceTask(ctx, &report)
+	}
+	for _, task := range []*gfsptask.GfSpRecoverPieceTask{running, waiting, other, download} {
+		task.SetRetry(task.GetMaxRetry() + 1) // in its last run
+	}
+
+	require.NoError(t, m.releaseGVGRecovery(5))
+
+	require.ErrorIs(t, fail(running), ErrCanceledTask)
+	require.False(t, m.recoveryQueue.Has(waiting.Key()))
+	require.True(t, m.recoveryQueue.Has(download.Key()))
+	require.Len(t, m.recoveryTaskMap, 2)
+	require.NoError(t, m.recordFailedObject(&spdb.RecoverFailedObject{ObjectID: 54, VirtualGroupID: 5}))
+	require.NoError(t, fail(other))
+	require.Equal(t, map[uint64]uint32{6: 6, 61: 6}, run.failed)
+}
+
+// A task that waits for an executor during the release of its recovery reaches none, also if the same piece is recovered
+// anew by then.
+func TestReleaseGVGRecovery_DropsTheTaskThatWaitsForAnExecutor(t *testing.T) {
+	for name, resumed := range map[string]bool{"released": false, "released and started again": true} {
+		t.Run(name, func(t *testing.T) {
+			m := setup(t)
+			newSwapInRun(t, m, 4, 0)
+			m.recoveryTaskMap = make(map[string]string)
+			m.taskCh = make(chan coretask.Task, 4)
+			m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 100)
+			m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+			m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+			newTask := func(objectID uint64, gvgID uint32, bySuccessor bool) *gfsptask.GfSpRecoverPieceTask {
+				task := &gfsptask.GfSpRecoverPieceTask{}
+				task.InitRecoverPieceTask(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(objectID)}, &storagetypes.Params{},
+					coretask.DefaultSmallerPriority, 0, -1, 1, MaxRecoveryTime, 1)
+				task.SetBySuccessorSP(bySuccessor)
+				task.SetGVGID(gvgID)
+				return task
+			}
+			handOut := func(task *gfsptask.GfSpRecoverPieceTask) {
+				require.NoError(t, m.recoveryQueuePush(task))
+				m.backUpTask()
+			}
+			released, download, other := newTask(51, 5, true), newTask(53, 5, false), newTask(61, 6, true)
+			handOut(released)
+			handOut(download)
+			handOut(other)
+			require.Len(t, m.taskCh, 3)
+
+			require.NoError(t, m.releaseGVGRecovery(5))
+
+			require.False(t, m.recoveryQueueHas(released.Key()))
+			require.Equal(t, 2, m.recoveryQueueLen())
+			want := []coretask.Task{download, other}
+			if resumed {
+				again := newTask(51, 5, true)
+				handOut(again)
+				want = append(want, again)
+			}
+			for _, task := range want {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				got, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
+				cancel()
+				require.NoError(t, err)
+				require.Same(t, task, got)
+			}
+			require.Empty(t, m.taskCh)
+			require.Empty(t, m.recoveryDropped)
+			require.Equal(t, len(want), m.recoveryQueue.Len())
+		})
+	}
+}
+
+func TestRecoverGVGScheduler_DropsTheBatchQueuedDuringARelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := setup(t)
+		m.recoverObjectStats = NewObjectsSegmentsStats()
+		m.recoveryTaskMap = make(map[string]string)
+		m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 100)
+		m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+		m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+		ctrl := gomock.NewController(t)
+		con, db, client := consensus.NewMockConsensus(ctrl), spdb.NewMockSPDB(ctrl), gfspclient.NewMockGfSpClientAPI(ctrl)
+		m.baseApp.SetConsensus(con)
+		m.baseApp.SetGfSpDB(db)
+		m.baseApp.SetGfSpClient(client)
+		released := false
+		db.EXPECT().GetRecoverGVGStats(uint32(9)).DoAndReturn(func(uint32) (*spdb.RecoverGVGStats, error) {
+			if released {
+				return nil, gorm.ErrRecordNotFound
+			}
+			return &spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Limit: 10, Status: spdb.Processing}, nil
+		}).AnyTimes()
+		db.EXPECT().UpdateRecoverGVGStats(gomock.Any()).Return(nil).AnyTimes()
+		db.EXPECT().DeleteRecoverFailedObjectsByGVG(uint32(9)).Return(nil)
+		db.EXPECT().DeleteRecoverGVGStats(uint32(9)).DoAndReturn(func(uint32) error { released = true; return nil })
+		client.EXPECT().ListObjectsInGVG(gomock.Any(), uint32(9), uint64(0), uint32(10)).Return([]*metadatatypes.ObjectDetails{{
+			Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(91), PayloadSize: 25}},
+			Gvg:    &virtualgrouptypes.GlobalVirtualGroup{Id: 9},
+		}}, nil)
+		con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, int64) (*storagetypes.Params, error) {
+			require.NoError(t, m.releaseGVGRecovery(9))
+			return &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil
+		})
+		queued := make(chan int, 1)
+		go func() {
+			time.Sleep(recoverInterval + time.Second)
+			queued <- m.recoveryQueueLen()
+		}()
+
+		NewRecoverGVGScheduler(m, 9, 1).Start()
+
+		require.Equal(t, 3, <-queued)
+		require.Zero(t, m.recoveryQueueLen())
 	})
 }
 

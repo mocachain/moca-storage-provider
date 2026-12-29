@@ -3,6 +3,10 @@ package manager
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -19,6 +23,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
@@ -196,12 +201,15 @@ func runRecoveryBatch(t *testing.T, tc recoveryBatchCase) {
 }
 
 func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *testing.T) {
-	for name, enqueueErr := range map[string]error{
-		"ordinary_error":    errors.New("queue unavailable"),
-		"queue_full":        gfsptqueue.ErrTaskQueueExceed,
-		"duplicate":         ErrRepeatedTask,
-		"already_recovered": nil,
-		"checksum_error":    errors.New("checksum query failed"),
+	for name, tc := range map[string]struct {
+		enqueueErr error
+		tried      bool // the first pass starts a try, and the second one finds it over without a new record
+	}{
+		"ordinary_error":    {enqueueErr: errors.New("queue unavailable"), tried: true},
+		"queue_full":        {enqueueErr: gfsptqueue.ErrTaskQueueExceed, tried: true},
+		"still_queued":      {},
+		"already_recovered": {tried: true},
+		"checksum_error":    {enqueueErr: errors.New("checksum query failed")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -219,33 +227,42 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 				con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), int64(7)).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil).AnyTimes()
 				completeSwapIn := reservedSwapIn(con, db, 1)
 				persisted := spdb.RecoverFailedObject{ObjectID: 100, VirtualGroupID: 1, RetryTime: 2}
-				db.EXPECT().GetRecoverFailedObjects(uint32(maxRecoveryRetry), uint32(recoverBatchSize)).DoAndReturn(func(uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
+				db.EXPECT().GetRecoverFailedObjects(uint32(maxRecoveryRetry-1), uint32(recoverBatchSize)).DoAndReturn(func(uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
 					copy := persisted
 					return []*spdb.RecoverFailedObject{&copy}, nil
 				}).Times(2)
 				con.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100), Version: 2, PayloadSize: 11, UpdatedAt: 7}, nil).Times(2)
-				db.EXPECT().GetObjectIntegrity(uint64(100), int32(0)).Return(nil, gorm.ErrRecordNotFound).Times(2)
-				round := 0
-				db.EXPECT().GetReplicatePieceChecksum(uint64(100), uint32(0), int32(0)).DoAndReturn(func(uint64, uint32, int32) ([]byte, error) {
+				round, reads := 0, 2
+				if name == "still_queued" {
+					reads = 1 // after the last try has ended
+				}
+				db.EXPECT().GetObjectIntegrity(uint64(100), int32(0)).DoAndReturn(func(uint64, int32) (*spdb.IntegrityMeta, error) {
 					round++
-					if name == "already_recovered" {
-						return []byte("checksum"), nil
-					}
 					return nil, gorm.ErrRecordNotFound
 				}).Times(2)
-				db.EXPECT().GetReplicatePieceChecksum(uint64(100), uint32(1), int32(0)).DoAndReturn(func(uint64, uint32, int32) ([]byte, error) {
+				db.EXPECT().ListReplicatePieceSegments(uint64(100), int32(0), int64(2)).DoAndReturn(func(uint64, int32, int64) ([]uint32, error) {
 					if name == "checksum_error" && round == 1 {
-						return nil, enqueueErr
+						return nil, tc.enqueueErr
 					}
 					if name == "already_recovered" {
-						return []byte("checksum"), nil
+						return []uint32{0, 1}, nil
 					}
-					return nil, gorm.ErrRecordNotFound
-				}).Times(2)
-				if name != "already_recovered" {
+					return nil, nil
+				}).Times(reads)
+				queue.EXPECT().Has(gomock.Any()).DoAndReturn(func(key coretask.TKey) bool {
+					second := &gfsptask.GfSpRecoverPieceTask{}
+					second.InitRecoverPieceTask(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(100)}, &storagetypes.Params{}, 0, 1, 0, 0, 0, 0)
+					return name == "still_queued" && round == 1 && key == second.Key()
+				}).AnyTimes()
+				if name == "already_recovered" {
+					queue.EXPECT().Push(gomock.Any()).DoAndReturn(func(task coretask.Task) error {
+						assert.Equal(t, uint32(1), task.(coretask.RecoveryPieceTask).GetSegmentIdx(), "only the last segment is recovered again")
+						return nil
+					}).Times(2)
+				} else {
 					queue.EXPECT().Push(gomock.Any()).DoAndReturn(func(task coretask.Task) error {
 						if task.(coretask.RecoveryPieceTask).GetSegmentIdx() == 1 && round == 1 {
-							return enqueueErr
+							return tc.enqueueErr
 						}
 						return nil
 					}).AnyTimes()
@@ -257,21 +274,16 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 				synctest.Wait()
 				time.Sleep(20 * time.Second)
 				synctest.Wait()
-				consumesRound := name == "duplicate" || name == "already_recovered"
-				if consumesRound {
-					assert.Equal(t, 1, updates)
-					assert.Equal(t, 3, persisted.RetryTime)
-				} else {
-					assert.Zero(t, updates, "partial enqueue or checksum failure must not consume an object retry")
-					assert.Equal(t, 2, persisted.RetryTime)
-				}
+				assert.Zero(t, updates, "partial enqueue or checksum failure must not consume an object retry")
+				assert.Equal(t, 2, persisted.RetryTime)
 				time.Sleep(20 * time.Second)
 				synctest.Wait()
-				if consumesRound {
-					assert.Equal(t, 4, persisted.RetryTime)
-				} else {
-					assert.Equal(t, 3, persisted.RetryTime)
+				if tc.tried {
 					assert.Equal(t, 1, updates)
+					assert.Equal(t, 3, persisted.RetryTime)
+				} else {
+					assert.Zero(t, updates)
+					assert.Equal(t, 2, persisted.RetryTime)
 				}
 				completeSwapIn()
 				time.Sleep(20 * time.Second)
@@ -280,6 +292,197 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 			})
 		})
 	}
+}
+
+// No segment of the three objects can be recovered, and no task gets an answer. The first object does not fit into the
+// queue. The manager hands out one task a second and an executor asks for one every ask seconds.
+func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.T) {
+	const allRuns = maxRecoveryRetry * maxRecoveryRetry
+	cases := []struct {
+		name  string
+		ask   int
+		sizes map[uint64]uint64
+	}{
+		{name: "an executor is always free", ask: 1, sizes: map[uint64]uint64{100: 400, 101: 10, 102: 250}},
+		{name: "every executor is busy for longer than a check", ask: 60, sizes: map[uint64]uint64{101: 10}},
+		{name: "more tasks than the executors can take", ask: 7, sizes: map[uint64]uint64{101: 10, 102: 250}},
+		{name: "no executor asks", sizes: map[uint64]uint64{101: 10, 102: 250}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := setup(t)
+				ctrl := gomock.NewController(t)
+				db, con := spdb.NewMockSPDB(ctrl), consensus.NewMockConsensus(ctrl)
+				m.baseApp.SetGfSpDB(db)
+				m.baseApp.SetConsensus(con)
+				m.recoverObjectStats = NewObjectsSegmentsStats()
+				m.taskCh = make(chan coretask.Task, 100)
+				m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", 30)
+				m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+				m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+				con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil).AnyTimes()
+				con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (*storagetypes.ObjectInfo, error) {
+					objectID := sdkmath.NewUintFromString(id)
+					return &storagetypes.ObjectInfo{Id: objectID, PayloadSize: tt.sizes[objectID.Uint64()]}, nil
+				}).AnyTimes()
+				completeSwapIn := reservedSwapIn(con, db, 1)
+
+				var mu sync.Mutex
+				retries, runs := map[uint64]int{}, map[string]int{}
+				db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).DoAndReturn(func(retry, _ uint32) (failed []*spdb.RecoverFailedObject, err error) {
+					mu.Lock()
+					defer mu.Unlock()
+					for _, id := range slices.Sorted(maps.Keys(tt.sizes)) {
+						if retries[id] <= int(retry) {
+							failed = append(failed, &spdb.RecoverFailedObject{ObjectID: id, VirtualGroupID: 1, RetryTime: retries[id]})
+						}
+					}
+					return failed, nil
+				}).AnyTimes()
+				db.EXPECT().UpdateRecoverFailedObject(gomock.Any()).DoAndReturn(func(o *spdb.RecoverFailedObject) error {
+					mu.Lock()
+					defer mu.Unlock()
+					retries[o.ObjectID] = o.RetryTime
+					if o.RetryTime == maxRecoveryRetry {
+						assert.Equal(t, allRuns, runs[firstSegmentKey(o.ObjectID)], "runs of the first segment of object %d when it is given up", o.ObjectID)
+					}
+					return nil
+				}).AnyTimes()
+				db.EXPECT().GetObjectIntegrity(gomock.Any(), int32(0)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+				db.EXPECT().ListReplicatePieceSegments(gomock.Any(), int32(0), int64(0)).Return(nil, nil).AnyTimes()
+
+				done := make(chan struct{})
+				go func() { NewRecoverFailedObjectScheduler(m, 0, 1, new(atomic.Uint64)).Start(); close(done) }()
+				for second := 1; second <= 6*3600; second++ {
+					time.Sleep(time.Second)
+					m.backUpTask()
+					assert.LessOrEqual(t, m.recoveryQueueLen(), m.recoveryQueue.Cap())
+					if tt.ask == 0 || second%tt.ask != 0 || len(m.taskCh) == 0 {
+						continue
+					}
+					task, err := m.DispatchTask(context.Background(), &rcmgr.Unlimited{})
+					assert.NoError(t, err)
+					mu.Lock()
+					runs[task.Key().String()]++
+					mu.Unlock()
+				}
+				completeSwapIn()
+				<-done
+
+				if tt.ask == 0 {
+					assert.Empty(t, retries, "nothing was tried")
+					assert.Equal(t, 26, m.recoveryQueueLen(), "one task for each segment")
+					return
+				}
+				for id := range tt.sizes {
+					assert.Equal(t, maxRecoveryRetry, retries[id], "object %d", id)
+				}
+				for key, times := range runs {
+					assert.LessOrEqual(t, times, allRuns, key)
+				}
+			})
+		})
+	}
+}
+
+func firstSegmentKey(objectID uint64) string {
+	return gfsptask.GfSpRecoverPieceTaskKey("", "", sdkmath.NewUint(objectID).String(), 0, 0).String()
+}
+
+// A task that is handed out keeps its key and its place in the recovery queue until it is back.
+func TestManageModular_RecoveryTaskKeepsItsPlace(t *testing.T) {
+	newTask := newRecoveryTask
+	m := setup(t)
+	m.taskCh = make(chan coretask.Task, 2)
+	m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", 2)
+	m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	ctx, first, second := context.Background(), newTask(1), newTask(2)
+	assert.NoError(t, m.recoveryQueuePush(first))
+	m.backUpTask()
+
+	assert.Len(t, m.taskCh, 1)
+	assert.True(t, m.TaskRecovering(ctx, first))
+	assert.Equal(t, 1, m.recoveryQueueLen())
+	assert.Equal(t, gfsptqueue.ErrTaskRepeated, m.recoveryQueuePush(newTask(1)))
+	assert.NoError(t, m.recoveryQueuePush(second))
+	assert.Equal(t, gfsptqueue.ErrTaskQueueExceed, m.recoveryQueuePush(newTask(3)))
+
+	got, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
+	assert.NoError(t, err)
+	assert.Equal(t, coretask.Task(first), got)
+	assert.True(t, m.recoveryQueue.Has(first.Key()), "back in the queue while it runs")
+	assert.Equal(t, 2, m.recoveryQueueLen())
+
+	failed := newTask(1)
+	failed.SetError(mockErr)
+	assert.NoError(t, m.HandleRecoverPieceTask(ctx, failed))
+	assert.True(t, m.TaskRecovering(ctx, first), "waits for its next run")
+	first.SetRetry(maxRecoveryRetry)
+	assert.True(t, m.TaskRecovering(ctx, first), "its last run has not ended")
+	assert.NoError(t, m.HandleRecoverPieceTask(ctx, failed))
+	assert.False(t, m.TaskRecovering(ctx, first), "its last run failed")
+	assert.Equal(t, ErrCanceledTask, m.HandleRecoverPieceTask(ctx, failed))
+}
+
+func newRecoveryTask(objectID uint64) *gfsptask.GfSpRecoverPieceTask {
+	task := &gfsptask.GfSpRecoverPieceTask{}
+	task.InitRecoverPieceTask(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(objectID), ObjectName: fmt.Sprintf("object%d", objectID), PayloadSize: 10},
+		&storagetypes.Params{}, coretask.DefaultSmallerPriority, 0, 0, 10, MaxRecoveryTime, maxRecoveryRetry)
+	return task
+}
+
+// The object of each recovery task without another run is noted as failed, also if many executors report at the same
+// time, while the queue retires tasks that got no answer and while the list is read.
+func TestManageModular_NotesEveryFailedRecovery(t *testing.T) {
+	const tasks = 400
+	m, ctx := setup(t), context.Background()
+	m.recoveryTaskMap = make(map[string]string)
+	m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", tasks)
+	m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
+	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	var want []string
+	for id := range uint64(tasks) {
+		task := newRecoveryTask(id)
+		want = append(want, task.GetObjectInfo().GetObjectName())
+		assert.NoError(t, m.HandleRecoverPieceTask(ctx, task))
+		task.SetRetry(maxRecoveryRetry)
+		if id%2 == 1 { // no answer
+			task.SetUpdateTime(time.Now().Unix() - MaxRecoveryTime - 1)
+		}
+	}
+	_, _, _, _, _, _, running, noted := m.QueryTasksStats(ctx)
+	assert.Equal(t, tasks, running)
+	assert.Empty(t, noted)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for id := range uint64(tasks) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if id%2 == 1 {
+				assert.False(t, m.recoveryQueueHas(newRecoveryTask(id).Key()))
+				return
+			}
+			failed := newRecoveryTask(id)
+			failed.SetError(mockErr)
+			assert.NoError(t, m.HandleRecoverPieceTask(ctx, failed))
+			m.QueryTasksStats(ctx)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	_, _, _, _, _, _, running, noted = m.QueryTasksStats(ctx)
+	assert.Zero(t, running)
+	assert.ElementsMatch(t, want, noted)
+
+	assert.Empty(t, m.ResetRecoveryFailedList(ctx))
+	_, _, _, _, _, _, _, left := m.QueryTasksStats(ctx)
+	assert.Empty(t, left)
+	assert.ElementsMatch(t, want, noted, "a list that was read stays as it is")
 }
 
 // reservedSwapIn makes the secondary slot of the GVG read as reserved by this SP and not yet recovered.
