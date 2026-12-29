@@ -33,7 +33,7 @@ func TestVerifyObjectRejectsMatchingRowWhenChainDiffers(t *testing.T) {
 	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 701, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
 	scheduler := NewVerifyGVGScheduler(m, 7, -1, new(atomic.Uint64))
 
-	require.NoError(t, scheduler.verifyObject(701))
-	require.NotContains(t, scheduler.verifySuccessObjects, uint64(701), "matching SPDB rows must not override the chain checksum")
+	require.NoError(t, scheduler.verifyObject(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(701)}))
+	require.Empty(t, scheduler.verifySuccessObjects, "matching SPDB rows must not override the chain checksum")
 	require.Zero(t, scheduler.verified.Load(), "a failed object counts as verified")
 }

@@ -141,6 +141,28 @@ func TestVerifyGVGSchedulerStart_RetriesObjectAfterVerifyError(t *testing.T) {
 	})
 }
 
+// An object is updated between two passes over the GVG: the second pass checks its new version, and skips a version that
+// an earlier pass has checked.
+func TestVerifyObjectAfterUpdate(t *testing.T) {
+	m, object, _, db, _, _, meta := recoveryFixture(t, -1)
+	scheduler := NewVerifyGVGScheduler(m, 7, -1, new(atomic.Uint64))
+	db.EXPECT().GetObjectIntegrity(uint64(91), int32(-1)).Return(meta, nil).Times(2)
+	require.NoError(t, scheduler.verifyObject(object))
+	require.NoError(t, scheduler.verifyObject(object))
+	earlier := *object
+	earlier.Version = 1
+	require.NoError(t, scheduler.verifyObject(&earlier))
+	require.Equal(t, uint64(1), scheduler.verified.Load(), "verified versions")
+
+	object.Version, object.Checksums = 3, [][]byte{[]byte("checksum of version 3")}
+	db.EXPECT().GetObjectIntegrity(uint64(91), int32(-1)).Return(meta, nil)
+	db.EXPECT().GetRecoverGVGStats(uint32(7)).Return(&spdb.RecoverGVGStats{VirtualGroupID: 7, RedundancyIndex: -1}, nil)
+	db.EXPECT().InsertRecoverFailedObject(&spdb.RecoverFailedObject{ObjectID: 91, VirtualGroupID: 7, RedundancyIndex: -1}).Return(nil)
+	require.NoError(t, scheduler.verifyObject(object))
+	require.Contains(t, scheduler.verifyFailedObjects, uint64(91))
+	require.Equal(t, uint64(1), scheduler.verified.Load(), "verified versions")
+}
+
 func TestRecoverFailedObjectSchedulerStart_RemovesDeletedObjectRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, _, _, db, _, _, _ := recoveryFixture(t, -1)

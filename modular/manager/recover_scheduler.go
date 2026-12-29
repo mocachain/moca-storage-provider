@@ -828,8 +828,8 @@ type VerifyGVGScheduler struct {
 	redundancyIndex      int32
 	curStartAfter        uint64
 	verifyFailedObjects  map[uint64]struct{}
-	verifySuccessObjects map[uint64]struct{} // cache
-	verified             *atomic.Uint64      // counts verifySuccessObjects over all GVGs of the slot
+	verifySuccessObjects map[objectVersion]struct{} // cache
+	verified             *atomic.Uint64             // counts verifySuccessObjects over all GVGs of the slot
 }
 
 func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32, verified *atomic.Uint64) *VerifyGVGScheduler {
@@ -838,7 +838,7 @@ func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32
 		gvgID:                gvgID,
 		redundancyIndex:      redundancyIndex,
 		verifyFailedObjects:  make(map[uint64]struct{}),
-		verifySuccessObjects: make(map[uint64]struct{}),
+		verifySuccessObjects: make(map[objectVersion]struct{}),
 		verified:             verified,
 	}
 }
@@ -952,7 +952,7 @@ func (s *VerifyGVGScheduler) Start() {
 
 		for _, o := range objects {
 			objectID := o.Object.ObjectInfo.Id.Uint64()
-			if err = s.verifyObject(objectID); err != nil {
+			if err = s.verifyObject(o.Object.ObjectInfo); err != nil {
 				log.Errorw("failed to verify object", "object_id", objectID, "error", err)
 				break
 			}
@@ -962,9 +962,11 @@ func (s *VerifyGVGScheduler) Start() {
 }
 
 // verifyObject checks one object of the GVG and records it as failed if this SP does not hold it.
-// An object that is gone from the chain only loses its failed record.
-func (s *VerifyGVGScheduler) verifyObject(objectID uint64) error {
-	if _, ok := s.verifySuccessObjects[objectID]; ok {
+// An object that is gone from the chain only loses its failed record. A version that was held before is
+// not checked again.
+func (s *VerifyGVGScheduler) verifyObject(listed *types.ObjectInfo) error {
+	objectID := listed.Id.Uint64()
+	if _, ok := s.verifySuccessObjects[objectVersion{objectID: objectID, version: listed.GetVersion()}]; ok {
 		log.Debugw("the object has been verified previously", "object_id", objectID)
 		return nil
 	}
@@ -981,8 +983,11 @@ func (s *VerifyGVGScheduler) verifyObject(objectID uint64) error {
 		return err
 	}
 	if verified {
-		s.verifySuccessObjects[objectID] = struct{}{}
-		s.verified.Add(1)
+		version := objectVersion{objectID: objectID, version: objectInfo.GetVersion()}
+		if _, ok := s.verifySuccessObjects[version]; !ok {
+			s.verifySuccessObjects[version] = struct{}{}
+			s.verified.Add(1)
+		}
 		return nil
 	}
 	log.Errorw("verified object has not been recovered yet", "object", objectInfo)
