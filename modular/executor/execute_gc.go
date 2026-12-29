@@ -157,40 +157,46 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 		return nil
 	}
 
-	if redundancyIndex == piecestore.PrimarySPRedundancyIndex {
-		if gvg.GetPrimarySpId() != spID {
-			swapInInfo, err := gc.e.baseApp.Consensus().QuerySwapInInfo(ctx, gvg.FamilyId, virtualgrouptypes.NoSpecifiedGVGId)
-			if err != nil {
-				if strings.Contains(err.Error(), "swap in info not exist") {
-					return ErrInvalidRedundancyIndex
-				}
-				return nil
-			}
-			if swapInInfo.SuccessorSpId == spID && swapInInfo.TargetSpId == gvg.PrimarySpId {
-				return nil
-			}
-			log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
-				"object_info", objectInfo, "redundancy_index", redundancyIndex, "gvg", gvg, "sp_id", spID)
-			return ErrInvalidRedundancyIndex
-		}
-	} else {
-		if gvg.GetSecondarySpIds()[redundancyIndex] != spID {
-			swapInInfo, err := gc.e.baseApp.Consensus().QuerySwapInInfo(ctx, 0, gvg.Id)
-			if err != nil {
-				if strings.Contains(err.Error(), "swap in info not exist") {
-					return ErrInvalidRedundancyIndex
-				}
-				return nil
-			}
-			if swapInInfo.SuccessorSpId == spID && swapInInfo.TargetSpId == gvg.GetSecondarySpIds()[redundancyIndex] {
-				return nil
-			}
-			log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
-				"object_info", objectInfo, "redundancy_index", redundancyIndex, "gvg", gvg, "sp_id", spID)
-			return ErrInvalidRedundancyIndex
-		}
+	if slotHolder(gvg, redundancyIndex) == spID {
+		return nil
 	}
-	return nil
+	chainGVG, err := gc.e.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvg.GetId())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query gvg from chain", "gvg", gvg, "error", err)
+		return err
+	}
+	holder := slotHolder(chainGVG, redundancyIndex)
+	if holder == 0 || holder == spID {
+		log.CtxInfow(ctx, "keep the piece, the local gvg differs from the chain or the slot is unknown",
+			"redundancy_index", redundancyIndex, "gvg", gvg, "chain_gvg", chainGVG)
+		return nil
+	}
+
+	familyID, gvgID := virtualgrouptypes.NoSpecifiedFamilyID, chainGVG.GetId()
+	if redundancyIndex == piecestore.PrimarySPRedundancyIndex {
+		familyID, gvgID = chainGVG.GetFamilyId(), virtualgrouptypes.NoSpecifiedGVGId
+	}
+	swapInInfo, err := gc.e.baseApp.Consensus().QuerySwapInInfo(ctx, familyID, gvgID)
+	if err != nil && !strings.Contains(err.Error(), "swap in info not exist") {
+		return err
+	}
+	if err == nil && swapInInfo.SuccessorSpId == spID && swapInInfo.TargetSpId == holder {
+		return nil
+	}
+	log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
+		"object_info", objectInfo, "redundancy_index", redundancyIndex, "gvg", chainGVG, "sp_id", spID)
+	return ErrInvalidRedundancyIndex
+}
+
+// slotHolder returns the id of the SP that holds a slot of the gvg, or 0 if the gvg doesn't have it.
+func slotHolder(gvg *virtualgrouptypes.GlobalVirtualGroup, redundancyIndex int32) uint32 {
+	if redundancyIndex == piecestore.PrimarySPRedundancyIndex {
+		return gvg.GetPrimarySpId()
+	}
+	if redundancyIndex < 0 || int(redundancyIndex) >= len(gvg.GetSecondarySpIds()) {
+		return 0
+	}
+	return gvg.GetSecondarySpIds()[redundancyIndex]
 }
 
 func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {
@@ -402,6 +408,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 	var (
 		gvgList         []*virtualgrouptypes.GlobalVirtualGroup
 		err             error
+		objectErr       error  // the first error of an object, the other objects are still handled
 		startAfter      uint64 = 0
 		limit           uint32 = 100
 		objectList      []*metadatatypes.ObjectDetails
@@ -463,9 +470,13 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 				gcNum++
 				objectInfo := obj.GetObject().GetObjectInfo()
 				startAfter = obj.GetObject().GetObjectInfo().Id.Uint64()
-				if e.gcWorker.checkGVGMatchSP(ctx, objectInfo, piecestore.PrimarySPRedundancyIndex) == ErrInvalidRedundancyIndex {
+				err = e.gcWorker.checkGVGMatchSP(ctx, objectInfo, piecestore.PrimarySPRedundancyIndex)
+				if err == ErrInvalidRedundancyIndex {
 					err = e.gcWorker.deleteObjectSegmentsAndIntegrity(ctx, objectInfo)
 					log.CtxInfow(ctx, "succeed to delete objects by gvg and bucket for gc", "object", objectInfo, "error", err)
+				}
+				if objectErr == nil {
+					objectErr = err
 				}
 				if gcNum%reportProgressPerN == 0 || index == len(objectList)-1 {
 					log.Infow("bucket migration gc report task", "current_gvg", gvg, "bucket_id", bucketID,
@@ -489,6 +500,10 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 		}
 	}
 
+	if err = objectErr; err != nil {
+		log.CtxErrorw(ctx, "failed to handle all objects in gc bucket migration, the task has to run again", "bucket_id", bucketID, "error", err)
+		return
+	}
 	log.CtxInfow(ctx, "succeed to gc bucket migration by bucket id", "bucket_id", bucketID, "gvgs", gvgList, "vgfID", vgfID, "gc_num", gcNum)
 }
 

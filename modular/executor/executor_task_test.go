@@ -926,6 +926,10 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				consensusMock.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
 					{Id: 1, Endpoint: "endpoint"},
 				}, nil).Times(1)
+				consensusMock.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroup{
+					PrimarySpId:    1,
+					SecondarySpIds: []uint32{2, 3, 4, 5, 6, 7},
+				}, nil).Times(1)
 				consensusMock.EXPECT().QuerySwapInInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtual_types.SwapInInfo{
 					SuccessorSpId: 1, TargetSpId: 1,
 				}, nil).Times(1)
@@ -1000,6 +1004,10 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Id: 1}, nil).Times(1)
 				consensusMock.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
 					{Id: 1, Endpoint: "endpoint"},
+				}, nil).Times(1)
+				consensusMock.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroup{
+					PrimarySpId:    1,
+					SecondarySpIds: []uint32{2, 3, 4, 5, 6, 7},
 				}, nil).Times(1)
 				consensusMock.EXPECT().QuerySwapInInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtual_types.SwapInInfo{
 					SuccessorSpId: 1, TargetSpId: 1,

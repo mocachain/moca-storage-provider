@@ -178,8 +178,8 @@ func (m *ManageModular) Start(ctx context.Context) error {
 	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
 	m.migrateGVGQueue.SetRetireTaskStrategy(m.GCMigrateGVGQueue)
 	m.migrateGVGQueue.SetFilterTaskStrategy(m.FilterGVGTask)
-	m.gcBucketMigrationQueue.SetRetireTaskStrategy(m.ResetGCBucketMigrationQueue)
-	m.gcBucketMigrationQueue.SetFilterTaskStrategy(m.FilterGCTask)
+	m.gcBucketMigrationQueue.SetRetireTaskStrategy(m.GCBucketMigrationQueue)
+	m.gcBucketMigrationQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
 	m.gcStaleVersionObjectQueue.SetRetireTaskStrategy(m.ResetGCStaleVersionObjectQueue)
 	m.gcStaleVersionObjectQueue.SetFilterTaskStrategy(m.FilterGCTask)
 
@@ -769,12 +769,11 @@ func (m *ManageModular) ResetGCMetaTask(qTask task.Task) bool {
 	return false
 }
 
-func (m *ManageModular) ResetGCBucketMigrationQueue(qTask task.Task) bool {
-	task := qTask.(task.GCBucketMigrationTask)
-	if task.Expired() {
-		log.Errorw("reset gc bucket migration task", "old_task_key", task.Key().String())
-		task.SetRetry(0)
-		log.Errorw("reset gc bucket migration task", "new_task_key", task.Key().String())
+// GCBucketMigrationQueue retires a task that used up its retries, the next start of the manager loads it again.
+func (m *ManageModular) GCBucketMigrationQueue(qTask task.Task) bool {
+	if qTask.Expired() {
+		log.Errorw("retire gc bucket migration task", "task_key", qTask.Key().String())
+		return true
 	}
 	return false
 }
