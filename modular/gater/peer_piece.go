@@ -22,7 +22,8 @@ import (
 //
 // The other sp is entitled
 //   - to the slots of an object in a bucket that migrates to it, while the chain has the bucket as migrating,
-//   - to the slots of a gvg that this sp swaps out to it,
+//   - to the slots of a gvg whose family this sp swaps out to it,
+//   - to the secondary slot of a gvg that this sp swaps out to it,
 //   - to what it needs to recover the slot that it holds in the gvg, or that it is the swap in successor of.
 //
 // The object, its bucket, its storage params and its gvg come from the chain, and so do the key and the size of
@@ -84,7 +85,8 @@ func holdsSlot(gvg *virtualgrouptypes.GlobalVirtualGroup, spID uint32, slot int3
 }
 
 // peerMigrationPiece returns the piece that the caller copies for the gvg task that it signed: a piece of an object
-// in the bucket that migrates to it or, when the task has no bucket id, in the gvg that this sp swaps out to it.
+// in the bucket that migrates to it or, when the task has no bucket id, in the gvg that this sp swaps out to it, alone
+// or with its family.
 func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, gvgTask *gfsptask.GfSpMigrateGVGTask,
 	pieceTask *gfsptask.GfSpMigratePieceTask,
 ) ([]byte, error) {
@@ -113,7 +115,8 @@ func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, g
 		log.CtxErrorw(ctx, "the object is in another gvg", "gvg_id", o.gvg.GetId(), "task_gvg_id", gvgID)
 		return nil, ErrNoPermission
 	}
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketID, gvgID, callerID)
+	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketID, gvgID, callerID,
+		slot == piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify migrate gvg permission", "bucket_id", bucketID, "gvg_id", gvgID,
 			"dest_sp", callerID, "error", err)

@@ -802,7 +802,7 @@ func setupSecondaryBlsMigrationChain(t *testing.T, g *GateModular, clientMock *g
 		Return(&virtual_types.GlobalVirtualGroup{Id: 3, PrimarySpId: mockSelfSPID, SecondarySpIds: []uint32{mockSecondarySPID}}, nil).AnyTimes()
 	g.baseApp.SetConsensus(consensusMock)
 	g.spCachePool = NewSPCachePool(consensusMock)
-	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(&effect, nil).AnyTimes()
 }
 
@@ -821,7 +821,7 @@ func setupRequiredSecondaryBlsMigrationChain(t *testing.T, g *GateModular, ctrl 
 	g.baseApp.SetConsensus(consensusMock)
 	g.spCachePool = NewSPCachePool(consensusMock)
 	effect := permissiontypes.EFFECT_ALLOW
-	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(&effect, nil).Times(1)
 }
 

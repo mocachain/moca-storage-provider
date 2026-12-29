@@ -114,7 +114,7 @@ func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrat
 		return allow, bucketMigrationInfo, err
 	}
 
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId())
+	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId(), false)
 	if effect == nil {
 		if err != nil && strings.Contains(err.Error(), "the bucket is not in migration status") {
 			// metadata service support cancel & completion migrate bucket
@@ -257,7 +257,7 @@ func (g *GateModular) checkSecondaryBlsMigrationBucketApproval(ctx context.Conte
 	}
 	// the bucket must be migrating to that destination SP
 	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, signDoc.BucketId.Uint64(),
-		signDoc.GetSrcGlobalVirtualGroupId(), signDoc.GetDstPrimarySpId())
+		signDoc.GetSrcGlobalVirtualGroupId(), signDoc.GetDstPrimarySpId(), false)
 	if err != nil {
 		return ErrConsensusWithDetail("failed to verify migrate gvg permission, bucket_id: " +
 			signDoc.BucketId.String() + ", error: " + err.Error())

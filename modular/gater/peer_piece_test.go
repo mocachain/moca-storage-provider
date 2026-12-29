@@ -68,11 +68,13 @@ type peerChain struct {
 	signer uint32
 }
 
-// peerMove is a bucket that migrates to an sp or, with bucket id 0, a gvg that sp 1 swaps out to an sp.
+// peerMove is a bucket that migrates to an sp or, with bucket id 0, a gvg that sp 1 swaps out to an sp, alone or with
+// its family.
 type peerMove struct {
 	bucketID uint64
 	gvgID    uint32
 	toSP     uint32
+	family   bool
 }
 
 func newPeerChain(gvg *virtualgrouptypes.GlobalVirtualGroup) *peerChain {
@@ -131,8 +133,8 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 
 	reads := &[]peerRead{}
 	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
-	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, bucketID uint64, gvgID, spID uint32, _ ...grpc.DialOption) (*permissiontypes.Effect, error) {
+	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, bucketID uint64, gvgID, spID uint32, primarySlot bool, _ ...grpc.DialOption) (*permissiontypes.Effect, error) {
 			if chain.indexErr != nil {
 				return nil, chain.indexErr
 			}
@@ -140,7 +142,9 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 			if bucketID != 0 {
 				gvgID = 0
 			}
-			if slices.Contains(chain.moves, peerMove{bucketID: bucketID, gvgID: gvgID, toSP: spID}) {
+			if slices.ContainsFunc(chain.moves, func(m peerMove) bool {
+				return m.bucketID == bucketID && m.gvgID == gvgID && m.toSP == spID && (bucketID != 0 || m.family || !primarySlot)
+			}) {
 				effect = permissiontypes.EFFECT_ALLOW
 			}
 			return &effect, nil
@@ -172,7 +176,7 @@ func TestPeerPiece(t *testing.T) {
 	)
 	// sp 1 swaps out its family 3, with the gvgs 10 and 12, to sp 8, and its secondary slots in the gvgs 11 and 12 to sp 9
 	swapOut := func(c *peerChain) {
-		c.moves = []peerMove{{gvgID: 10, toSP: 8}, {gvgID: 12, toSP: 8}, {gvgID: 11, toSP: 9}, {gvgID: 12, toSP: 9}}
+		c.moves = []peerMove{{gvgID: 10, toSP: 8, family: true}, {gvgID: 12, toSP: 8, family: true}, {gvgID: 11, toSP: 9}, {gvgID: 12, toSP: 9}}
 	}
 	swapIn := func(familyID, gvgID, successor, target uint32) func(c *peerChain) {
 		return func(c *peerChain) {
@@ -275,6 +279,9 @@ func TestPeerPiece(t *testing.T) {
 		{name: "swap out by an sp with two slots in the gvg: the gvg successor copies the EC piece of the slot", gvg: peerGVGBoth, chain: swapOut,
 			caller: 9, migrate: true, gvgID: 12, slot: 5,
 			want: peerRead{key: "e7_s0_p5_v2", length: 4}},
+		{name: "swap out by an sp with two slots in the gvg: the gvg successor asks for a segment and is refused", gvg: peerGVGBoth, chain: swapOut,
+			caller: 9, migrate: true, gvgID: 12, slot: -1,
+			wantCode: ErrNoPermission.GetInnerCode()},
 		{name: "swap out: an object of another gvg is refused", gvg: peerGVGPrimary, chain: swapOut,
 			caller: 9, migrate: true, gvgID: 11, slot: -1,
 			wantCode: ErrNoPermission.GetInnerCode()},
@@ -606,7 +613,7 @@ func TestPeerPiece_Queries(t *testing.T) {
 	}{
 		{name: "migration", fn: func(g *GateModular, chain *consensus.MockConsensus, client *gfspclient.MockGfSpClientAPI) ([]byte, error) {
 			load(chain)
-			client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), peerBucketID, uint32(10), uint32(8)).Return(&effect, nil).Times(1)
+			client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), peerBucketID, uint32(10), uint32(8), true).Return(&effect, nil).Times(1)
 			return g.peerMigrationPiece(context.Background(), 8,
 				&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},
 				&gfsptask.GfSpMigratePieceTask{ObjectInfo: object, RedundancyIdx: -1})

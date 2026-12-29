@@ -1211,6 +1211,8 @@ message GfSpVerifyMigrateGVGPermissionRequest {
   uint32 gvg_id = 2;
   // dst_sp_id is the destination sp id
   uint32 dst_sp_id = 3;
+  // primary_slot is true for the primary slot of the gvg, which a swap out opens for the successor of the family only
+  bool primary_slot = 4;
 }
 
 // GfSpVerifyMigrateGVGPermissionResponse is response type for the

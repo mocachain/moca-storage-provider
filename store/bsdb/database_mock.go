@@ -23,6 +23,7 @@ import (
 type MockMetadata struct {
 	ctrl     *gomock.Controller
 	recorder *MockMetadataMockRecorder
+	isgomock struct{}
 }
 
 // MockMetadataMockRecorder is the mock recorder for MockMetadata.
@@ -205,21 +206,6 @@ func (m *MockMetadata) GetEventMigrationBucketByBucketID(bucketID common.Hash) (
 func (mr *MockMetadataMockRecorder) GetEventMigrationBucketByBucketID(bucketID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEventMigrationBucketByBucketID", reflect.TypeOf((*MockMetadata)(nil).GetEventMigrationBucketByBucketID), bucketID)
-}
-
-// GetEventSwapOutByGvgID mocks base method.
-func (m *MockMetadata) GetEventSwapOutByGvgID(gvgID uint32) (*EventSwapOut, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetEventSwapOutByGvgID", gvgID)
-	ret0, _ := ret[0].(*EventSwapOut)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetEventSwapOutByGvgID indicates an expected call of GetEventSwapOutByGvgID.
-func (mr *MockMetadataMockRecorder) GetEventSwapOutByGvgID(gvgID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEventSwapOutByGvgID", reflect.TypeOf((*MockMetadata)(nil).GetEventSwapOutByGvgID), gvgID)
 }
 
 // GetGlobalVirtualGroupByGvgID mocks base method.
@@ -672,7 +658,7 @@ func (mr *MockMetadataMockRecorder) GetVirtualGroupFamiliesByVgfID(vgfID any) *g
 }
 
 // ListBucketsByIDs mocks base method.
-func (m *MockMetadata) ListBucketsByIDs(ids []common.Hash, includeRemoved bool, includePrivate bool) ([]*Bucket, error) {
+func (m *MockMetadata) ListBucketsByIDs(ids []common.Hash, includeRemoved, includePrivate bool) ([]*Bucket, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListBucketsByIDs", ids, includeRemoved, includePrivate)
 	ret0, _ := ret[0].([]*Bucket)
@@ -927,7 +913,7 @@ func (mr *MockMetadataMockRecorder) ListObjectsByGVGAndBucketForGC(bucketID, gvg
 }
 
 // ListObjectsByIDs mocks base method.
-func (m *MockMetadata) ListObjectsByIDs(ids []common.Hash, includeRemoved bool, includePrivate bool) ([]*Object, error) {
+func (m *MockMetadata) ListObjectsByIDs(ids []common.Hash, includeRemoved, includePrivate bool) ([]*Object, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListObjectsByIDs", ids, includeRemoved, includePrivate)
 	ret0, _ := ret[0].([]*Object)
@@ -1106,6 +1092,7 @@ func (mr *MockMetadataMockRecorder) ListVirtualGroupFamiliesByVgfIDs(vgfIDs any)
 type MockBSDB struct {
 	ctrl     *gomock.Controller
 	recorder *MockBSDBMockRecorder
+	isgomock struct{}
 }
 
 // MockBSDBMockRecorder is the mock recorder for MockBSDB.
@@ -1288,21 +1275,6 @@ func (m *MockBSDB) GetEventMigrationBucketByBucketID(bucketID common.Hash) (*Eve
 func (mr *MockBSDBMockRecorder) GetEventMigrationBucketByBucketID(bucketID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEventMigrationBucketByBucketID", reflect.TypeOf((*MockBSDB)(nil).GetEventMigrationBucketByBucketID), bucketID)
-}
-
-// GetEventSwapOutByGvgID mocks base method.
-func (m *MockBSDB) GetEventSwapOutByGvgID(gvgID uint32) (*EventSwapOut, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetEventSwapOutByGvgID", gvgID)
-	ret0, _ := ret[0].(*EventSwapOut)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetEventSwapOutByGvgID indicates an expected call of GetEventSwapOutByGvgID.
-func (mr *MockBSDBMockRecorder) GetEventSwapOutByGvgID(gvgID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEventSwapOutByGvgID", reflect.TypeOf((*MockBSDB)(nil).GetEventSwapOutByGvgID), gvgID)
 }
 
 // GetGlobalVirtualGroupByGvgID mocks base method.
@@ -1755,7 +1727,7 @@ func (mr *MockBSDBMockRecorder) GetVirtualGroupFamiliesByVgfID(vgfID any) *gomoc
 }
 
 // ListBucketsByIDs mocks base method.
-func (m *MockBSDB) ListBucketsByIDs(ids []common.Hash, includeRemoved bool, includePrivate bool) ([]*Bucket, error) {
+func (m *MockBSDB) ListBucketsByIDs(ids []common.Hash, includeRemoved, includePrivate bool) ([]*Bucket, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListBucketsByIDs", ids, includeRemoved, includePrivate)
 	ret0, _ := ret[0].([]*Bucket)
@@ -2010,7 +1982,7 @@ func (mr *MockBSDBMockRecorder) ListObjectsByGVGAndBucketForGC(bucketID, gvgID, 
 }
 
 // ListObjectsByIDs mocks base method.
-func (m *MockBSDB) ListObjectsByIDs(ids []common.Hash, includeRemoved bool, includePrivate bool) ([]*Object, error) {
+func (m *MockBSDB) ListObjectsByIDs(ids []common.Hash, includeRemoved, includePrivate bool) ([]*Object, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListObjectsByIDs", ids, includeRemoved, includePrivate)
 	ret0, _ := ret[0].([]*Object)

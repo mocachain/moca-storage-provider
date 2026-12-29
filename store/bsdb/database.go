@@ -133,8 +133,6 @@ type Metadata interface {
 	ListGroupsByIDs(ids []common.Hash) ([]*Group, error)
 	//GetEventMigrationBucketByBucketID get migration bucket event by bucket id
 	GetEventMigrationBucketByBucketID(bucketID common.Hash) (*EventMigrationBucket, error)
-	//GetEventSwapOutByGvgID get swap out event by gvg id
-	GetEventSwapOutByGvgID(gvgID uint32) (*EventSwapOut, error)
 	// GetPrimarySPStreamRecordBySpID return primary SP's stream records
 	GetPrimarySPStreamRecordBySpID(spID uint32) ([]*PrimarySpIncomeMeta, error)
 	// GetSecondarySPStreamRecordBySpID return secondary SP's stream records
