@@ -329,8 +329,6 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 				manager.baseApp.SetGfSpClient(client)
 				groups := vgmgr.NewMockVirtualGroupManager(ctrl)
 				manager.virtualGroupManager = groups
-				// the cleanup starts ten seconds later, on its own
-				client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in this test")).AnyTimes()
 
 				s := &BucketMigrateScheduler{
 					manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan), settleRounds: make(map[uint64]int),
@@ -423,7 +421,6 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 			manager.baseApp.SetGfSpClient(client)
 			groups := vgmgr.NewMockVirtualGroupManager(ctrl)
 			manager.virtualGroupManager = groups
-			client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in this test")).AnyTimes()
 			client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("sig"), nil).AnyTimes()
 			groups.EXPECT().QuerySPByID(uint32(2)).Return(srcSP, nil).AnyTimes()
 			db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(cancelled, nil).AnyTimes()

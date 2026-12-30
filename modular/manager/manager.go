@@ -909,7 +909,7 @@ func (m *ManageModular) ResetGCMetaTask(qTask task.Task) bool {
 	return false
 }
 
-// GCBucketMigrationQueue retires a task that used up its retries, the next start of the manager loads it again.
+// GCBucketMigrationQueue retires a task that used up its retries, the scheduler pushes a new one when it is its turn.
 func (m *ManageModular) GCBucketMigrationQueue(qTask task.Task) bool {
 	if qTask.Expired() {
 		log.Errorw("retire gc bucket migration task", "task_key", qTask.Key().String())

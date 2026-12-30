@@ -19,6 +19,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
@@ -77,6 +78,7 @@ type migrateWorld struct {
 	// the index has, at the block that the subscribe loop is at, the completion or the cancel of the migration
 	completeSeen bool
 	cancelSeen   bool
+	preErr       error // what the source SP answers when it is told that a migration starts
 	quotaErr     error // what the source SP answers when it is asked for the quota of the bucket
 	postErr      error // what the source SP answers when it is told how a migration ended
 	completeErr  error // what this SP gets back for the transaction that completes the migration
@@ -196,8 +198,12 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 	client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("signature"), nil).AnyTimes()
 	client.EXPECT().PreMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
 		func(context.Context, string, *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
-			w.set(func() { w.preDeducts++ })
-			return gfsptask.GfSpBucketQuotaInfo{}, nil
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.preErr == nil {
+				w.preDeducts++
+			}
+			return gfsptask.GfSpBucketQuotaInfo{}, w.preErr
 		}).AnyTimes()
 	client.EXPECT().QueryLatestBucketQuota(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
 		func(context.Context, string, *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
@@ -227,10 +233,12 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 			w.posts = append(w.posts, msg)
 			return gfsptask.GfSpBucketQuotaInfo{}, w.postErr
 		}).AnyTimes()
-	// the cleanup after a cancelled or rejected migration starts ten seconds later, on its own
-	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("", errors.New("no cleanup in these tests")).AnyTimes()
+	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).AnyTimes()
 
 	manager := setup(t)
+	manager.gcBucketMigrationQueue = gfsptqueue.NewGfSpTQueueWithLimit("gc-bucket-migration-test", DefaultGlobalGCBucketMigrationParallel)
+	manager.gcBucketMigrationQueue.SetRetireTaskStrategy(manager.GCBucketMigrationQueue)
+	manager.gcBucketMigrationQueue.SetFilterTaskStrategy(manager.FilterUploadingTask)
 	manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
 	manager.migrateGVGQueue.SetRetireTaskStrategy(manager.GCMigrateGVGQueue)
 	manager.migrateGVGQueue.SetFilterTaskStrategy(manager.FilterGVGTask)
@@ -426,64 +434,142 @@ func TestEmptyBucketMigrationEnds(t *testing.T) {
 	require.Empty(t, world.posts)
 }
 
-// After a migration to this SP was cancelled or rejected, the bucket can migrate to it again. The new migration
-// starts when the pieces of the one before are cleaned up, from an empty record, and the job of the one before does
-// not count for it.
+// gcTask returns the gc task of the bucket in the queue, nil if there is none.
+func (p *migrateProcess) gcTask() (found *gfsptask.GfSpGCBucketMigrationTask) {
+	p.manager.gcBucketMigrationQueue.ScanTask(func(task coretask.Task) {
+		if task.Key() == gfsptask.GfSpGCBucketMigrationTaskKey(migrateTestBucket) {
+			found = task.(*gfsptask.GfSpGCBucketMigrationTask)
+		}
+	})
+	return found
+}
+
+// After a migration to this SP was cancelled or rejected, the bucket can migrate to it again, also while the pieces of
+// the one before are cleaned up: the new migration waits for the executor that is at work on that, which ends its run
+// because the bucket is migrating. It starts from an empty record, and the job of the one before does not count for it.
 func TestBucketMigratesAgainAfterStop(t *testing.T) {
+	const cleaning = int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING)
 	bucketID := sdkmath.NewUint(migrateTestBucket)
 	stops := map[string]*metadatatypes.ListMigrateBucketEvents{
 		"cancelled": {CancelEvent: &storagetypes.EventCancelMigrationBucket{BucketId: bucketID}},
 		"rejected":  {RejectEvent: &storagetypes.EventRejectMigrateBucket{BucketId: bucketID}},
 	}
 	for name, stop := range stops {
-		t.Run(name, func(t *testing.T) {
-			store := newMigrateStore(t)
-			ctx := context.Background()
-			world := &migrateWorld{
-				bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
-				gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
-			}
-			process := world.start(t, store)
-			process.poll(world)
-			before := process.task(t, 18)
-			require.NoError(t, process.scheduler.processEvents(stop))
-			_, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
-			require.Error(t, err)
+		for _, gc := range []string{"not queued", "queued", "at an executor", "at an executor that stopped"} {
+			t.Run(name+", gc "+gc, func(t *testing.T) {
+				store := newMigrateStore(t)
+				ctx := context.Background()
+				world := &migrateWorld{
+					bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+					gvgs:         []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+				}
+				process := world.start(t, store)
+				process.poll(world)
+				before := process.task(t, 18)
+				world.set(func() { world.bucketStatus = storagetypes.BUCKET_STATUS_CREATED })
+				require.NoError(t, process.scheduler.processEvents(stop))
+				_, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+				require.Error(t, err)
+				state, err := store.QueryMigrateBucketState(migrateTestBucket)
+				require.NoError(t, err)
+				require.Equal(t, cleaning, state)
+				require.Nil(t, process.gcTask())
+				if gc != "not queued" {
+					require.NoError(t, process.scheduler.pushGCTasks(ctx))
+					require.NotNil(t, process.gcTask(), "the copied pieces are not cleaned up")
+				}
+				var run *gfsptask.GfSpGCBucketMigrationTask
+				if gc == "at an executor" || gc == "at an executor that stopped" {
+					run = process.manager.nextTask(&rcmgr.Unlimited{}, "executor").(*gfsptask.GfSpGCBucketMigrationTask)
+				}
+				world.set(func() { world.bucketStatus = storagetypes.BUCKET_STATUS_MIGRATING })
 
-			// what a version that did not delete the units of an ended migration has left
-			require.NoError(t, store.InsertMigrateGVGUnit(&spdb.MigrateGVGUnitMeta{
-				MigrateGVGKey: MakeBucketMigrateKey(migrateTestBucket, 99), BucketID: migrateTestBucket, GlobalVirtualGroupID: 99,
-				DestGlobalVirtualGroupID: 70, SrcSPID: 5, DestSPID: migrateTestDestSP, MigrateStatus: int(Migrated),
-			}))
+				// what a version that did not delete the units of an ended migration has left
+				require.NoError(t, store.InsertMigrateGVGUnit(&spdb.MigrateGVGUnitMeta{
+					MigrateGVGKey: MakeBucketMigrateKey(migrateTestBucket, 99), BucketID: migrateTestBucket, GlobalVirtualGroupID: 99,
+					DestGlobalVirtualGroupID: 70, SrcSPID: 5, DestSPID: migrateTestDestSP, MigrateStatus: int(Migrated),
+				}))
 
-			process.poll(world)
-			_, err = process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
-			require.Error(t, err, "the bucket migrates again while the pieces of the migration before are cleaned up")
-			require.False(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
+				switch gc {
+				case "at an executor":
+					process.poll(world)
+					_, err = process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+					require.Error(t, err, "the bucket migrates again while an executor deletes its pieces")
+					require.False(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
+					ended := *run.Task
+					report := &gfsptask.GfSpGCBucketMigrationTask{Task: &ended, BucketId: migrateTestBucket}
+					report.SetError(ErrBucketMigrating)
+					require.NoError(t, process.manager.HandleGCBucketMigrationTask(ctx, report))
+					require.Nil(t, process.gcTask())
+					require.NoError(t, process.scheduler.pushGCTasks(ctx))
+					require.Nil(t, process.gcTask(), "the gc of a bucket that migrates")
+				case "at an executor that stopped":
+					run.SetUpdateTime(time.Now().Unix() - run.GetTimeout() - 1)
+				}
+				process.poll(world)
+				require.Nil(t, process.gcTask())
+				again := process.task(t, 18)
+				units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+				require.NoError(t, err)
+				require.Len(t, units, 1)
+				require.Equal(t, uint32(18), units[0].GlobalVirtualGroupID)
+				require.Equal(t, 2, world.preDeducts)
 
-			require.NoError(t, store.UpdateBucketMigrationProgress(migrateTestBucket, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)))
-			process.poll(world)
-			again := process.task(t, 18)
-			units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
-			require.NoError(t, err)
-			require.Len(t, units, 1)
-			require.Equal(t, uint32(18), units[0].GlobalVirtualGroupID)
-			require.Equal(t, 2, world.preDeducts)
+				before.SetLastMigratedObjectID(500)
+				before.SetFinished(true)
+				require.ErrorIs(t, process.manager.HandleMigrateGVGTask(ctx, before), ErrCanceledTask)
+				require.True(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
+				require.Empty(t, world.completeMsgs())
 
-			before.SetLastMigratedObjectID(500)
-			before.SetFinished(true)
-			require.ErrorIs(t, process.manager.HandleMigrateGVGTask(ctx, before), ErrCanceledTask)
-			require.True(t, process.manager.migrateGVGQueue.Has(migrateTestTaskKey(18)))
-			require.Empty(t, world.completeMsgs())
-
-			again.SetLastMigratedObjectID(10)
-			require.NoError(t, process.manager.HandleMigrateGVGTask(ctx, again))
-			units, err = store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
-			require.NoError(t, err)
-			require.Equal(t, uint64(10), units[0].LastMigratedObjectID)
-			require.Equal(t, int(Migrating), units[0].MigrateStatus)
-		})
+				again.SetLastMigratedObjectID(10)
+				require.NoError(t, process.manager.HandleMigrateGVGTask(ctx, again))
+				units, err = store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+				require.NoError(t, err)
+				require.Equal(t, uint64(10), units[0].LastMigratedObjectID)
+				require.Equal(t, int(Migrating), units[0].MigrateStatus)
+			})
+		}
 	}
+}
+
+// A bucket that has moved away can migrate back while its pieces are cleaned up here. As long as that migration has not
+// started, the gc keeps its record, and it goes on when the migration is cancelled.
+func TestBucketMigratesBackDuringItsGC(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, preErr: errors.New("the source sp does not answer"),
+		gvgs: []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+	}
+	state := func() storetypes.BucketMigrationState {
+		saved, err := store.QueryMigrateBucketState(migrateTestBucket)
+		require.NoError(t, err)
+		return storetypes.BucketMigrationState(saved)
+	}
+	started, err := store.StartBucketMigrationGC(migrateTestBucket)
+	require.NoError(t, err)
+	require.True(t, started)
+
+	process := world.start(t, store)
+	process.poll(world)
+	require.Equal(t, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING, state())
+	require.NoError(t, process.scheduler.pushGCTasks(t.Context()))
+	require.Nil(t, process.gcTask(), "the gc of a bucket that migrates")
+
+	world.set(func() { world.bucketStatus, world.cancelSeen = storagetypes.BUCKET_STATUS_CREATED, true })
+	process.poll(world)
+	require.Equal(t, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING, state())
+	require.NoError(t, process.scheduler.pushGCTasks(t.Context()))
+	require.NotNil(t, process.gcTask())
+	process.scheduler.postponeGC(migrateTestBucket, time.Hour)
+
+	world.set(func() {
+		world.bucketStatus, world.cancelSeen, world.preErr = storagetypes.BUCKET_STATUS_MIGRATING, false, nil
+	})
+	process.poll(world)
+	process.task(t, 18)
+	require.Nil(t, process.gcTask())
+	require.False(t, process.scheduler.gcWaits(migrateTestBucket), "a later gc waits for a run of this one")
+	require.Equal(t, 1, world.preDeducts)
 }
 
 // The source SP is told about the end of a migration that it has deducted quota for, also if no units are saved for it.
@@ -576,6 +662,12 @@ func TestStoppedBucketMigrationTellsSourceSP(t *testing.T) {
 				half.SetLastMigratedObjectID(50)
 				require.ErrorIs(t, process.manager.HandleMigrateGVGTask(ctx, half), ErrCanceledTask)
 				require.Len(t, world.posts, 2)
+
+				if migratesAgain {
+					process.poll(world)
+					process.task(t, 18)
+					require.Equal(t, 2, world.preDeducts)
+				}
 			})
 		}
 	}

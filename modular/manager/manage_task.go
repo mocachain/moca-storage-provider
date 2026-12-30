@@ -41,10 +41,11 @@ var (
 	ErrFutureSupport        = gfsperrors.Register(module.ManageModularName, http.StatusNotFound, 60005, "future support")
 	ErrNotifyMigrateSwapOut = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60006, "failed to notify swap out start")
 	ErrExceedAccountTask    = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60007, "the account has too many unfinished uploads, try again later")
+	ErrBucketMigrating      = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60008, "the bucket is migrating")
 )
 
 const (
-	bucketMigrationGCWaitTime = 10 * time.Second
+	bucketMigrationGCInterval = 10 * time.Second
 	// dispatchInterval is the time after which a waiting DispatchTask looks at all tasks again.
 	dispatchInterval = time.Second
 )
@@ -941,17 +942,6 @@ func (m *ManageModular) HandleGCMetaTask(ctx context.Context, gcMetaTask task.GC
 	return nil
 }
 
-// GenerateGCBucketMigrationTask pushes the gc task of the bucket to the queue. It waits while the queue is full.
-func (m *ManageModular) GenerateGCBucketMigrationTask(ctx context.Context, bucketID uint64) {
-	for {
-		// src sp should wait meta data
-		<-time.After(bucketMigrationGCWaitTime)
-		if err := m.pushGCBucketMigrationTask(ctx, bucketID); !errors.Is(err, gfsptqueue.ErrTaskQueueExceed) {
-			return
-		}
-	}
-}
-
 func (m *ManageModular) pushGCBucketMigrationTask(ctx context.Context, bucketID uint64) error {
 	var (
 		bucketSize uint64
@@ -971,7 +961,7 @@ func (m *ManageModular) pushGCBucketMigrationTask(ctx context.Context, bucketID 
 		log.CtxErrorw(ctx, "failed to begin gc bucket migration task", "info", gcBucketMigrationTask.Info(), "error", err)
 		return err
 	}
-	log.CtxInfow(ctx, "succeed to generate bucket migration gc task and push to queue", "bucket_id", bucketID, "gcBucketMigrationTask", gcBucketMigrationTask)
+	log.CtxInfow(ctx, "succeed to generate bucket migration gc task and push to queue", "bucket_id", bucketID, "timeout", gcBucketMigrationTask.GetTimeout())
 	return nil
 }
 
@@ -989,6 +979,23 @@ func (m *ManageModular) HandleCreateGCBucketMigrationTask(ctx context.Context, t
 		return err
 	}
 	return nil
+}
+
+// dropGCBucketMigrationTask takes the gc task of a bucket out of the queue. It leaves the task and returns false while an
+// executor is at work on it.
+func (m *ManageModular) dropGCBucketMigrationTask(bucketID uint64) bool {
+	m.dispatchMux.Lock() // no task is handed out in the meantime
+	defer m.dispatchMux.Unlock()
+	key, atWork := gfsptask.GfSpGCBucketMigrationTaskKey(bucketID), false
+	m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
+		if qTask.Key() == key {
+			atWork = qTask.GetAddress() != "" && !qTask.ExceedTimeout()
+		}
+	})
+	if !atWork {
+		m.gcBucketMigrationQueue.PopByKey(key)
+	}
+	return !atWork
 }
 
 func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucketMigrationTask task.GCBucketMigrationTask) error {
@@ -1009,36 +1016,30 @@ func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucke
 		if gcBucketMigrationTask.GetFinished() {
 			log.CtxInfow(ctx, "succeed to finish the gc bucket migration task", "task_info", gcBucketMigrationTask.Info())
 			m.gcBucketMigrationQueue.PopByKey(gcBucketMigrationTask.Key())
+			m.bucketMigrateScheduler.endGC(gcBucketMigrationTask.GetBucketID())
 			return nil
 		}
 		// a run that still reports isn't handed out again
-		m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
-			if qTask.Key() == gcBucketMigrationTask.Key() {
-				qTask.SetUpdateTime(time.Now().Unix())
-			}
-		})
+		m.gcBucketMigrationQueue.MarkByKey(gcBucketMigrationTask.Key(), func(t task.Task) { t.SetUpdateTime(time.Now().Unix()) })
 		return nil
 	}
-	oldTask, older := m.takeFailedRun(m.gcBucketMigrationQueue, gcBucketMigrationTask)
+	queued, older := m.takeFailedRun(m.gcBucketMigrationQueue, gcBucketMigrationTask)
 	if older {
 		log.CtxErrorw(ctx, "an older run of the gc bucket migration task failed", "report_info", gcBucketMigrationTask.Info())
 		return ErrCanceledTask
 	}
-	gcBucketMigrationTask.SetUpdateTime(time.Now().Unix())
-	gcBucketMigrationTask.SetError(nil)
-	if oldTask != nil {
-		if oldTask.ExceedRetry() {
-			log.CtxErrorw(ctx, "the reported gc object gc bucket migration task is expired", "report_info", gcBucketMigrationTask.Info(),
-				"current_info", oldTask.Info())
-			return ErrCanceledTask
-		}
-	} else {
-		log.CtxErrorw(ctx, "the reported gc object gc bucket migration task is canceled", "report_info", gcBucketMigrationTask.Info())
+	if queued == nil {
+		log.CtxErrorw(ctx, "the reported gc bucket migration task is canceled", "report_info", gcBucketMigrationTask.Info())
 		return ErrCanceledTask
 	}
-	err = m.gcBucketMigrationQueue.Push(gcBucketMigrationTask)
-	log.CtxInfow(ctx, "succeed to push gc bucket migration task to queue again", "from", oldTask, "to", gcBucketMigrationTask, "error", err)
-	return err
+	if gfsperrors.MakeGfSpError(gcBucketMigrationTask.Error()).GetInnerCode() == ErrBucketMigrating.GetInnerCode() {
+		log.CtxInfow(ctx, "the gc of a bucket waits for the end of its migration", "task_info", gcBucketMigrationTask.Info())
+		return nil
+	}
+	// the scheduler pushes the task of the bucket again after a wait; until then the queue is free for other buckets
+	m.bucketMigrateScheduler.postponeGC(gcBucketMigrationTask.GetBucketID(), time.Duration(gcBucketMigrationTask.GetTimeout())*time.Second)
+	log.CtxErrorw(ctx, "a run of the gc bucket migration task failed", "task_info", gcBucketMigrationTask.Info(), "error", gcBucketMigrationTask.Error())
+	return nil
 }
 
 func (m *ManageModular) HandleDownloadObjectTask(ctx context.Context, task task.DownloadObjectTask) error {

@@ -110,21 +110,28 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 // A bucket with two objects has migrated to another SP.
 func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 	cases := []struct {
-		name         string
-		firstErr     error // result of the chain query for the first object
-		paramsErr    error // result of the first query for the storage params
-		updating     bool  // the chain has the first object as being updated
-		indexStatus  storagetypes.BucketStatus
-		chainStatus  storagetypes.BucketStatus
-		wantDeleted  []string
-		wantFinished bool
+		name          string
+		firstErr      error // result of the chain query for the first object
+		paramsErr     error // result of the first query for the storage params
+		deleteErr     error // result of the delete of the first object's piece
+		integrityErr  error // result of the delete of the first object's checksums
+		updating      bool  // the chain has the first object as being updated
+		indexStatus   storagetypes.BucketStatus
+		chainStatus   storagetypes.BucketStatus
+		wantChecked   int // the number of objects that are looked at
+		wantDeleted   []string
+		wantChecksums []uint64 // the objects whose checksums are deleted
+		wantFinished  bool
 	}{
-		{name: "all objects checked", wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
-		{name: "first object not checked", firstErr: mockErr, wantDeleted: []string{"s2_s0"}},
-		{name: "first object not deleted", paramsErr: mockErr, wantDeleted: []string{"s2_s0"}},
-		{name: "first object is being updated", updating: true, wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
+		{name: "all objects checked", wantChecked: 2, wantDeleted: []string{"s1_s0", "s2_s0"}, wantChecksums: []uint64{1, 2}, wantFinished: true},
+		{name: "first object not checked", firstErr: mockErr, wantChecked: 2, wantDeleted: []string{"s2_s0"}, wantChecksums: []uint64{2}},
+		{name: "first object not deleted", paramsErr: mockErr, wantChecked: 2, wantDeleted: []string{"s2_s0"}, wantChecksums: []uint64{2}},
+		{name: "piece of the first object not deleted", deleteErr: mockErr, wantChecked: 2, wantDeleted: []string{"s2_s0"}, wantChecksums: []uint64{2}},
+		{name: "checksums of the first object not deleted", integrityErr: mockErr, wantChecked: 2, wantDeleted: []string{"s1_s0", "s2_s0"}, wantChecksums: []uint64{2}},
+		{name: "first object is being updated", updating: true, wantChecked: 2, wantDeleted: []string{"s1_s0", "s2_s0"}, wantChecksums: []uint64{1, 2}, wantFinished: true},
 		{name: "bucket migrates again", indexStatus: storagetypes.BUCKET_STATUS_MIGRATING, chainStatus: storagetypes.BUCKET_STATUS_MIGRATING},
 		{name: "bucket migrates again, the index does not have it yet", chainStatus: storagetypes.BUCKET_STATUS_MIGRATING},
+		{name: "bucket migrates again after the start of the run", indexStatus: storagetypes.BUCKET_STATUS_MIGRATING, wantChecked: 1},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,9 +159,9 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 				return nil
 			}).AnyTimes()
 			client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), bucketID).Return([]*virtualgrouptypes.GlobalVirtualGroup{group}, nil)
-			client.EXPECT().ListObjectsByGVGAndBucketForGC(gomock.Any(), group.Id, bucketID, uint64(0), gomock.Any()).Return(objects, nil)
-			client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{BucketInfo: &indexBucket}, nil).Times(2)
-			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), bucketID, gomock.Any()).Return(group, nil).Times(2)
+			client.EXPECT().ListObjectsByGVGAndBucketForGC(gomock.Any(), group.Id, bucketID, uint64(0), gomock.Any()).Return(objects, nil).Times(min(tt.wantChecked, 1))
+			client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{BucketInfo: &indexBucket}, nil).Times(tt.wantChecked)
+			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), bucketID, gomock.Any()).Return(group, nil).Times(tt.wantChecked)
 			e.baseApp.SetGfSpClient(client)
 
 			chain := consensus.NewMockConsensus(ctrl)
@@ -171,20 +178,31 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			e.baseApp.SetConsensus(chain)
 
 			var deleted []string
+			var checksums []uint64
 			store := piecestore.NewMockPieceStore(ctrl)
 			store.EXPECT().DeletePiece(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string) error {
+				if key == "s1_s0" && tt.deleteErr != nil {
+					return tt.deleteErr
+				}
 				deleted = append(deleted, key)
 				return nil
 			}).AnyTimes()
 			e.baseApp.SetPieceStore(store)
 			db := corespdb.NewMockSPDB(ctrl)
-			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).AnyTimes()
+			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).DoAndReturn(func(objectID uint64, _ int32) error {
+				if objectID == 1 && tt.integrityErr != nil {
+					return tt.integrityErr
+				}
+				checksums = append(checksums, objectID)
+				return nil
+			}).AnyTimes()
 			db.EXPECT().GetRecoverGVGStats(group.Id).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
 			e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: bucketID})
 			assert.Equal(t, tt.wantDeleted, deleted)
+			assert.Equal(t, tt.wantChecksums, checksums)
 			assert.Equal(t, tt.wantFinished, last.GetFinished())
 			assert.Equal(t, tt.wantFinished, last.Error() == nil)
 		})
