@@ -42,6 +42,7 @@ func TestRateLimits_CountEveryFormOfARequest(t *testing.T) {
 		records    = "list-read-record&max-records=1&start-timestamp=1&end-timestamp=2"
 	)
 	cfg := readmeRateLimits(t)
+	require.Empty(t, undefinedLimits(cfg))
 	type form struct{ host, target string }
 	for _, tt := range []struct {
 		route, method, first string

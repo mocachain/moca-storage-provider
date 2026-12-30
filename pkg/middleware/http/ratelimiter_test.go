@@ -136,3 +136,14 @@ func TestNewAPILimiter_RejectsAnInvalidPattern(t *testing.T) {
 	err = NewAPILimiter(&APILimiterConfig{HostSequence: []string{"(sp"}})
 	assert.ErrorContains(t, err, `invalid Key "(sp" in APIRateLimiter.HostPattern`)
 }
+
+func TestNewAPILimiter_RejectsAnInvalidRate(t *testing.T) {
+	yearly := map[string][]MemoryLimiterConfig{"GET-^/status": {{Name: "Yearly", RateLimit: 1, RatePeriod: "Y"}}}
+	for name, cfg := range map[string]*APILimiterConfig{
+		"path": {PathPattern: yearly}, "host": {HostPattern: yearly}, "URL": {APILimits: yearly},
+	} {
+		assert.ErrorContains(t, NewAPILimiter(cfg), `invalid rate of "Yearly" in APIRateLimiter.NameToLimit`, name)
+	}
+	assert.ErrorContains(t, NewAPILimiter(&APILimiterConfig{IPLimitCfg: IPLimitConfig{On: true, RateLimit: 1}}), "invalid rate in APIRateLimiter.IPLimitCfg")
+	assert.NoError(t, NewAPILimiter(&APILimiterConfig{IPLimitCfg: IPLimitConfig{RateLimit: 1}}))
+}

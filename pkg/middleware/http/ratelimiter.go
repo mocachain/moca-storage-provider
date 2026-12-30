@@ -139,6 +139,29 @@ func NewAPILimiter(cfg *APILimiterConfig) error {
 		limiter.apiLimits[strings.ToLower(key)] = limits
 	}
 
+	return checkRates(cfg)
+}
+
+func newRate(limit int, period string) (slimiter.Rate, error) {
+	return slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", limit, period))
+}
+
+// checkRates returns an error if the rate of a limit that is in use can't be read.
+func checkRates(cfg *APILimiterConfig) error {
+	if cfg.IPLimitCfg.On {
+		if _, err := newRate(cfg.IPLimitCfg.RateLimit, cfg.IPLimitCfg.RatePeriod); err != nil {
+			return fmt.Errorf("invalid rate in APIRateLimiter.IPLimitCfg: %w", err)
+		}
+	}
+	for _, entries := range []map[string][]MemoryLimiterConfig{cfg.PathPattern, cfg.HostPattern, cfg.APILimits} {
+		for _, limits := range entries {
+			for _, l := range limits {
+				if _, err := newRate(l.RateLimit, l.RatePeriod); err != nil {
+					return fmt.Errorf("invalid rate of %q in APIRateLimiter.NameToLimit: %w", l.Name, err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -203,7 +226,7 @@ func (a *apiLimiter) findLimiter(r *http.Request) []rateLimiterWithName {
 
 	var result []rateLimiterWithName
 	for _, l := range limits {
-		rate, err := slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", l.RateLimit, l.RatePeriod))
+		rate, err := newRate(l.RateLimit, l.RatePeriod)
 		if err != nil {
 			log.Errorw("failed to new rate from formatted", "err", err)
 			continue
@@ -241,7 +264,7 @@ func (t *apiLimiter) HTTPAllow(ctx context.Context, r *http.Request) bool {
 	}
 	key := "ip_" + t.ipResolver.clientIP(r)
 
-	rate, err := slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", t.ipLimit.RateLimit, t.ipLimit.RatePeriod))
+	rate, err := newRate(t.ipLimit.RateLimit, t.ipLimit.RatePeriod)
 	if err != nil {
 		log.Errorw("failed to new rate from formatted", "err", err)
 		return true

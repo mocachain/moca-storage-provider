@@ -45,40 +45,25 @@ func TestNewGateModularFailure(t *testing.T) {
 }
 
 func Test_makeAPIRateLimitCfg(t *testing.T) {
-	pathPattern := mwhttp.KeyToRateLimiterNameCell{
-		Key:   "test_path_pattern",
-		Names: []string{"PathPattern"},
+	first := mwhttp.MemoryLimiterConfig{Name: "First", RateLimit: 1, RatePeriod: "H"}
+	second := mwhttp.MemoryLimiterConfig{Name: "Second", RateLimit: 2, RatePeriod: "S"}
+	entry := func(key string, names ...string) []mwhttp.KeyToRateLimiterNameCell {
+		return []mwhttp.KeyToRateLimiterNameCell{{Key: "none", Method: "GET", Names: []string{"Third"}}, {Key: key, Method: "GET", Names: names}}
 	}
-	pathList := make([]mwhttp.KeyToRateLimiterNameCell, 0)
-	pathList = append(pathList, pathPattern)
-
-	hostPattern := mwhttp.KeyToRateLimiterNameCell{
-		Key:   "test_path_pattern",
-		Names: []string{"PathPattern"},
-	}
-	hostList := make([]mwhttp.KeyToRateLimiterNameCell, 0)
-	hostList = append(hostList, hostPattern)
-
-	apiLimits := mwhttp.KeyToRateLimiterNameCell{
-		Key:   "test_api_limit",
-		Names: []string{"ApiLimit"},
-	}
-	apiList := make([]mwhttp.KeyToRateLimiterNameCell, 0)
-	apiList = append(apiList, apiLimits)
-
-	nameToLimit := mwhttp.MemoryLimiterConfig{
-		Name:       "test_api_limit",
-		RateLimit:  1,
-		RatePeriod: "H",
-	}
-	nameToLimitList := make([]mwhttp.MemoryLimiterConfig, 0)
-	nameToLimitList = append(nameToLimitList, nameToLimit)
 	cfg := mwhttp.RateLimiterConfig{
-		PathPattern: pathList,
-		HostPattern: hostList,
-		APILimits:   apiList,
-		NameToLimit: nameToLimitList,
+		IPLimitCfg:  mwhttp.IPLimitConfig{On: true, RateLimit: 3, RatePeriod: "S"},
+		PathPattern: entry("^/path", "first", "Second"),
+		HostPattern: entry("^host$", "Second", "Fourth"),
+		APILimits:   entry("host-/url", "First"),
+		NameToLimit: []mwhttp.MemoryLimiterConfig{first, second},
 	}
-	result := makeAPIRateLimitCfg(cfg)
-	assert.NotNil(t, result)
+	assert.Equal(t, &mwhttp.APILimiterConfig{
+		IPLimitCfg:   cfg.IPLimitCfg,
+		PathPattern:  map[string][]mwhttp.MemoryLimiterConfig{"GET-^/path": {first, second}},
+		PathSequence: []string{"", "GET-^/path"},
+		HostPattern:  map[string][]mwhttp.MemoryLimiterConfig{"^host$": {second}},
+		HostSequence: []string{"", "^host$"},
+		APILimits:    map[string][]mwhttp.MemoryLimiterConfig{"host-/url": {first}},
+	}, makeAPIRateLimitCfg(cfg))
+	assert.Equal(t, []string{"Third", "Fourth"}, undefinedLimits(cfg))
 }

@@ -520,6 +520,7 @@ Workers = 0
 # 4. We tetatively setup 50~75 as the rate limit for the download/upload APIs and we can ajdust them once we have a better experience.
 # 5. A Key is matched with "/<bucket>/<object>?<query of the route>" in lower case, for the host of a bucket and for encoded URLs too. A ? in an object name is %3f there, and a dot in a Key stands for any character. The first match counts.
 #    The URL as the client sent it is matched as well, so a Key can use other query parameters. Start a Key with ^, or it also matches inside object names. End it with $ if it stands for one path: ^/status also matches /statuspage/x.
+# 6. NameToLimit defines every name that Names uses. The gateway logs an error at the start for a name that is missing there, which has no limit. A RatePeriod is S, M, H or D.
 
 # optional
 PathPattern = [
@@ -536,7 +537,6 @@ PathPattern = [
     {Key = "^/moca/migrate/v1/get-swap-out-approval", Method = "GET", Names = ["SwapOutApproval"]},
     {Key = "^/download/[^/]*/.+", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},{Key = "^/download", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},
     {Key = "^/view/[^/]*/.+", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},{Key = "^/view", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},
-    {Key = "^/health_check", Method = "GET", Names = ["HealthCheck"]},
     {Key = "^/status", Method = "GET", Names = ["GetStatus"]},
     {Key = "^/.+/.+[?]offset.*", Method = "POST", Names = ["ResumablePutObject"]},
     {Key = "^/.+/.+[?]upload-context.*", Method = "GET", Names = ["QueryResumeOffset"]},
