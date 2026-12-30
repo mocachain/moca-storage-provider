@@ -1512,6 +1512,20 @@ func (mr *MockSPDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetSealedIntegrity), integrity)
 }
 
+// StartBucketMigration mocks base method.
+func (m *MockSPDB) StartBucketMigration(bucketID, block uint64, migrateState int) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartBucketMigration", bucketID, block, migrateState)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// StartBucketMigration indicates an expected call of StartBucketMigration.
+func (mr *MockSPDBMockRecorder) StartBucketMigration(bucketID, block, migrateState any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigration", reflect.TypeOf((*MockSPDB)(nil).StartBucketMigration), bucketID, block, migrateState)
+}
+
 // StartBucketMigrationGC mocks base method.
 func (m *MockSPDB) StartBucketMigrationGC(bucketID uint64) (bool, error) {
 	m.ctrl.T.Helper()
@@ -3440,6 +3454,20 @@ func (m *MockMigrateDB) RecoupBucketMigrationQuota(bucketID uint64, yearMonth st
 func (mr *MockMigrateDBMockRecorder) RecoupBucketMigrationQuota(bucketID, yearMonth any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockMigrateDB)(nil).RecoupBucketMigrationQuota), bucketID, yearMonth)
+}
+
+// StartBucketMigration mocks base method.
+func (m *MockMigrateDB) StartBucketMigration(bucketID, block uint64, migrateState int) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartBucketMigration", bucketID, block, migrateState)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// StartBucketMigration indicates an expected call of StartBucketMigration.
+func (mr *MockMigrateDBMockRecorder) StartBucketMigration(bucketID, block, migrateState any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigration", reflect.TypeOf((*MockMigrateDB)(nil).StartBucketMigration), bucketID, block, migrateState)
 }
 
 // StartBucketMigrationGC mocks base method.

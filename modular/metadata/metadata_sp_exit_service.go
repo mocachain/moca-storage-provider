@@ -283,7 +283,7 @@ func (r *MetadataModular) GfSpListMigrateBucketEvents(ctx context.Context, req *
 			BucketName:     migration.event.BucketName,
 			BucketId:       math.NewUintFromBigInt(migration.event.BucketID.Big()),
 			DstPrimarySpId: migration.event.DstPrimarySpId,
-		}}
+		}, BlockId: uint64(migration.event.CreateAt)}
 		if cancel := migration.cancel; cancel != nil {
 			listed.CancelEvent = &storage_types.EventCancelMigrationBucket{
 				Operator:   cancel.Operator.String(),

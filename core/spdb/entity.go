@@ -212,7 +212,7 @@ type RecoverFailedObject struct {
 // MigrateBucketProgressMeta is used to record migrate bucket progress meta.
 type MigrateBucketProgressMeta struct {
 	BucketID              uint64 // as primary key
-	SubscribedBlockHeight uint64
+	SubscribedBlockHeight uint64 // the block in which the migration to this sp started, 0 if it is not known
 	MigrateState          int
 
 	TotalGvgNum            uint32 // Total number of GVGs that need to be migrated

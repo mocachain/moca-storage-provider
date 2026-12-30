@@ -821,6 +821,8 @@ message ListMigrateBucketEvents {
   moca.storage.EventCompleteMigrationBucket complete_event = 3;
   // reject_event defines the reject migration bucket event
   moca.storage.EventRejectMigrateBucket reject_event = 4;
+  // block_id defines the block of the migration bucket event
+  uint64 block_id = 5;
 }
 
 // GfSpListMigrateBucketEventsResponse is response type for the

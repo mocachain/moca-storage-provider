@@ -294,6 +294,9 @@ type MigrateDB interface {
 	// DeleteMigrateGVGUnitsByBucketID is used to delete migrate gvg units at bucket migrate
 	DeleteMigrateGVGUnitsByBucketID(bucketID uint64) error
 
+	// StartBucketMigration replaces the MigrateBucketProgress of a bucket by the one of a migration that started at the
+	// block, which becomes its SubscribedBlockHeight.
+	StartBucketMigration(bucketID uint64, block uint64, migrateState int) error
 	// UpdateBucketMigrationProgress update MigrateBucketProgress migrate state.
 	UpdateBucketMigrationProgress(bucketID uint64, migrateState int) error
 	// UpdateBucketMigrationPreDeductedQuota update pre-deducted quota and migration state when src sp receives a preMigrateBucket request.

@@ -152,11 +152,15 @@ func TestBucketMigrateExecutePlanSendsCompleteAgain(t *testing.T) {
 				client.EXPECT().GetBucketByBucketID(gomock.Any(), int64(7), true).Return(&metadatatypes.Bucket{
 					BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(7), BucketName: "bucket"},
 				}, nil)
+				chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(900), nil)
+				client.EXPECT().ListMigrateBucketEventsUntilLatest(gomock.Any(), uint64(900), uint32(3)).Return([]*metadatatypes.ListMigrateBucketEvents{
+					{Event: &storagetypes.EventMigrationBucket{BucketId: sdkmath.NewUint(7), DstPrimarySpId: 3}, BlockId: 40},
+				}, uint64(905), nil)
 				client.EXPECT().CompleteMigrateBucket(gomock.Any(), gomock.Any()).Return("tx", nil)
 				db.EXPECT().UpdateBucketMigrationProgress(uint64(7), sent).Return(nil)
 			}
 
-			plan := newBucketMigrateExecutePlan(manager, 7, nil, &sptypes.StorageProvider{Id: 2})
+			plan := newBucketMigrateExecutePlan(manager, 7, &BucketMigrateScheduler{selfSP: &sptypes.StorageProvider{Id: 3}}, &sptypes.StorageProvider{Id: 2})
 			require.NoError(t, plan.complete())
 		})
 	}

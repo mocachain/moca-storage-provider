@@ -477,6 +477,19 @@ func (s *SpDBImpl) DeleteMigrateGVGUnitsByBucketID(bucketID uint64) error {
 	return nil
 }
 
+func (s *SpDBImpl) StartBucketMigration(bucketID uint64, block uint64, migrateState int) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("bucket_id = ?", bucketID).Delete(&MigrateBucketProgressTable{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&MigrateBucketProgressTable{BucketID: bucketID, SubscribedBlockHeight: block, MigrationState: migrateState}).Error
+	})
+	if err != nil {
+		return fmt.Errorf("failed to start the migration in migrate bucket table: %w", err)
+	}
+	return nil
+}
+
 func (s *SpDBImpl) UpdateBucketMigrationProgress(bucketID uint64, migrateState int) error {
 	var (
 		result              *gorm.DB

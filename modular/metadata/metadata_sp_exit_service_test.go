@@ -1027,6 +1027,7 @@ func TestMetadataModularBucketMigrationEnds(t *testing.T) {
 			got := completed
 			for _, events := range listed.Events {
 				require.Equal(t, uint64(7), events.Event.BucketId.Uint64())
+				require.Equal(t, uint64(slices.Max(tt.migrated)), events.BlockId)
 				require.Nil(t, events.CompleteEvent)
 				require.False(t, events.CancelEvent != nil && events.RejectEvent != nil)
 				switch {

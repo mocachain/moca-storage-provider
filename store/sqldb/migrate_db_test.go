@@ -208,6 +208,38 @@ func TestBucketMigrationQuotaRecoup(t *testing.T) {
 	requireTraffic(month, 40, 0)
 }
 
+// A migration starts with a record of its own: nothing is left of the migration before, and other buckets keep theirs.
+func TestStartBucketMigration(t *testing.T) {
+	user, password, address, name := migrateTestDatabase(t)
+	store, err := NewSpDB(&config.SQLDBConfig{User: user, Passwd: password, Address: address, Database: name})
+	require.NoError(t, err)
+	const started = int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE)
+	for _, bucketID := range []uint64{5, 6} {
+		require.NoError(t, store.db.Create(&MigrateBucketProgressTable{
+			BucketID: bucketID, SubscribedBlockHeight: 10, MigrationState: migrateTestFinished,
+			PreDeductedQuota: 5, RecoupQuota: 4, LastGcObjectID: 3, LastGcGvgID: 2,
+		}).Error)
+	}
+	other, err := store.QueryMigrateBucketProgress(6)
+	require.NoError(t, err)
+
+	for _, block := range []uint64{20, 20, 0} { // again for the same block, and for one that is not known
+		require.NoError(t, store.StartBucketMigration(5, block, started))
+		var rows []MigrateBucketProgressTable
+		require.NoError(t, store.db.Find(&rows, "bucket_id = ?", 5).Error)
+		require.Len(t, rows, 1)
+		require.Equal(t, MigrateBucketProgressTable{BucketID: 5, SubscribedBlockHeight: block, MigrationState: started}, rows[0])
+	}
+	require.NoError(t, store.StartBucketMigration(7, 30, started), "a bucket without a record")
+	require.NoError(t, store.UpdateBucketMigrationProgress(7, migrateTestFinished))
+	first, err := store.QueryMigrateBucketProgress(7)
+	require.NoError(t, err)
+	require.Equal(t, uint64(30), first.SubscribedBlockHeight, "the block stays while the state changes")
+	kept, err := store.QueryMigrateBucketProgress(6)
+	require.NoError(t, err)
+	require.Equal(t, other, kept)
+}
+
 // The gc of a bucket that has moved away starts from every state but the ones of a migration to this sp, and its
 // progress is saved while it runs.
 func TestBucketMigrationGCStates(t *testing.T) {

@@ -75,9 +75,11 @@ type migrateWorld struct {
 	gvgs         []*virtualgrouptypes.GlobalVirtualGroup // the gvgs of the bucket at the source SP
 	bucketErr    func() error                            // what the chain answers when it is asked for the bucket, nil for the bucket
 	bucketStatus storagetypes.BucketStatus
+	startBlock   uint64 // the block in which the migration started, as the index lists it
 	// the index has, at the block that the subscribe loop is at, the completion or the cancel of the migration
 	completeSeen bool
 	cancelSeen   bool
+	indexBehind  int   // how many times the index answers that it has not reached the block it is asked for
 	preErr       error // what the source SP answers when it is told that a migration starts
 	quotaErr     error // what the source SP answers when it is asked for the quota of the bucket
 	postErr      error // what the source SP answers when it is told how a migration ended
@@ -101,10 +103,20 @@ func (w *migrateWorld) completeMsgs() []*storagetypes.MsgCompleteMigrateBucket {
 	return append([]*storagetypes.MsgCompleteMigrateBucket(nil), w.completed...)
 }
 
+func (w *migrateWorld) asked() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.indexBehind > 0 {
+		w.indexBehind--
+		return errors.New("request block height exceed latest height")
+	}
+	return nil
+}
+
 func (w *migrateWorld) openEvent() *metadatatypes.ListMigrateBucketEvents {
 	return &metadatatypes.ListMigrateBucketEvents{Event: &storagetypes.EventMigrationBucket{
 		BucketName: "bucket", BucketId: sdkmath.NewUint(migrateTestBucket), DstPrimarySpId: migrateTestDestSP,
-	}}
+	}, BlockId: w.startBlock}
 }
 
 // listed is what the index reports for the block that the subscribe loop is at.
@@ -187,8 +199,14 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 	groups.EXPECT().PickVirtualGroupFamily(gomock.Any()).Return(&vgmgr.VirtualGroupFamilyMeta{ID: 9}, nil).AnyTimes()
 
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
-	client.EXPECT().ListMigrateBucketEventsUntilLatest(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-		[]*metadatatypes.ListMigrateBucketEvents{w.openEvent()}, uint64(1), nil).AnyTimes()
+	chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(1), nil).AnyTimes()
+	client.EXPECT().ListMigrateBucketEventsUntilLatest(gomock.Any(), uint64(1), migrateTestDestSP).DoAndReturn(
+		func(context.Context, uint64, uint32, ...any) ([]*metadatatypes.ListMigrateBucketEvents, uint64, error) {
+			if err := w.asked(); err != nil {
+				return nil, 1, err
+			}
+			return w.listed(), 1, nil
+		}).AnyTimes()
 	client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), migrateTestBucket).DoAndReturn(
 		func(context.Context, uint64, ...any) ([]*virtualgrouptypes.GlobalVirtualGroup, error) {
 			w.mu.Lock()
@@ -300,7 +318,7 @@ func TestBucketMigrationGoesOnAfterRestart(t *testing.T) {
 	store := newMigrateStore(t)
 	ctx := context.Background()
 	world := &migrateWorld{
-		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING,
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, startBlock: 10,
 		gvgs: []*virtualgrouptypes.GlobalVirtualGroup{
 			{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}, {Id: 19, FamilyId: 5, PrimarySpId: migrateTestSrcSP},
 		},
@@ -379,6 +397,141 @@ func TestBucketMigrationGoesOnAfterRestart(t *testing.T) {
 	require.Len(t, world.posts, 1)
 	require.True(t, world.posts[0].GetFinished())
 	require.Len(t, world.completeMsgs(), 2)
+}
+
+// A bucket can be cancelled and migrate to this SP again while the SP does not follow the index, which then lists the
+// new migration only. The SP ends the one that it has, tells the source SP how much was copied, and copies every gvg
+// from its first object.
+func TestBucketMigrationStartsAnewInAnotherBlock(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		restart bool
+		postErr error // what the source SP answers the first notice
+		again   bool  // the index lists the same block, or none
+		block   uint64
+	}{
+		{name: "in the same process", block: 20},
+		{name: "after a restart", restart: true, block: 20},
+		{name: "after a restart, the source sp does not answer", restart: true, postErr: errors.New("no answer"), block: 20},
+		{name: "after a restart, the same migration", restart: true, again: true, block: 10},
+		{name: "after a restart, an index that lists no block", restart: true, again: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newMigrateStore(t)
+			world := &migrateWorld{
+				bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, startBlock: 10,
+				gvgs: []*virtualgrouptypes.GlobalVirtualGroup{
+					{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}, {Id: 19, FamilyId: 5, PrimarySpId: migrateTestSrcSP},
+				},
+			}
+			units := func() map[uint32]*spdb.MigrateGVGUnitMeta {
+				list, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+				require.NoError(t, err)
+				saved := make(map[uint32]*spdb.MigrateGVGUnitMeta)
+				for _, unit := range list {
+					saved[unit.GlobalVirtualGroupID] = unit
+				}
+				return saved
+			}
+			process := world.start(t, store)
+			process.poll(world)
+			half, whole := process.task(t, 18), process.task(t, 19)
+			half.SetLastMigratedObjectID(40)
+			half.SetMigratedBytesSize(300)
+			require.NoError(t, process.manager.HandleMigrateGVGTask(ctx, half))
+			whole.SetLastMigratedObjectID(90)
+			whole.SetMigratedBytesSize(500)
+			whole.SetFinished(true)
+			require.NoError(t, process.manager.HandleMigrateGVGTask(ctx, whole))
+			before := units()
+			require.Equal(t, int(Migrated), before[19].MigrateStatus)
+
+			if tt.restart {
+				time.Sleep(time.Until(time.Unix(whole.GetCreateTime()+1, 0))) // no process lives for less than a second
+				process.kill()
+				process = world.start(t, store)
+			}
+			world.set(func() { world.startBlock, world.postErr = tt.block, tt.postErr })
+			for range 3 { // the end, a second notice if the first one was not answered, and the start
+				process.poll(world)
+			}
+			task := process.task(t, 18)
+			after := units()
+			require.Len(t, after, 2)
+			if tt.again {
+				require.Equal(t, uint64(40), task.GetLastMigratedObjectID())
+				require.Equal(t, int(Migrated), after[19].MigrateStatus)
+				require.Equal(t, 1, world.preDeducts)
+				require.Empty(t, world.posts)
+				return
+			}
+			require.Zero(t, task.GetLastMigratedObjectID())
+			require.Zero(t, process.task(t, 19).GetLastMigratedObjectID())
+			for id, unit := range after {
+				require.Zero(t, unit.LastMigratedObjectID, "gvg %d", id)
+				require.Zero(t, unit.MigratedBytesSize, "gvg %d", id)
+				require.NotEqual(t, int(Migrated), unit.MigrateStatus, "gvg %d", id)
+				require.NotEqual(t, before[id].DestGlobalVirtualGroupID, unit.DestGlobalVirtualGroupID, "gvg %d", id)
+			}
+			require.Equal(t, 2, world.preDeducts)
+			for _, post := range world.posts {
+				require.False(t, post.GetFinished())
+				require.Equal(t, uint64(800), post.GetMigratedBytesSize())
+			}
+			require.Len(t, world.posts, map[bool]int{true: 2, false: 1}[tt.postErr != nil])
+			record, err := store.QueryMigrateBucketProgress(migrateTestBucket)
+			require.NoError(t, err)
+			require.Equal(t, uint64(20), record.SubscribedBlockHeight)
+			// a report for the migration before does not count
+			whole.SetLastMigratedObjectID(91)
+			require.ErrorIs(t, process.manager.HandleMigrateGVGTask(ctx, whole), ErrCanceledTask)
+			require.Empty(t, world.completeMsgs())
+		})
+	}
+}
+
+// A plan completes only the migration it has copied: when its last gvg is copied, it asks the index for the migration
+// that is open at the block of the chain. The subscribe loop has not seen the change yet.
+func TestBucketMigrationCompletesOnlyItself(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(world *migrateWorld)
+		want   int
+	}{
+		"no change":                   {change: func(*migrateWorld) {}, want: 1},
+		"the index is behind":         {change: func(world *migrateWorld) { world.indexBehind = 1 }, want: 1},
+		"cancelled":                   {change: func(world *migrateWorld) { world.cancelSeen = true }},
+		"cancelled and started again": {change: func(world *migrateWorld) { world.startBlock = 20 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			world := &migrateWorld{
+				bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, startBlock: 10,
+				gvgs: []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+			}
+			process := world.start(t, newMigrateStore(t))
+			process.poll(world)
+			finish := func() error {
+				copied := process.task(t, 18)
+				copied.SetLastMigratedObjectID(40)
+				copied.SetFinished(true)
+				return process.manager.HandleMigrateGVGTask(context.Background(), copied)
+			}
+			world.set(func() { tt.change(world) })
+			err := finish()
+			require.Len(t, world.completeMsgs(), tt.want)
+			if tt.want == 1 {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			world.set(func() { world.cancelSeen, world.startBlock = false, 20 })
+			for range 2 { // the end and the start
+				process.poll(world)
+			}
+			require.NoError(t, finish())
+			require.Len(t, world.completeMsgs(), 1)
+		})
+	}
 }
 
 // After a restart, a migration goes on when its source SP is known: the plan asks it for the quota of the bucket. An
