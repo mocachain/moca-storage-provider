@@ -46,6 +46,9 @@ const (
 	// settleMaxRounds bounds the wait for a source sp that cannot be told how a cancelled or rejected migration
 	// ended: it is told in the 1st, 2nd, 4th, 8th round of the subscribe loop and so on, for the last time in this one.
 	settleMaxRounds = 1 << 12
+
+	// createdGVGMaxWait is how long a gvg that was created and cannot be picked is waited for before another is created
+	createdGVGMaxWait = time.Hour
 )
 
 var _ vgmgr.GVGPickFilter = &PickDestGVGFilter{}
@@ -554,10 +557,11 @@ type BucketMigrateScheduler struct {
 	lastSubscribedBlockHeightGC uint64                               // src sp subscribe gc progress
 	executePlanIDMap            map[uint64]*BucketMigrateExecutePlan // bucketID -> BucketMigrateExecutePlan
 	bucketCache                 *BucketCache
-	mutex                       sync.RWMutex     // Protects the executePlanIDMap and taskCreateTimes fields
-	startTime                   int64            // the time in seconds at which this scheduler was made
-	taskCreateTimes             map[uint64]int64 // bucketID -> create time of the tasks of its last plan
-	settleRounds                map[uint64]int   // bucketID -> rounds of the subscribe loop in which settle has not told the source sp
+	mutex                       sync.RWMutex          // Protects the executePlanIDMap and taskCreateTimes fields
+	startTime                   int64                 // the time in seconds at which this scheduler was made
+	taskCreateTimes             map[uint64]int64      // bucketID -> create time of the tasks of its last plan
+	settleRounds                map[uint64]int        // bucketID -> rounds of the subscribe loop in which settle has not told the source sp
+	createdGVGs                 map[string]createdGVG // the filters for which a gvg was created and has not been picked yet
 }
 
 // NewBucketMigrateScheduler returns a bucket migrate scheduler instance.
@@ -591,6 +595,7 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 	}
 	s.executePlanIDMap = make(map[uint64]*BucketMigrateExecutePlan)
 	s.settleRounds = make(map[uint64]int)
+	s.createdGVGs = make(map[string]createdGVG)
 
 	s.bucketCache = NewBucketCache(bucketCacheSize, bucketCacheExpire)
 	if err != nil {
@@ -988,6 +993,17 @@ func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) erro
 	return nil
 }
 
+// createdGVG is a gvg that was created for a pick and has not been picked yet.
+type createdGVG struct {
+	freeSize  uint64 // the free size that the pick asked for
+	createdAt time.Time
+}
+
+// covers reports whether a pick for the free size waits for this gvg. After createdGVGMaxWait it doesn't any more.
+func (g createdGVG) covers(freeSize uint64) bool {
+	return freeSize <= g.freeSize && time.Since(g.createdAt) < createdGVGMaxWait
+}
+
 // pickGlobalVirtualGroupForBucketMigrate is used to pick a suitable gvg for replicating object.
 func (s *BucketMigrateScheduler) pickGlobalVirtualGroupForBucketMigrate(filter *PickDestGVGFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
 	var (
@@ -998,19 +1014,26 @@ func (s *BucketMigrateScheduler) pickGlobalVirtualGroupForBucketMigrate(filter *
 	// TODO: The logic of GVGPickFilter is modified to ignore the StakingStorageSize when checking for a valid GVG.
 	// If a GVG is considered suitable but its StakingStorageSize is insufficient, it will directly send a request to the blockchain
 	// to add additional staking funds.
+	// a gvg is created once for the same secondary sps, until one is picked for them, needs more room, or waited too long
+	key := fmt.Sprint(filter.expectedFamilyID, filter.expectedSecondarySPIDs)
 	if gvg, err = s.manager.virtualGroupManager.PickGlobalVirtualGroupForBucketMigrate(filter); err != nil {
+		if created, found := s.createdGVGs[key]; found && created.covers(filter.expectedMinFreeSize) {
+			log.Errorw("failed to pick the gvg that was created for bucket migrate", "filter", key, "error", err)
+			return gvg, err
+		}
 		// create a new gvg, and retry pick.
 		if err = s.createGlobalVirtualGroupForBucketMigrate(filter.expectedFamilyID, filter.expectedSecondarySPIDs, 3*filter.expectedMinFreeSize); err != nil {
 			log.Errorw("failed to create global virtual group for bucket migrate", "vgf_id", filter.expectedFamilyID, "error", err)
 			return gvg, err
 		}
+		s.createdGVGs[key] = createdGVG{freeSize: filter.expectedMinFreeSize, createdAt: time.Now()}
 		s.manager.virtualGroupManager.ForceRefreshMeta()
 		if gvg, err = s.manager.virtualGroupManager.PickGlobalVirtualGroupForBucketMigrate(filter); err != nil {
 			log.Errorw("failed to pick gvg", "vgf_id", filter.expectedFamilyID, "error", err)
 			return gvg, err
 		}
-		return gvg, nil
 	}
+	delete(s.createdGVGs, key)
 	log.Debugw("succeed to pick gvg for bucket migrate", "gvg", gvg)
 	return gvg, nil
 }
@@ -1062,8 +1085,8 @@ func (s *BucketMigrateScheduler) PreMigrateBucket(bucketID uint64, srcSPInfo *sp
 	return nil
 }
 
-// Calculate the staking size strategy for the target GVG
-func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount sdkmath.Int, err error) {
+// Calculate the staking size strategy for the target GVG, for at least minSize bytes
+func calculateStakingSizeStrategy(manager *ManageModular, minSize uint64) (denom string, amount sdkmath.Int, err error) {
 	var (
 		params             *storagetypes.Params
 		stakingStorageSize uint64
@@ -1088,6 +1111,7 @@ func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount 
 	} else {
 		stakingStorageSize = gvgMeta.StakingStorageSize
 	}
+	stakingStorageSize = max(stakingStorageSize, minSize)
 	amount = virtualGroupParams.GvgStakingPerBytes.Mul(math.NewIntFromUint64(stakingStorageSize))
 	log.Infow("begin to create a gvg for bucket migrate", "gvg_meta", gvgMeta, "amount", amount)
 
@@ -1095,7 +1119,7 @@ func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount 
 }
 
 func (s *BucketMigrateScheduler) createGlobalVirtualGroupForBucketMigrate(vgfID uint32, secondarySPIDs []uint32, stakingSize uint64) error {
-	denom, amount, err := calculateStakingSizeStrategy(s.manager)
+	denom, amount, err := calculateStakingSizeStrategy(s.manager, stakingSize)
 	if err != nil {
 		return err
 	}
