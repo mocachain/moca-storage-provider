@@ -43,6 +43,21 @@ func (m *MockMetadata) EXPECT() *MockMetadataMockRecorder {
 	return m.recorder
 }
 
+// GetActiveBucketMigrationAt mocks base method.
+func (m *MockMetadata) GetActiveBucketMigrationAt(bucketID common.Hash, block int64) (*EventMigrationBucket, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetActiveBucketMigrationAt", bucketID, block)
+	ret0, _ := ret[0].(*EventMigrationBucket)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetActiveBucketMigrationAt indicates an expected call of GetActiveBucketMigrationAt.
+func (mr *MockMetadataMockRecorder) GetActiveBucketMigrationAt(bucketID, block any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetActiveBucketMigrationAt", reflect.TypeOf((*MockMetadata)(nil).GetActiveBucketMigrationAt), bucketID, block)
+}
+
 // GetBsDBDataStatistics mocks base method.
 func (m *MockMetadata) GetBsDBDataStatistics(blockHeight uint64) (*DataStat, error) {
 	m.ctrl.T.Helper()
@@ -341,21 +356,6 @@ func (m *MockMetadata) GetLvgByBucketAndLvgID(bucketID common.Hash, lvgID uint32
 func (mr *MockMetadataMockRecorder) GetLvgByBucketAndLvgID(bucketID, lvgID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetLvgByBucketAndLvgID", reflect.TypeOf((*MockMetadata)(nil).GetLvgByBucketAndLvgID), bucketID, lvgID)
-}
-
-// GetMigrateBucketEventByBucketID mocks base method.
-func (m *MockMetadata) GetMigrateBucketEventByBucketID(bucketID common.Hash) (*EventCompleteMigrationBucket, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetMigrateBucketEventByBucketID", bucketID)
-	ret0, _ := ret[0].(*EventCompleteMigrationBucket)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetMigrateBucketEventByBucketID indicates an expected call of GetMigrateBucketEventByBucketID.
-func (mr *MockMetadataMockRecorder) GetMigrateBucketEventByBucketID(bucketID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMigrateBucketEventByBucketID", reflect.TypeOf((*MockMetadata)(nil).GetMigrateBucketEventByBucketID), bucketID)
 }
 
 // GetMysqlVersion mocks base method.
@@ -1112,6 +1112,21 @@ func (m *MockBSDB) EXPECT() *MockBSDBMockRecorder {
 	return m.recorder
 }
 
+// GetActiveBucketMigrationAt mocks base method.
+func (m *MockBSDB) GetActiveBucketMigrationAt(bucketID common.Hash, block int64) (*EventMigrationBucket, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetActiveBucketMigrationAt", bucketID, block)
+	ret0, _ := ret[0].(*EventMigrationBucket)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetActiveBucketMigrationAt indicates an expected call of GetActiveBucketMigrationAt.
+func (mr *MockBSDBMockRecorder) GetActiveBucketMigrationAt(bucketID, block any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetActiveBucketMigrationAt", reflect.TypeOf((*MockBSDB)(nil).GetActiveBucketMigrationAt), bucketID, block)
+}
+
 // GetBsDBDataStatistics mocks base method.
 func (m *MockBSDB) GetBsDBDataStatistics(blockHeight uint64) (*DataStat, error) {
 	m.ctrl.T.Helper()
@@ -1410,21 +1425,6 @@ func (m *MockBSDB) GetLvgByBucketAndLvgID(bucketID common.Hash, lvgID uint32) (*
 func (mr *MockBSDBMockRecorder) GetLvgByBucketAndLvgID(bucketID, lvgID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetLvgByBucketAndLvgID", reflect.TypeOf((*MockBSDB)(nil).GetLvgByBucketAndLvgID), bucketID, lvgID)
-}
-
-// GetMigrateBucketEventByBucketID mocks base method.
-func (m *MockBSDB) GetMigrateBucketEventByBucketID(bucketID common.Hash) (*EventCompleteMigrationBucket, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetMigrateBucketEventByBucketID", bucketID)
-	ret0, _ := ret[0].(*EventCompleteMigrationBucket)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetMigrateBucketEventByBucketID indicates an expected call of GetMigrateBucketEventByBucketID.
-func (mr *MockBSDBMockRecorder) GetMigrateBucketEventByBucketID(bucketID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMigrateBucketEventByBucketID", reflect.TypeOf((*MockBSDB)(nil).GetMigrateBucketEventByBucketID), bucketID)
 }
 
 // GetMysqlVersion mocks base method.
