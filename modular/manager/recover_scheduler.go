@@ -565,7 +565,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 		for _, o := range recoverFailedObjects {
 			objectInfo, err := s.manager.queryRecoveryObject(o.ObjectID)
 			if errors.Is(err, errRecoveryObjectDeleted) {
-				log.Infow("the object has been deleted from chain", "object_id", o.ObjectID)
+				log.Infow("the object is deleted or discontinued on chain", "object_id", o.ObjectID)
 				if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(o.ObjectID); err != nil {
 					log.Errorw("failed to delete recover failed object entry", "object_id", o.ObjectID, "error", err)
 				}
@@ -827,7 +827,7 @@ type VerifyGVGScheduler struct {
 	gvgID                uint32
 	redundancyIndex      int32
 	curStartAfter        uint64
-	verifyFailedObjects  map[uint64]struct{}
+	verifyFailedObjects  map[uint64]struct{}        // of the current pass
 	verifySuccessObjects map[objectVersion]struct{} // cache
 	verified             *atomic.Uint64             // counts verifySuccessObjects over all GVGs of the slot
 }
@@ -899,7 +899,7 @@ func (s *VerifyGVGScheduler) Start() {
 				// the object might have been deleted or discontinued
 				objectInfo, err := s.manager.queryRecoveryObject(objectID)
 				if errors.Is(err, errRecoveryObjectDeleted) {
-					log.Infow("the object has been deleted from chain", "object_id", objectID)
+					log.Infow("the object is deleted or discontinued on chain", "object_id", objectID)
 					if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID); err != nil {
 						log.Errorw("failed to delete recover failed object record from DB", "object_id", objectID, "error", err)
 						continue
@@ -948,6 +948,8 @@ func (s *VerifyGVGScheduler) Start() {
 			} else if recoverFailedObjectsCount == needDiscontinueCount {
 				log.Errorw("remaining objects need to be discontinue", "gvg_id", s.gvgID, "objects_count", needDiscontinueCount)
 			}
+			// the next pass lists the objects that the GVG has by then
+			clear(s.verifyFailedObjects)
 		}
 
 		for _, o := range objects {
@@ -962,7 +964,7 @@ func (s *VerifyGVGScheduler) Start() {
 }
 
 // verifyObject checks one object of the GVG and records it as failed if this SP does not hold it.
-// An object that is gone from the chain only loses its failed record. A version that was held before is
+// An object that is gone from the chain or discontinued only loses its failed record. A version that was held before is
 // not checked again.
 func (s *VerifyGVGScheduler) verifyObject(listed *types.ObjectInfo) error {
 	objectID := listed.Id.Uint64()
@@ -972,7 +974,7 @@ func (s *VerifyGVGScheduler) verifyObject(listed *types.ObjectInfo) error {
 	}
 	objectInfo, err := s.manager.queryRecoveryObject(objectID)
 	if errors.Is(err, errRecoveryObjectDeleted) {
-		log.Infow("the object has been deleted from chain", "object_id", objectID)
+		log.Infow("the object is deleted or discontinued on chain", "object_id", objectID)
 		return s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID)
 	}
 	if err != nil {

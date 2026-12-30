@@ -405,44 +405,67 @@ func TestObjectsSegmentsStats_IgnoresLateReportFromEarlierVersion(t *testing.T) 
 	assert.False(t, stats.isObjectProcessed(1, 2))
 }
 
+// An object can't be recovered. The GVG waits for it for an hour, until the object is not in the GVG any more.
 func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := setup(t)
-		ctrl := gomock.NewController(t)
-		db := spdb.NewMockSPDB(ctrl)
-		m.baseApp.SetGfSpDB(db)
-		db.EXPECT().GetRecoverGVGStats(gomock.Any()).Return(&spdb.RecoverGVGStats{
-			Status: spdb.Processed,
-		}, nil).AnyTimes()
-		spClient := gfspclient.NewMockGfSpClientAPI(ctrl)
-		m.baseApp.SetGfSpClient(spClient)
-		spClient.EXPECT().ListObjectsInGVG(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	sealed := &types0.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: types0.OBJECT_STATUS_SEALED}
+	discontinued := &types0.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: types0.OBJECT_STATUS_DISCONTINUED}
+	for name, tc := range map[string]struct {
+		object *types0.ObjectInfo
+		err    error
+		listed bool
+	}{
+		"deleted":                          {err: status.Error(codes.Unknown, "No such object")},
+		"deleted, still in the index":      {err: status.Error(codes.Unknown, "No such object"), listed: true},
+		"discontinued":                     {object: discontinued},
+		"discontinued, still in the index": {object: discontinued, listed: true},
+		"updated into another gvg":         {object: sealed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := setup(t)
+				ctrl := gomock.NewController(t)
+				db, con, spClient := spdb.NewMockSPDB(ctrl), consensus.NewMockConsensus(ctrl), gfspclient.NewMockGfSpClientAPI(ctrl)
+				m.baseApp.SetGfSpDB(db)
+				m.baseApp.SetConsensus(con)
+				m.baseApp.SetGfSpClient(spClient)
+				start := time.Now()
+				left := func() bool { return time.Since(start) > time.Hour }
+				progress, completed := spdb.RecoverGVGStats{Status: spdb.Processed}, time.Duration(0)
+				db.EXPECT().GetRecoverGVGStats(gomock.Any()).DoAndReturn(func(uint32) (*spdb.RecoverGVGStats, error) {
+					stats := progress
+					if time.Since(start) > 2*time.Hour {
+						stats.Status = spdb.Completed
+					}
+					return &stats, nil
+				}).AnyTimes()
+				db.EXPECT().UpdateRecoverGVGStats(gomock.Any()).DoAndReturn(func(g *spdb.RecoverGVGStats) error {
+					progress, completed = *g, time.Since(start)
+					return nil
+				}).AnyTimes()
+				spClient.EXPECT().ListObjectsInGVG(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ uint32, startAfter uint64, _ uint32, _ ...grpc.DialOption) ([]*metadatatypes.ObjectDetails, error) {
+						if startAfter > 0 || left() && !tc.listed {
+							return nil, nil
+						}
+						return []*metadatatypes.ObjectDetails{{Object: &metadatatypes.Object{ObjectInfo: sealed}}}, nil
+					}).AnyTimes()
+				con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string) (*types0.ObjectInfo, error) {
+					if left() {
+						return tc.object, tc.err
+					}
+					return sealed, nil
+				}).AnyTimes()
+				db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+				db.EXPECT().InsertRecoverFailedObject(gomock.Any()).Return(nil).AnyTimes()
+				db.EXPECT().GetRecoverFailedObject(gomock.Any()).Return(&spdb.RecoverFailedObject{ObjectID: 1, RetryTime: maxRecoveryRetry}, nil).AnyTimes()
+				db.EXPECT().DeleteRecoverFailedObject(gomock.Any()).Return(nil).AnyTimes()
 
-		v := NewVerifyGVGScheduler(m, 1, 1, new(atomic.Uint64))
-		v.verifyFailedObjects[1] = struct{}{}
-		db.EXPECT().GetRecoverFailedObject(gomock.Any()).Return(&spdb.RecoverFailedObject{
-			ObjectID:  1,
-			RetryTime: maxRecoveryRetry,
-		}, nil).AnyTimes()
-		con := consensus.NewMockConsensus(ctrl)
-		m.baseApp.SetConsensus(con)
-		started := time.Now()
-		con.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string) (*types0.ObjectInfo, error) {
-			if time.Since(started) > time.Hour {
-				return nil, status.Error(codes.Unknown, "No such object")
-			}
-			return &types0.ObjectInfo{Id: sdkmath.NewUint(1)}, nil
-		}).AnyTimes()
-		db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&spdb.IntegrityMeta{}, nil).AnyTimes()
-		db.EXPECT().DeleteRecoverFailedObject(gomock.Any()).Return(nil)
-		completed := false
-		db.EXPECT().UpdateRecoverGVGStats(gomock.Any()).DoAndReturn(func(g *spdb.RecoverGVGStats) error {
-			completed = g.Status == spdb.Completed
-			return nil
+				NewVerifyGVGScheduler(m, 1, 1, new(atomic.Uint64)).Start()
+
+				assert.NotZero(t, completed, "the GVG was not completed")
+				assert.False(t, completed > 0 && completed < time.Hour, "the GVG was completed without the object")
+				assert.Less(t, completed, time.Hour+time.Minute, "the GVG was not completed after the object left it")
+			})
 		})
-
-		v.Start()
-
-		assert.True(t, completed, "the GVG was not completed after its unrecovered object was discontinued")
-	})
+	}
 }
