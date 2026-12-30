@@ -486,9 +486,30 @@ func (m *ManageModular) HandleReplicatePieceTask(ctx context.Context, task task.
 	return nil
 }
 
+// takeFailedRun takes the task of a failed run out of the queue and returns it, or nil if the queue doesn't have it. Only
+// the run that was handed out last decides with an error about the task: the task stays in the queue if it was handed out
+// again since.
+func (m *ManageModular) takeFailedRun(queue taskqueue.TQueueOnStrategyWithLimit, run task.Task) (queued task.Task, older bool) {
+	m.dispatchMux.Lock() // no task is handed out in the meantime
+	defer m.dispatchMux.Unlock()
+	queue.ScanTask(func(t task.Task) {
+		if t.Key() == run.Key() {
+			older = run.GetRetry() < t.GetRetry()
+		}
+	})
+	if older {
+		return nil, true
+	}
+	return queue.PopByKey(run.Key()), false
+}
+
 func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, handleTask task.ReplicatePieceTask) error {
 	shadowTask := handleTask
-	oldTask := m.replicateQueue.PopByKey(handleTask.Key())
+	oldTask, older := m.takeFailedRun(m.replicateQueue, handleTask)
+	if older {
+		log.CtxErrorw(ctx, "an older run of the replicate piece task failed", "report_info", handleTask.Info())
+		return ErrCanceledTask
+	}
 	if m.TaskUploading(ctx, handleTask) {
 		log.CtxErrorw(ctx, "replicate piece task repeated", "task_info", handleTask.Info())
 		return ErrRepeatedTask
@@ -960,20 +981,13 @@ func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucke
 		})
 		return nil
 	}
-	// only the run that was handed out last can end or repeat the task with an error
-	olderRun := false
-	m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
-		if qTask.Key() == gcBucketMigrationTask.Key() {
-			olderRun = gcBucketMigrationTask.GetRetry() < qTask.GetRetry()
-		}
-	})
-	if olderRun {
+	oldTask, older := m.takeFailedRun(m.gcBucketMigrationQueue, gcBucketMigrationTask)
+	if older {
 		log.CtxErrorw(ctx, "an older run of the gc bucket migration task failed", "report_info", gcBucketMigrationTask.Info())
 		return ErrCanceledTask
 	}
 	gcBucketMigrationTask.SetUpdateTime(time.Now().Unix())
 	gcBucketMigrationTask.SetError(nil)
-	oldTask := m.gcBucketMigrationQueue.PopByKey(gcBucketMigrationTask.Key())
 	if oldTask != nil {
 		if oldTask.ExceedRetry() {
 			log.CtxErrorw(ctx, "the reported gc object gc bucket migration task is expired", "report_info", gcBucketMigrationTask.Info(),

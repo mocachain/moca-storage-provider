@@ -2,7 +2,10 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +30,11 @@ var (
 	RtyAttem  = retry.Attempts(RtyAttNum)
 	RtyDelay  = retry.Delay(time.Millisecond * 500)
 	RtyErr    = retry.LastErrorOnly(true)
+	// RtyIf ends the attempts after a request to another SP that took as long as it may.
+	RtyIf = retry.RetryIf(func(err error) bool {
+		var netErr net.Error
+		return !errors.As(err, &netErr) || !netErr.Timeout()
+	})
 
 	replicateTimeOut = 10 * time.Second
 )
@@ -124,9 +132,8 @@ func (e *ExecuteModular) HandleReplicatePieceTask(ctx context.Context, task core
 	log.CtxDebugw(ctx, "finish combine seal object", "task_info", task.Info(), "error", sealErr)
 }
 
-func (e *ExecuteModular) handleReplicatePiece(ctx context.Context, rTask coretask.ReplicatePieceTask) (err error) {
+func (e *ExecuteModular) handleReplicatePiece(ctx context.Context, rTask coretask.ReplicatePieceTask) error {
 	var (
-		wg                sync.WaitGroup
 		segmentPieceCount = e.baseApp.PieceOp().SegmentPieceCount(
 			rTask.GetObjectInfo().GetPayloadSize(),
 			rTask.GetStorageParams().VersionedParams.GetMaxSegmentSize())
@@ -137,11 +144,11 @@ func (e *ExecuteModular) handleReplicatePiece(ctx context.Context, rTask coretas
 
 	log.Debugw("replicate task info", "task_sps", rTask.GetSecondaryEndpoints())
 
-	// Validate cardinality up front, before any piece is replicated: doReplicateECPiece
-	// below indexes the EC-encoded data (sized to replicateCount) by ranging over
-	// rTask.GetSecondaryEndpoints(), so a mismatch between the two must be rejected
-	// before that loop runs - checking only afterward, from doneReplicate, is too late
-	// to prevent the out-of-range index.
+	// Validate cardinality up front, before any piece is replicated: replicateSegment
+	// below indexes the pieces of a segment (one for each of the replicateCount
+	// secondaries) by ranging over rTask.GetSecondaryEndpoints(), so a mismatch
+	// between the two must be rejected before that loop runs - checking only
+	// afterward, from doneReplicate, is too late to prevent the out-of-range index.
 	gvg, err := e.baseApp.GfSpClient().GetGlobalVirtualGroupByGvgID(ctx, rTask.GetGlobalVirtualGroupId())
 	if err != nil {
 		return ErrConsensusWithDetail("query gvg error: " + err.Error())
@@ -153,39 +160,7 @@ func (e *ExecuteModular) handleReplicatePiece(ctx context.Context, rTask coretas
 		return err
 	}
 
-	doReplicateECPiece := func(ctx context.Context, segIdx uint32, data [][]byte, errChan chan error) {
-		log.Debug("start to replicate ec piece")
-		for redundancyIdx, sp := range rTask.GetSecondaryEndpoints() {
-			log.Debugw("start to replicate ec piece", "sp", sp)
-			wg.Add(1)
-			go func(redundancyIdx int, sp string) {
-				err = e.doReplicatePiece(ctx, &wg, rTask, sp, segIdx, int32(redundancyIdx), data[redundancyIdx])
-				if err != nil {
-					rTask.SetNotAvailableSpIdx(int32(redundancyIdx))
-					errChan <- err
-				}
-			}(redundancyIdx, sp)
-		}
-		wg.Wait()
-		log.Debug("finish to replicate ec piece")
-	}
-	doReplicateSegmentPiece := func(ctx context.Context, segIdx uint32, data []byte, errChan chan error) {
-		log.Debug("start to replicate segment piece")
-		for redundancyIdx, sp := range rTask.GetSecondaryEndpoints() {
-			log.Debugw("start to replicate segment piece", "sp", sp)
-			wg.Add(1)
-			go func(redundancyIdx int, sp string) {
-				err = e.doReplicatePiece(ctx, &wg, rTask, sp, segIdx, int32(redundancyIdx), data)
-				if err != nil {
-					rTask.SetNotAvailableSpIdx(int32(redundancyIdx))
-					errChan <- err
-				}
-			}(redundancyIdx, sp)
-		}
-		wg.Wait()
-		log.Debug("finish to replicate segment piece")
-	}
-	doneReplicate := func(ctx context.Context) error {
+	doneReplicate := func() error {
 		log.Debug("start to done replicate")
 		// gvg was already fetched and its cardinality validated above, before
 		// replication started; reuse it here rather than querying again.
@@ -202,84 +177,103 @@ func (e *ExecuteModular) handleReplicatePiece(ctx context.Context, rTask coretas
 		for rIdx, spEp := range rTask.GetSecondaryEndpoints() {
 			log.Debugw("start to done replicate", "sp", spEp)
 			signature, innerErr := e.doneReplicatePiece(ctx, rTask, spEp, int32(rIdx))
-			if innerErr == nil {
-				msg := storagetypes.NewSecondarySpSealObjectSignDoc(e.baseApp.ChainID(), gvg.Id, rTask.GetObjectInfo().Id, storagetypes.GenerateHash(rTask.GetObjectInfo().GetChecksums()[:])).GetBlsSignHash()
-				err = veritySecondarySpBlsSignature(e.getSpByID(gvg.GetSecondarySpIds()[rIdx]), signature, msg[:])
-				if err != nil {
-					rTask.SetNotAvailableSpIdx(int32(rIdx))
-					log.CtxErrorw(ctx, "failed to verify secondary SP bls signature", "secondary_sp_id", gvg.GetSecondarySpIds()[rIdx], "error", err.Error())
-					return ErrInvalidSecondaryBlsSignature
-				}
-				secondarySignatures[rIdx] = signature
-				metrics.ExecutorCounter.WithLabelValues(ExecutorSuccessDoneReplicatePiece).Inc()
-			} else {
-				rTask.SetNotAvailableSpIdx(int32(rIdx))
+			if innerErr != nil {
 				metrics.ExecutorCounter.WithLabelValues(ExecutorFailureDoneReplicatePiece).Inc()
 				return innerErr
 			}
+			msg := storagetypes.NewSecondarySpSealObjectSignDoc(e.baseApp.ChainID(), gvg.Id, rTask.GetObjectInfo().Id, storagetypes.GenerateHash(rTask.GetObjectInfo().GetChecksums()[:])).GetBlsSignHash()
+			innerErr = veritySecondarySpBlsSignature(e.getSpByID(gvg.GetSecondarySpIds()[rIdx]), signature, msg[:])
+			if innerErr != nil {
+				rTask.SetNotAvailableSpIdx(int32(rIdx))
+				log.CtxErrorw(ctx, "failed to verify secondary SP bls signature", "secondary_sp_id", gvg.GetSecondarySpIds()[rIdx], "error", innerErr.Error())
+				return ErrInvalidSecondaryBlsSignature
+			}
+			secondarySignatures[rIdx] = signature
+			metrics.ExecutorCounter.WithLabelValues(ExecutorSuccessDoneReplicatePiece).Inc()
 		}
 		log.Debug("finish to done replicate")
 		return nil
 	}
+
 	startReplicatePieceTime := time.Now()
-	errChan := make(chan error)
-	quitChan := make(chan struct{})
-	childCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		for segIdx := uint32(0); segIdx < segmentPieceCount; segIdx++ {
-			pieceKey := e.baseApp.PieceOp().SegmentPieceKey(rTask.GetObjectInfo().Id.Uint64(), segIdx, rTask.GetObjectInfo().Version)
-			startGetPieceTime := time.Now()
-			segData, err := e.baseApp.PieceStore().GetPiece(ctx, pieceKey, 0, -1)
-			metrics.PerfPutObjectTime.WithLabelValues("background_get_piece_time").Observe(time.Since(startGetPieceTime).Seconds())
-			metrics.PerfPutObjectTime.WithLabelValues("background_get_piece_end_time").Observe(time.Since(time.Unix(rTask.GetCreateTime(), 0)).Seconds())
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to get segment data from piece store", "error", err)
-				rTask.SetError(err)
-				errChan <- err
-			}
-			if rTask.GetObjectInfo().GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
-				ecTime := time.Now()
-				ecData, err := redundancy.EncodeRawSegment(segData,
-					int(rTask.GetStorageParams().VersionedParams.GetRedundantDataChunkNum()),
-					int(rTask.GetStorageParams().VersionedParams.GetRedundantParityChunkNum()))
-				metrics.PerfPutObjectTime.WithLabelValues("background_ec_time").Observe(time.Since(ecTime).Seconds())
-				metrics.PerfPutObjectTime.WithLabelValues("background_ec_end_time").Observe(time.Since(time.Unix(rTask.GetCreateTime(), 0)).Seconds())
-				if err != nil {
-					log.CtxErrorw(ctx, "failed to ec encode data", "error", err)
-					rTask.SetError(err)
-					errChan <- err
-				}
-				doReplicateECPiece(childCtx, segIdx, ecData, errChan)
-			} else {
-				doReplicateSegmentPiece(childCtx, segIdx, segData, errChan)
-			}
+	for segIdx := uint32(0); segIdx < segmentPieceCount; segIdx++ {
+		pieces, pieceErr := e.secondaryPieces(ctx, rTask, segIdx)
+		if pieceErr != nil {
+			return pieceErr
 		}
-		metrics.PerfPutObjectTime.WithLabelValues("background_replicate_all_piece_time").Observe(time.Since(startReplicatePieceTime).Seconds())
-		metrics.PerfPutObjectTime.WithLabelValues("background_replicate_all_piece_end_time").Observe(time.Since(startReplicatePieceTime).Seconds())
-		doneTime := time.Now()
-		err = doneReplicate(childCtx)
-		metrics.PerfPutObjectTime.WithLabelValues("background_done_replicate_time").Observe(time.Since(doneTime).Seconds())
-		metrics.PerfPutObjectTime.WithLabelValues("background_done_replicate_piece_end_time").Observe(time.Since(startReplicatePieceTime).Seconds())
-		if err == nil {
-			rTask.SetSecondarySignatures(secondarySignatures)
-		}
-		quitChan <- struct{}{}
-	}()
-	var replicateErr error
-	for {
-		select {
-		case err = <-errChan:
-			if replicateErr == nil {
-				replicateErr = err
-			}
-			cancel()
-		case <-quitChan:
-			if replicateErr != nil {
-				return replicateErr
-			}
+		if err = e.replicateSegment(ctx, rTask, segIdx, pieces); err != nil {
 			return err
 		}
+	}
+	metrics.PerfPutObjectTime.WithLabelValues("background_replicate_all_piece_time").Observe(time.Since(startReplicatePieceTime).Seconds())
+	metrics.PerfPutObjectTime.WithLabelValues("background_replicate_all_piece_end_time").Observe(time.Since(startReplicatePieceTime).Seconds())
+	doneTime := time.Now()
+	err = doneReplicate()
+	metrics.PerfPutObjectTime.WithLabelValues("background_done_replicate_time").Observe(time.Since(doneTime).Seconds())
+	metrics.PerfPutObjectTime.WithLabelValues("background_done_replicate_piece_end_time").Observe(time.Since(startReplicatePieceTime).Seconds())
+	if err != nil {
+		return err
+	}
+	rTask.SetSecondarySignatures(secondarySignatures)
+	return nil
+}
+
+// secondaryPieces reads a segment of the object and returns the piece of each secondary SP.
+func (e *ExecuteModular) secondaryPieces(ctx context.Context, rTask coretask.ReplicatePieceTask, segIdx uint32) ([][]byte, error) {
+	params := rTask.GetStorageParams().VersionedParams
+	pieceKey := e.baseApp.PieceOp().SegmentPieceKey(rTask.GetObjectInfo().Id.Uint64(), segIdx, rTask.GetObjectInfo().Version)
+	startGetPieceTime := time.Now()
+	segData, err := e.baseApp.PieceStore().GetPiece(ctx, pieceKey, 0, -1)
+	metrics.PerfPutObjectTime.WithLabelValues("background_get_piece_time").Observe(time.Since(startGetPieceTime).Seconds())
+	metrics.PerfPutObjectTime.WithLabelValues("background_get_piece_end_time").Observe(time.Since(time.Unix(rTask.GetCreateTime(), 0)).Seconds())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get segment data from piece store", "error", err)
+		return nil, err
+	}
+	if rTask.GetObjectInfo().GetRedundancyType() != storagetypes.REDUNDANCY_EC_TYPE {
+		return slices.Repeat([][]byte{segData}, int(params.GetRedundantDataChunkNum()+params.GetRedundantParityChunkNum())), nil
+	}
+	ecTime := time.Now()
+	ecData, err := redundancy.EncodeRawSegment(segData, int(params.GetRedundantDataChunkNum()), int(params.GetRedundantParityChunkNum()))
+	metrics.PerfPutObjectTime.WithLabelValues("background_ec_time").Observe(time.Since(ecTime).Seconds())
+	metrics.PerfPutObjectTime.WithLabelValues("background_ec_end_time").Observe(time.Since(time.Unix(rTask.GetCreateTime(), 0)).Seconds())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to ec encode data", "error", err)
+		return nil, err
+	}
+	return ecData, nil
+}
+
+// replicateSegment sends the pieces of a segment to the secondary SPs. The first piece that fails ends the others, and
+// its error is returned.
+func (e *ExecuteModular) replicateSegment(ctx context.Context, rTask coretask.ReplicatePieceTask, segIdx uint32, pieces [][]byte) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var (
+		wg     sync.WaitGroup
+		logMux sync.Mutex
+	)
+	appendLog := func(line string) {
+		logMux.Lock()
+		defer logMux.Unlock()
+		rTask.AppendLog(line)
+	}
+	for redundancyIdx, sp := range rTask.GetSecondaryEndpoints() {
+		wg.Go(func() {
+			if err := e.doReplicatePiece(ctx, rTask, sp, segIdx, int32(redundancyIdx), pieces[redundancyIdx], appendLog); err != nil {
+				cancel(err)
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+// setNotAvailableSP records the secondary SP whose request failed. A request that ended together with its context says
+// nothing about the SP.
+func setNotAvailableSP(ctx context.Context, rTask coretask.ReplicatePieceTask, redundancyIdx int32) {
+	if ctx.Err() == nil {
+		rTask.SetNotAvailableSpIdx(redundancyIdx)
 	}
 }
 
@@ -290,29 +284,28 @@ func validateReplicateCardinality(endpoints []string, secondarySPIDs []uint32, s
 	return nil
 }
 
-func (e *ExecuteModular) doReplicatePiece(ctx context.Context, waitGroup *sync.WaitGroup, rTask coretask.ReplicatePieceTask,
-	spEndpoint string, segmentIdx uint32, redundancyIdx int32, data []byte,
+func (e *ExecuteModular) doReplicatePiece(ctx context.Context, rTask coretask.ReplicatePieceTask,
+	spEndpoint string, segmentIdx uint32, redundancyIdx int32, data []byte, appendLog func(string),
 ) (err error) {
 	var signature []byte
 	if rTask.GetObjectInfo() == nil {
 		log.CtxErrorw(ctx, "ReplicatePieceTask object info is empty")
 		return ErrInvalidReplicatePieceTask
 	}
-	rTask.AppendLog(fmt.Sprintf("executor-begin-replicate-piece-sIdx:%d-rIdx-%d", segmentIdx, redundancyIdx))
+	appendLog(fmt.Sprintf("executor-begin-replicate-piece-sIdx:%d-rIdx-%d", segmentIdx, redundancyIdx))
 	startTime := time.Now()
 	defer func() {
 		if err != nil {
-			rTask.AppendLog(fmt.Sprintf("executor-end-replicate-piece-sIdx:%d-rIdx-%d-error:%s-endpoint:%s",
+			appendLog(fmt.Sprintf("executor-end-replicate-piece-sIdx:%d-rIdx-%d-error:%s-endpoint:%s",
 				segmentIdx, redundancyIdx, err.Error(), spEndpoint))
 			metrics.ExecutorCounter.WithLabelValues(ExecutorFailureReplicateOnePiece).Inc()
 			metrics.ExecutorTime.WithLabelValues(ExecutorFailureReplicateOnePiece).Observe(time.Since(startTime).Seconds())
 		} else {
-			rTask.AppendLog(fmt.Sprintf("executor-end-replicate-piece-sIdx:%d-rIdx-%d-endpoint:%s",
+			appendLog(fmt.Sprintf("executor-end-replicate-piece-sIdx:%d-rIdx-%d-endpoint:%s",
 				segmentIdx, redundancyIdx, spEndpoint))
 			metrics.ExecutorCounter.WithLabelValues(ExecutorSuccessReplicateOnePiece).Inc()
 			metrics.ExecutorTime.WithLabelValues(ExecutorSuccessReplicateOnePiece).Observe(time.Since(startTime).Seconds())
 		}
-		waitGroup.Done()
 	}()
 	receive := &gfsptask.GfSpReceivePieceTask{}
 	receive.InitReceivePieceTask(rTask.GetGlobalVirtualGroupId(), rTask.GetObjectInfo(), rTask.GetStorageParams(),
@@ -348,9 +341,12 @@ func (e *ExecuteModular) doReplicatePiece(ctx context.Context, waitGroup *sync.W
 	}, RtyAttem,
 		RtyDelay,
 		RtyErr,
+		RtyIf,
+		retry.Context(ctx),
 		retry.OnRetry(func(n uint, err error) {
 			log.CtxErrorw(ctx, "failed to replicate piece", "sp_endpoint", spEndpoint, "segment_idx", segmentIdx, "redundancy_idx", redundancyIdx, "error", err, "attempt", n, "max_attempts", RtyAttNum)
 		})); err != nil {
+		setNotAvailableSP(ctx, rTask, redundancyIdx)
 		log.CtxErrorw(ctx, "failed to replicate piece", "sp_endpoint", spEndpoint, "segment_idx", segmentIdx, "redundancy_idx", redundancyIdx, "error", err)
 		return err
 	}
@@ -405,9 +401,12 @@ func (e *ExecuteModular) doneReplicatePiece(ctx context.Context, rTask coretask.
 	}, RtyAttem,
 		RtyDelay,
 		RtyErr,
+		RtyIf,
+		retry.Context(ctx),
 		retry.OnRetry(func(n uint, err error) {
 			log.CtxErrorw(ctx, "failed to done replicate piece", "endpoint", spEndpoint, "redundancy_idx", redundancyIdx, "error", err, "attempt", n, "max_attempts", RtyAttNum)
 		})); err != nil {
+		setNotAvailableSP(ctx, rTask, redundancyIdx)
 		log.CtxErrorw(ctx, "failed to done replicate piece", "endpoint", spEndpoint, "redundancy_idx", redundancyIdx, "error", err)
 		return nil, err
 	}

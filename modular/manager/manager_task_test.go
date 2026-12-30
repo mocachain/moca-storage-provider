@@ -20,7 +20,9 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 )
@@ -318,6 +320,72 @@ func TestManageModular_HandleFailedReplicatePieceTask_NotAvailableSpIdxOutOfRang
 
 	err := m.handleFailedReplicatePieceTask(context.TODO(), replicatePieceTask)
 	assert.Equal(t, nil, err)
+}
+
+// askingQueue is a queue whose task another executor asks for as soon as the queue has been scanned.
+type askingQueue struct {
+	taskqueue.TQueueOnStrategyWithLimit
+	ask func()
+}
+
+func (q askingQueue) ScanTask(scan func(coretask.Task)) {
+	q.TQueueOnStrategyWithLimit.ScanTask(scan)
+	q.ask()
+}
+
+// A run fails while its task is due again: the task is not handed out before it is back in the queue.
+func TestManageModular_HandsOutNoTaskOfAFailedRunMeanwhile(t *testing.T) {
+	m := setup(t)
+	next := make(chan coretask.Task, 1)
+	queue := gfsptqueue.NewGfSpTQueueWithLimit("test", 1)
+	m.replicateQueue = askingQueue{TQueueOnStrategyWithLimit: queue, ask: func() {
+		asked := make(chan struct{})
+		go func() {
+			next <- m.nextTask(&rcmgr.Unlimited{}, "executor")
+			close(asked)
+		}()
+		select {
+		case <-asked:
+		case <-time.After(50 * time.Millisecond): // it waits for the end of the report
+		}
+	}}
+	m.replicateQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	failed := &gfsptask.GfSpReplicatePieceTask{
+		ObjectInfo:    &types0.ObjectInfo{Id: sdkmath.NewUint(1), BucketName: "test", ObjectName: "test"},
+		Task:          &gfsptask.GfSpTask{TaskPriority: 1, Timeout: 600, Retry: 1, MaxRetry: 9},
+		StorageParams: &types0.Params{}, NotAvailableSpIdx: -1,
+	}
+	require.NoError(t, queue.Push(failed))
+	assert.NoError(t, m.handleFailedReplicatePieceTask(t.Context(), failed))
+	assert.Nil(t, <-next)
+	assert.NotNil(t, queue.PopByKey(failed.Key()))
+}
+
+// A run of a replicate task that reports its error after the task was handed out again decides nothing: the task of the
+// run that was handed out last keeps its place, and the secondary SPs of its gvg stay available.
+func TestManageModular_IgnoresTheErrorOfAnOlderReplicateRun(t *testing.T) {
+	run := func(gvgID uint32, retry int64) *gfsptask.GfSpReplicatePieceTask {
+		return &gfsptask.GfSpReplicatePieceTask{
+			ObjectInfo:    &types0.ObjectInfo{Id: sdkmath.NewUint(1), BucketName: "test", ObjectName: "test"},
+			Task:          &gfsptask.GfSpTask{TaskPriority: 1, Retry: retry, MaxRetry: 3},
+			StorageParams: &types0.Params{}, GlobalVirtualGroupId: gvgID, NotAvailableSpIdx: 1,
+		}
+	}
+	for _, retry := range []int64{2, 4} { // the last one is beyond the retries
+		m := setup(t)
+		ctrl := gomock.NewController(t)
+		m.replicateQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+		m.virtualGroupManager = vgmgr.NewMockVirtualGroupManager(ctrl)
+		m.baseApp.SetConsensus(consensus.NewMockConsensus(ctrl))
+		m.baseApp.SetGfSpDB(spdb.NewMockSPDB(ctrl))
+		last := run(8, retry)
+		require.NoError(t, m.replicateQueue.Push(last))
+
+		older := run(7, retry-1)
+		older.SetError(mockErr)
+		assert.Equal(t, ErrCanceledTask, m.handleFailedReplicatePieceTask(t.Context(), older))
+		assert.Same(t, last, m.replicateQueue.PopByKey(older.Key()))
+	}
 }
 
 func TestManageModular_HandleSealObjectTask(t *testing.T) {
