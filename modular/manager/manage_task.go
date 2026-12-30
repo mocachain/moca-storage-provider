@@ -1149,7 +1149,7 @@ func (m *ManageModular) HandleMigrateGVGTask(ctx context.Context, task task.Migr
 		err = m.bucketMigrateScheduler.UpdateMigrateProgress(task)
 	}
 
-	log.CtxInfow(ctx, "succeed to handle migrate gvg task", "task", task, "error", err)
+	log.CtxInfow(ctx, "succeed to handle migrate gvg task", "task_key", task.Key().String(), "error", err)
 	return err
 }
 

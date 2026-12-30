@@ -1539,6 +1539,7 @@ func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask)
 		migrateExecuteUnit.TaskCreateTime != task.GetCreateTime() {
 		return ErrCanceledTask
 	}
+	runErr := task.Error() // an executor that gets the queued task again clears it
 	if err = s.manager.migrateGVGQueuePopByLimitAndPushAgain(task, true); err != nil {
 		log.Errorw("failed to push task to migrate gvg queue", "task", task, "error", err)
 		return err
@@ -1566,8 +1567,8 @@ func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask)
 	} else {
 		// The report task from executor keeps track of the err when acquiring data from the src SP, if a gvg's migration
 		// continuously fails(The LastMigratedObjectID stays still); it will send a tx to reject the migration
-		if task.Error() != nil {
-			log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", task.Error())
+		if runErr != nil {
+			log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", runErr)
 			migrateGVGUnit, queryErr := executePlan.QueryMigrateGVG(migrateKey)
 			if queryErr != nil {
 				log.Errorw("failed to query migrate gvg unit", "error", queryErr)

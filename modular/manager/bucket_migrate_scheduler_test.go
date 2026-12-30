@@ -17,6 +17,8 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/core/taskqueue"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
@@ -617,6 +619,62 @@ func TestBucketMigrateScheduler_NextTaskCreateTime(t *testing.T) {
 	s = &BucketMigrateScheduler{startTime: now - 100}
 	require.GreaterOrEqual(t, s.nextTaskCreateTime(1), now)
 	require.LessOrEqual(t, s.nextTaskCreateTime(2), time.Now().Unix())
+}
+
+// handingOutQueue hands out each task as soon as it is pushed.
+type handingOutQueue struct {
+	taskqueue.TQueueOnStrategyWithLimit
+}
+
+func (q handingOutQueue) Push(t coretask.Task) error {
+	if err := q.TQueueOnStrategyWithLimit.Push(t); err != nil {
+		return err
+	}
+	q.MarkByKey(t.Key(), func(queued coretask.Task) { queued.SetError(nil) })
+	return nil
+}
+
+// A failed run of a gvg is counted if it has copied nothing, also when an executor gets the task again at once.
+func TestUpdateMigrateProgressCountsRunsWithoutACopiedObject(t *testing.T) {
+	manager := setup(t)
+	manager.migrateGVGQueue = handingOutQueue{gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)}
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manager.baseApp.SetGfSpDB(db)
+	s := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+	srcSP := &sptypes.StorageProvider{Id: 2, TotalDeposit: sdkmath.ZeroInt()}
+	gvg := &virtualgrouptypes.GlobalVirtualGroup{Id: 18, TotalDeposit: sdkmath.ZeroInt()}
+	plan := newBucketMigrateExecutePlan(manager, 7, s, srcSP)
+	unit := newBucketMigrateGVGExecuteUnit(7, gvg, srcSP, nil, Migrating, 0, gvg)
+	plan.gvgUnitMap[18], s.executePlanIDMap[7] = unit, plan
+
+	saved := spdb.MigrateGVGUnitMeta{LastMigratedObjectID: 10}
+	db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).DoAndReturn(func(string) (*spdb.MigrateGVGUnitMeta, error) {
+		copied := saved
+		return &copied, nil
+	}).AnyTimes()
+	db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, id uint64) error {
+		saved.LastMigratedObjectID = id
+		return nil
+	}).AnyTimes()
+	db.EXPECT().UpdateMigrateGVGRetryCount(gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, count int) error {
+		saved.RetryTime = count
+		return nil
+	}).AnyTimes()
+
+	for _, run := range []struct {
+		lastObject uint64
+		wantCount  int
+	}{{10, 1}, {12, 1}, {12, 2}} {
+		report := &gfsptask.GfSpMigrateGVGTask{}
+		report.InitMigrateGVGTask(1, 7, gvg, piecestore.PrimarySPRedundancyIndex, srcSP, 1800, 3)
+		report.SetCreateTime(unit.TaskCreateTime)
+		report.SetLastMigratedObjectID(run.lastObject)
+		report.SetError(mockErr)
+		require.NoError(t, s.UpdateMigrateProgress(report))
+		require.Equal(t, run.lastObject, saved.LastMigratedObjectID)
+		require.Equal(t, run.wantCount, saved.RetryTime, "after a run up to object %d", run.lastObject)
+	}
 }
 
 // A report for a bucket without a plan takes only its own task out of the queue, not the one that a new plan has pushed
