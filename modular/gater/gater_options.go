@@ -1,6 +1,7 @@
 package gater
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +65,9 @@ func defaultGaterOptions(gater *GateModular, cfg *gfspconfig.GfSpConfig) error {
 	if gater.peerApprovalAuthMode == "" {
 		gater.peerApprovalAuthMode = "required"
 	}
+	for _, name := range undefinedLimits(cfg.APIRateLimiter) {
+		log.Errorw("limit is not in APIRateLimiter.NameToLimit and has no effect", "name", name)
+	}
 	rateCfg := makeAPIRateLimitCfg(cfg.APIRateLimiter)
 	if err := mwhttp.NewAPILimiter(rateCfg); err != nil {
 		log.Errorw("failed to new api limiter", "err", err)
@@ -83,6 +87,20 @@ func makeStatusAllowlist(accounts []string) map[string]struct{} {
 		allowlist[account] = struct{}{}
 	}
 	return allowlist
+}
+
+// undefinedLimits returns the names that the entries use and NameToLimit doesn't define.
+func undefinedLimits(cfg mwhttp.RateLimiterConfig) []string {
+	var undefined []string
+	for _, entry := range slices.Concat(cfg.PathPattern, cfg.HostPattern, cfg.APILimits) {
+		for _, name := range entry.Names {
+			defined := slices.ContainsFunc(cfg.NameToLimit, func(l mwhttp.MemoryLimiterConfig) bool { return strings.EqualFold(l.Name, name) })
+			if !defined && !slices.Contains(undefined, name) {
+				undefined = append(undefined, name)
+			}
+		}
+	}
+	return undefined
 }
 
 func makeAPIRateLimitCfg(cfg mwhttp.RateLimiterConfig) *mwhttp.APILimiterConfig {

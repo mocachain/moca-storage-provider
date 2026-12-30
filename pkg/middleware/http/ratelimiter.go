@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -72,16 +72,31 @@ type rateLimiterWithName struct {
 
 // pathPattern holds the limits of the requests with one method whose path matches.
 type pathPattern struct {
+	method  string
+	path    *regexp.Regexp
+	limits  []MemoryLimiterConfig
+	ofRoute bool // it is the first one that matches the text of a route
+}
+
+// routeMethod is a route together with one of its methods.
+type routeMethod struct {
+	route  *mux.Route
 	method string
-	path   *regexp.Regexp
+}
+
+// hostPattern holds the limits of the requests whose host matches.
+type hostPattern struct {
+	host   *regexp.Regexp
 	limits []MemoryLimiterConfig
 }
 
 type apiLimiter struct {
 	store        slimiter.Store
-	limiterMap   sync.Map
+	apiLimits    map[string][]MemoryLimiterConfig // host-path in lower case => limits
+	hostPatterns []hostPattern
 	pathPatterns []pathPattern
-	cfg          APILimiterConfig
+	ofRoutes     map[routeMethod]int // index of the path pattern of each route, -1 for none
+	ipLimit      IPLimitConfig
 	ipResolver   *ipResolver
 }
 
@@ -99,15 +114,9 @@ func NewAPILimiter(cfg *APILimiterConfig) error {
 	limiter = &apiLimiter{
 		store:      localStore,
 		ipResolver: resolver,
-		cfg: APILimiterConfig{
-			APILimits:    make(map[string][]MemoryLimiterConfig),
-			HostPattern:  make(map[string][]MemoryLimiterConfig),
-			HostSequence: cfg.HostSequence,
-			IPLimitCfg:   cfg.IPLimitCfg,
-		},
+		ipLimit:    cfg.IPLimitCfg,
+		apiLimits:  make(map[string][]MemoryLimiterConfig),
 	}
-
-	var rate slimiter.Rate
 
 	for _, key := range cfg.PathSequence {
 		// a pattern without a method or without a limit is ignored
@@ -115,29 +124,99 @@ func NewAPILimiter(cfg *APILimiterConfig) error {
 		if path == "" {
 			continue
 		}
-		compiled, err := regexp.Compile(path)
+		compiled, err := regexp.Compile("(?s)" + path) // a dot stands for any character
 		if err != nil {
 			return fmt.Errorf("invalid Key %q in APIRateLimiter.PathPattern: %w", path, err)
 		}
 		limiter.pathPatterns = append(limiter.pathPatterns, pathPattern{method: method, path: compiled, limits: cfg.PathPattern[key]})
 	}
 
-	for k, v := range cfg.HostPattern {
-		limiter.cfg.HostPattern[strings.ToLower(k)] = v
+	for _, key := range cfg.HostSequence {
+		// a pattern without a limit is ignored
+		if key == "" {
+			continue
+		}
+		compiled, err := regexp.Compile("(?i)" + key)
+		if err != nil {
+			return fmt.Errorf("invalid Key %q in APIRateLimiter.HostPattern: %w", key, err)
+		}
+		limiter.hostPatterns = append(limiter.hostPatterns, hostPattern{host: compiled, limits: cfg.HostPattern[key]})
 	}
 
-	for k, vs := range cfg.APILimits {
-		for _, v := range vs {
-			rate, err = slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", v.RateLimit, v.RatePeriod))
-			if err != nil {
-				return err
-			}
+	for key, limits := range cfg.APILimits {
+		limiter.apiLimits[strings.ToLower(key)] = limits
+	}
 
-			limiter.limiterMap.Store(strings.ToLower(k), slimiter.New(localStore, rate))
+	return checkRates(cfg)
+}
+
+func newRate(limit int, period string) (slimiter.Rate, error) {
+	return slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", limit, period))
+}
+
+// checkRates returns an error if the rate of a limit that is in use can't be read.
+func checkRates(cfg *APILimiterConfig) error {
+	if cfg.IPLimitCfg.On {
+		if _, err := newRate(cfg.IPLimitCfg.RateLimit, cfg.IPLimitCfg.RatePeriod); err != nil {
+			return fmt.Errorf("invalid rate in APIRateLimiter.IPLimitCfg: %w", err)
 		}
 	}
-
+	for _, entries := range []map[string][]MemoryLimiterConfig{cfg.PathPattern, cfg.HostPattern, cfg.APILimits} {
+		for _, limits := range entries {
+			for _, l := range limits {
+				if _, err := newRate(l.RateLimit, l.RatePeriod); err != nil {
+					return fmt.Errorf("invalid rate of %q in APIRateLimiter.NameToLimit: %w", l.Name, err)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// routeVariable matches a variable in the template of a route, like {object:.+}.
+var routeVariable = regexp.MustCompile(`{([^:{}]+)(:[^{}]*)?}`)
+
+// routeText returns the text that stands for all requests of a route, like
+// /{bucket}/{object}?object-meta=. It is the same for the path and for the host of a bucket.
+func routeText(route *mux.Route) string {
+	text, _ := route.GetPathTemplate() // empty for a route that takes any path on the host of a bucket
+	if _, err := route.GetHostTemplate(); err == nil {
+		text = "/{bucket}" + text
+	}
+	if queries, _ := route.GetQueriesTemplates(); len(queries) > 0 {
+		text += "?" + strings.Join(queries, "&")
+	}
+	return strings.ToLower(routeVariable.ReplaceAllString(text, "{$1}"))
+}
+
+// assignRoutes looks up the path pattern of each route, and returns the names of the routes without one.
+func (a *apiLimiter) assignRoutes(router *mux.Router) ([]string, error) {
+	a.ofRoutes = make(map[routeMethod]int)
+	var without []string
+	err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		methods, _ := route.GetMethods() // none for the parent of other routes
+		text := routeText(route)
+		for _, method := range methods {
+			i := slices.IndexFunc(a.pathPatterns, func(p pathPattern) bool {
+				return strings.EqualFold(p.method, method) && p.path.MatchString(text)
+			})
+			a.ofRoutes[routeMethod{route, method}] = i
+			if i >= 0 {
+				a.pathPatterns[i].ofRoute = true
+			} else if !slices.Contains(without, route.GetName()) {
+				without = append(without, route.GetName())
+			}
+		}
+		return nil
+	})
+	return without, err
+}
+
+// requestHosts returns the host as the client sent it, and without a port and a final dot, in lower case.
+func requestHosts(r *http.Request) []string {
+	host := strings.ToLower(r.Host)
+	name := strings.TrimSuffix((&url.URL{Host: host}).Hostname(), ".")
+	return slices.Compact([]string{host, name})
 }
 
 // requestTexts returns the texts that the limits are looked up with: the path and the query of the
@@ -151,24 +230,27 @@ func requestTexts(r *http.Request) []string {
 	return slices.Compact([]string{strings.ToLower(routed), strings.ToLower(r.RequestURI)})
 }
 
+// findLimiter returns the limits of a request. A request counts once for each of them.
 func (a *apiLimiter) findLimiter(r *http.Request) []rateLimiterWithName {
-	var result []rateLimiterWithName
-	texts := requestTexts(r)
-	for _, text := range texts {
-		if apiLimit, ok := a.limiterMap.Load(strings.ToLower(r.Host) + "-" + text); ok {
-			result = append(result, rateLimiterWithName{
-				name:        "",
-				rateLimiter: apiLimit.(*slimiter.Limiter),
-			})
-			break // all entries count under the same name
+	var limits []MemoryLimiterConfig
+	add := func(more []MemoryLimiterConfig) {
+		for _, l := range more {
+			if !slices.Contains(limits, l) {
+				limits = append(limits, l)
+			}
+		}
+	}
+	texts, hosts := requestTexts(r), requestHosts(r)
+
+	for _, host := range hosts {
+		for _, text := range texts {
+			add(a.apiLimits[host+"-"+text])
 		}
 	}
 
-	var limits []MemoryLimiterConfig
-	for i := 0; i < len(a.cfg.HostSequence); i++ {
-		hostPatternInSequence := a.cfg.HostSequence[i]
-		if regexp.MustCompile(hostPatternInSequence).MatchString(r.Host) {
-			limits = append(limits, a.cfg.HostPattern[hostPatternInSequence]...)
+	for _, p := range a.hostPatterns {
+		if slices.ContainsFunc(hosts, p.host.MatchString) {
+			add(p.limits)
 		}
 	}
 
@@ -177,25 +259,27 @@ func (a *apiLimiter) findLimiter(r *http.Request) []rateLimiterWithName {
 	if _, err := mux.CurrentRoute(r).GetHostTemplate(); err == nil {
 		bucketPath = "/" + strings.ToLower(mux.Vars(r)["bucket"])
 	}
-	var pathLimits []MemoryLimiterConfig
+	own, assigned := a.ofRoutes[routeMethod{mux.CurrentRoute(r), r.Method}]
 	for _, text := range texts {
-		for _, p := range a.pathPatterns {
-			// to find a limiter, the request path and request method shall both match the pattern
-			if !strings.EqualFold(p.method, r.Method) || !p.path.MatchString(bucketPath+text) {
+		for i, p := range a.pathPatterns {
+			// the pattern of a route is for all requests of that route, and for no other request
+			if assigned && p.ofRoute && i != own {
 				continue
 			}
-			for _, l := range p.limits {
-				if !slices.Contains(pathLimits, l) {
-					pathLimits = append(pathLimits, l)
-				}
+			// to find a limiter, the request path and request method shall both match the pattern
+			matches := strings.EqualFold(p.method, r.Method) && p.path.MatchString(bucketPath+text)
+			if !matches && !(assigned && i == own) {
+				continue
 			}
+			add(p.limits)
 			// we only need to include the rate limiters of the first matching pattern
 			break
 		}
 	}
 
-	for _, l := range append(limits, pathLimits...) {
-		rate, err := slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", l.RateLimit, l.RatePeriod))
+	var result []rateLimiterWithName
+	for _, l := range limits {
+		rate, err := newRate(l.RateLimit, l.RatePeriod)
 		if err != nil {
 			log.Errorw("failed to new rate from formatted", "err", err)
 			continue
@@ -228,12 +312,12 @@ func (t *apiLimiter) Allow(ctx context.Context, r *http.Request) bool {
 }
 
 func (t *apiLimiter) HTTPAllow(ctx context.Context, r *http.Request) bool {
-	if !t.cfg.IPLimitCfg.On {
+	if !t.ipLimit.On {
 		return true
 	}
 	key := "ip_" + t.ipResolver.clientIP(r)
 
-	rate, err := slimiter.NewRateFromFormatted(fmt.Sprintf("%d-%s", t.cfg.IPLimitCfg.RateLimit, t.cfg.IPLimitCfg.RatePeriod))
+	rate, err := newRate(t.ipLimit.RateLimit, t.ipLimit.RatePeriod)
 	if err != nil {
 		log.Errorw("failed to new rate from formatted", "err", err)
 		return true
@@ -249,7 +333,17 @@ func (t *apiLimiter) HTTPAllow(ctx context.Context, r *http.Request) bool {
 	return true
 }
 
-func Limit() func(http.Handler) http.Handler {
+// Limit returns the middleware that applies the limits. The router has to have all its routes.
+func Limit(router *mux.Router) func(http.Handler) http.Handler {
+	if limiter != nil {
+		without, err := limiter.assignRoutes(router)
+		if err != nil {
+			log.Errorw("failed to look up the limits of the routes", "error", err)
+		}
+		if len(without) > 0 {
+			log.Warnw("routes that no Key in APIRateLimiter.PathPattern matches", "routes", without)
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !limiter.Allow(context.Background(), r) {

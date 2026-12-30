@@ -518,34 +518,47 @@ Workers = 0
 # 2. Also we avoid to setup a too large or too small rate limit value.
 # 3. For upload/download APIs, it is diffiult to use a rate limit as a protect mechanism for the servers. Because the performance of upload/download interactions usually dependens on how large the file is processed.
 # 4. We tetatively setup 50~75 as the rate limit for the download/upload APIs and we can ajdust them once we have a better experience.
-# 5. A Key is matched with "/<bucket>/<object>?<query of the route>" in lower case, for the host of a bucket and for encoded URLs too. A ? in an object name is %3f there. The first match counts.
-#    The URL as the client sent it is matched as well, so a Key can use other query parameters. Start a Key with ^, or it also matches inside object names. End it with $ if it stands for one path: ^/status also matches /statuspage/x.
+# 5. A Key stands for a route if it is the first one that matches the text of the route, like /{bucket}/{object}?object-meta= in lower case. All requests of the route count for it, for the host of a bucket too, whatever the names in them are.
+#    Any other Key is matched with "/<bucket>/<object>?<query of the route>" and with the URL as the client sent it, both in lower case, so it can name a bucket or another query parameter. A ? in an object name is %3f there, and a dot in a Key stands for any character. If it comes before the Key of the route, it counts instead of it, and together with it if it matches only the URL as the client sent it. The gateway logs the routes without a Key at the start.
+#    The route /health_check has no Key here: all clients share a limit, and a load balancer takes a refused health check for a gateway that is down.
+# 6. NameToLimit defines every name that Names uses. The gateway logs an error at the start for a name that is missing there, which has no limit. A RatePeriod is S, M, H or D.
 
 # optional
 PathPattern = [
     {Key = "^/auth/request_nonce", Method = "GET", Names = ["GetRequestNonce"]},
+    {Key = "^/auth/update_key_v2", Method = "POST", Names = ["UpdateUserPublicKeyV2"]},
     {Key = "^/auth/update_key", Method = "POST", Names = ["UpdateUserPublicKey"]},
+    {Key = "^/auth/keys_v2", Method = "GET", Names = ["ListUserPublicKeyV2"]},
+    {Key = "^/auth/delete_keys_v2", Method = "POST", Names = ["DeleteUserPublicKeyV2"]},
     {Key = "^/permission/.+/[^/]*/.+", Method = "GET", Names = ["VerifyPermission"]},
     {Key = "^/moca/admin/v1/get-approval", Method = "GET", Names = ["GetApproval"]},
+    {Key = "^/moca/admin/v1/get-recommended-vgf", Method = "GET", Names = ["GetRecommendedVGF"]},
     {Key = "^/moca/admin/v1/challenge", Method = "GET", Names = ["GetChallengeInfo"]},
+    {Key = "^/moca/admin/v2/challenge", Method = "GET", Names = ["GetChallengeInfoV2"]},
     {Key = "^/moca/receiver/v1/replicate-piece", Method = "PUT", Names = ["ReplicateObjectPiece"]},
     {Key = "^/moca/recovery/v1/get-piece", Method = "GET", Names = ["RecoveryPiece"]},
     {Key = "^/moca/migrate/v1/notify-migrate-swap-out-task", Method = "POST", Names = ["NotifyMigrateSwapOut"]},
     {Key = "^/moca/migrate/v1/migrate-piece", Method = "GET", Names = ["MigratePiece"]},
     {Key = "^/moca/migrate/v1/migration-bucket-approval", Method = "GET", Names = ["MigrationBucketApproval"]},
     {Key = "^/moca/migrate/v1/get-swap-out-approval", Method = "GET", Names = ["SwapOutApproval"]},
+    {Key = "^/moca/migrate/v1/migrate-query-bucket-quota", Method = "GET", Names = ["QueryBucketQuota"]},
+    {Key = "^/moca/migrate/v1/migrate-query-bucket-has-enough-quota", Method = "GET", Names = ["QueryBucketEnoughQuota"]},
+    {Key = "^/moca/migrate/v1/pre-migrate-bucket", Method = "GET", Names = ["PreMigrateBucket"]},
+    {Key = "^/moca/migrate/v1/post-migrate-bucket", Method = "GET", Names = ["PostMigrateBucket"]},
     {Key = "^/download/[^/]*/.+", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},{Key = "^/download", Method = "GET", Names = ["DownloadObjectByUniversalEndpoint"]},
     {Key = "^/view/[^/]*/.+", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},{Key = "^/view", Method = "GET", Names = ["ViewObjectByUniversalEndpoint"]},
-    {Key = "^/health_check", Method = "GET", Names = ["HealthCheck"]},
     {Key = "^/status", Method = "GET", Names = ["GetStatus"]},
+    {Key = "^/.+/.+[?]delegate.*", Method = "POST", Names = ["DelegateResumablePutObject"]},
     {Key = "^/.+/.+[?]offset.*", Method = "POST", Names = ["ResumablePutObject"]},
+    {Key = "^/.+/.+[?]create-folder.*", Method = "POST", Names = ["DelegateCreateFolder"]},
     {Key = "^/.+/.+[?]upload-context.*", Method = "GET", Names = ["QueryResumeOffset"]},
     {Key = "^/.+/.+[?]upload-progress.*", Method = "GET", Names = ["QueryUploadProgress"]},
-    {Key = "^/.+/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
+    {Key = "^/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
+    {Key = "^/.+[?]bucket-migration-progress.*", Method = "GET", Names = ["QueryMigrationProgress"]},
     {Key = "^/.+/.+[?]object-meta.*", Method = "GET", Names = ["GetObjectMeta"]},
     {Key = "^/.+/.+[?]object-policies.*", Method = "GET", Names = ["ListObjectPolicies"]},
     {Key = "^/.+[?]read-quota.*", Method = "GET", Names = ["GetBucketReadQuota"]},
-    {Key = "^/.+[?]list-read-quota.*", Method = "GET", Names = ["listBucketReadRecord"]},
+    {Key = "^/.+[?]list-read-record.*", Method = "GET", Names = ["listBucketReadRecord"]},
     {Key = "^/[?].*group-query.*", Method = "GET", Names = ["getGroupList"]},
     {Key = "^/[?].*objects-query.*", Method = "GET", Names = ["listObjectsByIDs"]},
     {Key = "^/[?].*buckets-query.*", Method = "GET", Names = ["listBucketsByIDs"]},
@@ -553,11 +566,20 @@ PathPattern = [
     {Key = "^/[?].*user-groups.*", Method = "GET", Names = ["getUserGroups"]},
     {Key = "^/[?].*group-members.*", Method = "GET", Names = ["getGroupMembers"]},
     {Key = "^/[?].*owned-groups.*", Method = "GET", Names = ["getUserOwnedGroups"]},
+    {Key = "^/[?].*groups-query.*", Method = "GET", Names = ["ListGroupsByIDs"]},
+    {Key = "^/[?].*payment-buckets.*", Method = "GET", Names = ["ListPaymentAccountStreams"]},
+    {Key = "^/[?].*user-payments.*", Method = "GET", Names = ["ListUserPaymentAccounts"]},
+    {Key = "^/[?].*list-read-record.*", Method = "GET", Names = ["ListBucketReadQuota"]},
+    {Key = "^/[?].*list-read-count.*", Method = "GET", Names = ["GetBucketReadQuotaCount"]},
+    {Key = "^/[?].*bsdb-info.*", Method = "GET", Names = ["GetBsDBDataInfo"]},
 
     {Key = "^/.+/$", Method = "GET", Names = ["ListObjectsByBucket"]},
-    {Key = "^/.+/.+", Method = "GET", Names = ["ListObjectsByBucket"]},
+    {Key = "^/.+/.+", Method = "GET", Names = ["GetObject"]},
     {Key = "^/.+/.+", Method = "PUT", Names = ["PutObject"]},
     {Key = "^/$", Method = "GET", Names = ["GetUserBuckets"]},
+    # the queries that only a gateway outside mainnet has
+    {Key = "^/[^/]+[?](bucket|payment)-name.*", Method = "GET", Names = ["OtherQueries"]},
+    {Key = "^/[?].*", Method = "GET", Names = ["OtherQueries"]},
 
 ]
 
@@ -591,6 +613,25 @@ NameToLimit = [
     {Name = "GetUserGroups", RateLimit = 200, RatePeriod = 'S'}, # getUserGroupsRouterName, 2000qps
     {Name = "GetGroupMembers", RateLimit = 200, RatePeriod = 'S'}, # getGroupMembersRouterName, 2000qps
     {Name = "GetUserOwnedGroups", RateLimit = 200, RatePeriod = 'S'}, # getUserOwnedGroupsRouterName, 2000qps
+    {Name = "UpdateUserPublicKeyV2", RateLimit = 100, RatePeriod = 'S'}, # updateUserPublicKeyV2RouterName, no test data
+    {Name = "ListUserPublicKeyV2", RateLimit = 100, RatePeriod = 'S'}, # listUserPublicKeyV2RouterName, no test data
+    {Name = "DeleteUserPublicKeyV2", RateLimit = 100, RatePeriod = 'S'}, # deleteUserPublicKeyV2RouterName, no test data
+    {Name = "GetRecommendedVGF", RateLimit = 75, RatePeriod = 'S'}, # getRecommendedVGFRouterName, no test data
+    {Name = "GetChallengeInfoV2", RateLimit = 75, RatePeriod = 'S'}, # getChallengeInfoV2RouterName, no test data
+    {Name = "QueryBucketQuota", RateLimit = 75, RatePeriod = 'S'}, # queryBucketQuotaRouterName, no test data
+    {Name = "QueryBucketEnoughQuota", RateLimit = 75, RatePeriod = 'S'}, # queryBucketEnoughQuotaRouterName, no test data
+    {Name = "PreMigrateBucket", RateLimit = 75, RatePeriod = 'S'}, # PreMigrateBucketRouterName, no test data
+    {Name = "PostMigrateBucket", RateLimit = 75, RatePeriod = 'S'}, # PostMigrateBucketRouterName, no test data
+    {Name = "DelegateResumablePutObject", RateLimit = 30, RatePeriod = 'S'}, # delegateResumablePutObjectRouterName, no test data
+    {Name = "DelegateCreateFolder", RateLimit = 75, RatePeriod = 'S'}, # delegateCreateFolderRouterName, no test data
+    {Name = "QueryMigrationProgress", RateLimit = 100, RatePeriod = 'S'}, # queryMigrationProgressRouterName, no test data
+    {Name = "ListGroupsByIDs", RateLimit = 100, RatePeriod = 'S'}, # listGroupsByIDsRouterName, no test data
+    {Name = "ListPaymentAccountStreams", RateLimit = 100, RatePeriod = 'S'}, # listPaymentAccountStreamsRouterName, no test data
+    {Name = "ListUserPaymentAccounts", RateLimit = 100, RatePeriod = 'S'}, # listUserPaymentAccountsRouterName, no test data
+    {Name = "ListBucketReadQuota", RateLimit = 100, RatePeriod = 'S'}, # listBucketReadQuotaRouterName, no test data
+    {Name = "GetBucketReadQuotaCount", RateLimit = 100, RatePeriod = 'S'}, # getBucketReadQuotaCountRouterName, no test data
+    {Name = "GetBsDBDataInfo", RateLimit = 100, RatePeriod = 'S'}, # getBsDBDataInfo, no test data
+    {Name = "OtherQueries", RateLimit = 100, RatePeriod = 'S'}, # the queries that only a gateway outside mainnet has, no test data
 
     {Name = "ListObjectsByBucket", RateLimit = 75, RatePeriod = 'S'}, # listObjectsByBucketRouterName, 300qps
     {Name = "GetObject", RateLimit = 75, RatePeriod = 'S'}, # getObjectRouterName, 100 qps
