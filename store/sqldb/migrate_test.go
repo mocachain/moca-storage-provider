@@ -20,7 +20,6 @@ const (
 	mockMigrateSubscribeProgressQuerySQL  = "SELECT * FROM `migrate_subscribe_progress` WHERE event_name = ? ORDER BY `migrate_subscribe_progress`.`event_name` LIMIT 1"
 	mockMigrateSubscribeProgressInsertSQL = "INSERT INTO `migrate_subscribe_progress` (`event_name`,`last_subscribed_block_height`) VALUES (?,?)"
 	mockMigrateSubscribeProgressUpdateSQL = "UPDATE `migrate_subscribe_progress` SET `event_name`=?,`last_subscribed_block_height`=? WHERE event_name = ?"
-	mockQuerySwapOutUnitInSrcSPQuerySQL   = "SELECT * FROM `swap_out_unit` WHERE is_dest_sp = false and swap_out_key = ? ORDER BY `swap_out_unit`.`swap_out_key` LIMIT 1"
 	mockListDestSPSwapOutUintsQuerySQL    = "SELECT * FROM `swap_out_unit` WHERE is_dest_sp = true"
 	mockMigrateGVGQuerySQL                = "SELECT * FROM `migrate_gvg` WHERE migrate_key = ? ORDER BY `migrate_gvg`.`migrate_key` LIMIT 1"
 	mockMigrateGVGDeleteSQL               = "DELETE FROM `migrate_gvg` WHERE `migrate_gvg`.`migrate_key` = ?"
@@ -329,99 +328,6 @@ func TestSpDBImpl_UpdateSwapOutUnitCompletedGVGListSuccess(t *testing.T) {
 	mock.ExpectCommit()
 	err := s.UpdateSwapOutUnitCompletedGVGList(mockSwapOutKey, completedGVGList)
 	assert.Nil(t, err)
-}
-
-func TestSpDBImpl_QuerySwapOutUnitInSrcSPSuccess(t *testing.T) {
-	s, mock := setupDB(t)
-	completedGVGList := []uint32{1, 2}
-	msgSwapOut := &virtualgrouptypes.MsgSwapOut{
-		StorageProvider:            "0x1a2b3c4d5e67890654",
-		GlobalVirtualGroupFamilyId: 1,
-		GlobalVirtualGroupIds:      []uint32{1, 2, 3},
-		SuccessorSpId:              2,
-	}
-	byteData, err := json.Marshal(msgSwapOut)
-	assert.Nil(t, err)
-	swapOutTable := &SwapOutTable{
-		SwapOutKey:       mockSwapOutKey,
-		IsDestSP:         true,
-		SwapOutMsg:       hex.EncodeToString(byteData),
-		CompletedGVGList: util.Uint32SliceToString(completedGVGList),
-	}
-	mock.ExpectQuery(mockQuerySwapOutUnitInSrcSPQuerySQL).WithArgs(mockSwapOutKey).
-		WillReturnRows(sqlmock.NewRows([]string{"swap_out_key", "is_dest_sp", "swap_out_msg", "completed_gvg_list"}).
-			AddRow(swapOutTable.SwapOutKey, swapOutTable.IsDestSP, swapOutTable.SwapOutMsg, swapOutTable.CompletedGVGList))
-	meta, err := s.QuerySwapOutUnitInSrcSP(mockSwapOutKey)
-	assert.Nil(t, err)
-	assert.Equal(t, completedGVGList, meta.CompletedGVGs)
-}
-
-func TestSpDBImpl_QuerySwapOutUnitInSrcSPFailure1(t *testing.T) {
-	t.Log("Failure case description: mock query db returns error")
-	s, mock := setupDB(t)
-	mock.ExpectQuery(mockQuerySwapOutUnitInSrcSPQuerySQL).WillReturnError(mockDBInternalError)
-	meta, err := s.QuerySwapOutUnitInSrcSP(mockSwapOutKey)
-	assert.Equal(t, mockDBInternalError, err)
-	assert.Nil(t, meta)
-}
-
-func TestSpDBImpl_QuerySwapOutUnitInSrcSPFailure2(t *testing.T) {
-	t.Log("Failure case description: hex decode string returns error")
-	s, mock := setupDB(t)
-	swapOutTable := &SwapOutTable{
-		SwapOutKey:       mockSwapOutKey,
-		IsDestSP:         true,
-		SwapOutMsg:       "test",
-		CompletedGVGList: util.Uint32SliceToString([]uint32{1, 2}),
-	}
-	mock.ExpectQuery(mockQuerySwapOutUnitInSrcSPQuerySQL).WithArgs(mockSwapOutKey).
-		WillReturnRows(sqlmock.NewRows([]string{"swap_out_key", "is_dest_sp", "swap_out_msg", "completed_gvg_list"}).
-			AddRow(swapOutTable.SwapOutKey, swapOutTable.IsDestSP, swapOutTable.SwapOutMsg, swapOutTable.CompletedGVGList))
-	meta, err := s.QuerySwapOutUnitInSrcSP(mockSwapOutKey)
-	assert.NotNil(t, err)
-	assert.Nil(t, meta)
-}
-
-func TestSpDBImpl_QuerySwapOutUnitInSrcFailure3(t *testing.T) {
-	t.Log("Failure case description: json unmarshal returns error")
-	s, mock := setupDB(t)
-	swapOutTable := &SwapOutTable{
-		SwapOutKey:       mockSwapOutKey,
-		IsDestSP:         true,
-		SwapOutMsg:       hex.EncodeToString([]byte(`{"name":what?}`)),
-		CompletedGVGList: util.Uint32SliceToString([]uint32{1, 2}),
-	}
-	mock.ExpectQuery(mockQuerySwapOutUnitInSrcSPQuerySQL).WithArgs(mockSwapOutKey).
-		WillReturnRows(sqlmock.NewRows([]string{"swap_out_key", "is_dest_sp", "swap_out_msg", "completed_gvg_list"}).
-			AddRow(swapOutTable.SwapOutKey, swapOutTable.IsDestSP, swapOutTable.SwapOutMsg, swapOutTable.CompletedGVGList))
-	meta, err := s.QuerySwapOutUnitInSrcSP(mockSwapOutKey)
-	assert.NotNil(t, err)
-	assert.Nil(t, meta)
-}
-
-func TestSpDBImpl_QuerySwapOutUnitInSrcSPFailure4(t *testing.T) {
-	t.Log("Failure case description: string to uint32 slice returns error")
-	s, mock := setupDB(t)
-	msgSwapOut := &virtualgrouptypes.MsgSwapOut{
-		StorageProvider:            "0x1a2b3c4d5e67890654",
-		GlobalVirtualGroupFamilyId: 1,
-		GlobalVirtualGroupIds:      []uint32{1, 2, 3},
-		SuccessorSpId:              2,
-	}
-	byteData, err := json.Marshal(msgSwapOut)
-	assert.Nil(t, err)
-	swapOutTable := &SwapOutTable{
-		SwapOutKey:       mockSwapOutKey,
-		IsDestSP:         true,
-		SwapOutMsg:       hex.EncodeToString(byteData),
-		CompletedGVGList: "test",
-	}
-	mock.ExpectQuery(mockQuerySwapOutUnitInSrcSPQuerySQL).WithArgs(mockSwapOutKey).
-		WillReturnRows(sqlmock.NewRows([]string{"swap_out_key", "is_dest_sp", "swap_out_msg", "completed_gvg_list"}).
-			AddRow(swapOutTable.SwapOutKey, swapOutTable.IsDestSP, swapOutTable.SwapOutMsg, swapOutTable.CompletedGVGList))
-	meta, err := s.QuerySwapOutUnitInSrcSP(mockSwapOutKey)
-	assert.NotNil(t, err)
-	assert.Nil(t, meta)
 }
 
 func TestSpDBImpl_ListDestSPSwapOutUnitsSuccess(t *testing.T) {

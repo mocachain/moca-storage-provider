@@ -17,6 +17,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/util"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -118,48 +119,25 @@ func (s *SPExitScheduler) Init(m *ManageModular) error {
 		log.Errorw("failed to init sp exit scheduler due to init subscribe sp exit progress", "error", err)
 		return err
 	}
-	spExitEvents, subscribeError := s.manager.baseApp.GfSpClient().ListSpExitEvents(context.Background(),
-		s.lastSubscribedSPExitBlockHeight, s.selfSP.GetId())
-	if subscribeError != nil {
-		log.Errorw("failed to init due to subscribe sp exit", "error", subscribeError)
-		return subscribeError
-	}
-	s.isExiting = spExitEvents.GetEvent() != nil
-	s.isExited = spExitEvents.GetCompleteEvent() != nil
-
 	if s.lastSubscribedSwapOutBlockHeight, err = s.manager.baseApp.GfSpDB().QuerySwapOutSubscribeProgress(); err != nil {
 		log.Errorw("failed to init sp exit scheduler due to init subscribe swap out progress", "error", err)
 		return err
 	}
-	if s.isExiting {
-		if s.swapOutPlan, err = s.produceSwapOutPlan(true); err != nil {
-			log.Errorw("failed to init sp exit scheduler due to plan init", "error", err)
-			return err
-		}
-	}
-
 	s.taskRunner = NewDestSPTaskRunner(s.manager, s.manager.virtualGroupManager)
 	if err = s.taskRunner.LoadFromDB(); err != nil {
 		log.Errorw("failed to load task runner db", "error", err)
 		return err
 	}
-	log.Infow("succeed to init sp exit scheduler", "is_exiting", s.isExiting, "is_exited", s.isExited,
+	log.Infow("succeed to init sp exit scheduler",
 		"last_subscribed_sp_exit_block_height", s.lastSubscribedSPExitBlockHeight,
 		"last_subscribed_swap_out_block_height", s.lastSubscribedSwapOutBlockHeight,
-		"src_sp_swap_out_plan", s.swapOutPlan,
 		"dest_sp_task_runner", s.taskRunner)
 	return nil
 }
 
 // Start function is used to subscribe sp exit event from metadata and produces a gvg migrate plan.
 func (s *SPExitScheduler) Start() error {
-	var err error
-	if s.swapOutPlan != nil {
-		if err = s.swapOutPlan.Start(); err != nil {
-			return err
-		}
-	}
-	if err = s.taskRunner.Start(); err != nil {
+	if err := s.taskRunner.Start(); err != nil {
 		return err
 	}
 	go s.subscribeEvents()
@@ -250,6 +228,24 @@ func (s *SPExitScheduler) ListSPExitPlan() (*gfspserver.GfSpQuerySpExitResponse,
 	return res, nil
 }
 
+// openSwapOuts returns the swap outs of srcSP that are neither completed nor cancelled, by their keys.
+func openSwapOuts(srcSP *sptypes.StorageProvider, events []*metadatatypes.ListSwapOutEvents) map[string]*virtualgrouptypes.MsgSwapOut {
+	open := make(map[string]*virtualgrouptypes.MsgSwapOut)
+	for _, e := range events {
+		if e.GetEvents() == nil || e.GetCompleteEvents() != nil || e.GetCancelEvents() != nil {
+			continue
+		}
+		swapOut := &virtualgrouptypes.MsgSwapOut{
+			StorageProvider:            srcSP.GetOperatorAddress(),
+			GlobalVirtualGroupFamilyId: e.GetEvents().GetGlobalVirtualGroupFamilyId(),
+			GlobalVirtualGroupIds:      e.GetEvents().GetGlobalVirtualGroupIds(),
+			SuccessorSpId:              e.GetEvents().GetSuccessorSpId(),
+		}
+		open[makeSwapOutKey(swapOut)] = swapOut
+	}
+	return open
+}
+
 // getOpenSwapOut returns the swap out with this key that srcSP has sent to the chain for this sp and that is neither
 // completed nor cancelled, built from the events in the index of this sp.
 func (s *SPExitScheduler) getOpenSwapOut(srcSP *sptypes.StorageProvider, key string) (*virtualgrouptypes.MsgSwapOut, error) {
@@ -257,17 +253,8 @@ func (s *SPExitScheduler) getOpenSwapOut(srcSP *sptypes.StorageProvider, key str
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range events {
-		swapOut := &virtualgrouptypes.MsgSwapOut{
-			StorageProvider:            srcSP.GetOperatorAddress(),
-			GlobalVirtualGroupFamilyId: e.GetEvents().GetGlobalVirtualGroupFamilyId(),
-			GlobalVirtualGroupIds:      e.GetEvents().GetGlobalVirtualGroupIds(),
-			SuccessorSpId:              e.GetEvents().GetSuccessorSpId(),
-		}
-		if swapOut.SuccessorSpId == s.selfSP.GetId() && makeSwapOutKey(swapOut) == key &&
-			e.GetCompleteEvents() == nil && e.GetCancelEvents() == nil {
-			return swapOut, nil
-		}
+	if swapOut := openSwapOuts(srcSP, events)[key]; swapOut.GetSuccessorSpId() == s.selfSP.GetId() {
+		return swapOut, nil
 	}
 	return nil, fmt.Errorf("the index has no open swap out %s from sp %d to this sp", key, srcSP.GetId())
 }
@@ -382,7 +369,7 @@ func (s *SPExitScheduler) followSPExit(ctx context.Context) error {
 		s.isExited = true
 	} else if events.GetEvent() != nil && !s.isExiting && !s.isExited {
 		log.CtxInfow(ctx, "sp exit has started", "sp_exit_event", events.GetEvent(), "last_block", lastBlock)
-		plan, planErr := s.produceSwapOutPlan(false)
+		plan, planErr := s.produceSwapOutPlan(ctx, lastBlock)
 		if planErr != nil {
 			return fmt.Errorf("failed to produce sp exit execute plan: %w", planErr)
 		}
@@ -396,14 +383,15 @@ func (s *SPExitScheduler) followSPExit(ctx context.Context) error {
 	return s.manager.baseApp.GfSpDB().UpdateSPExitSubscribeProgress(lastBlock)
 }
 
-// followSwapOuts handles the completed swap outs of this sp up to the block that followSPExit has reached.
+// followSwapOuts handles the completed swap outs of this sp up to the block that followSPExit has reached. A block before
+// the first one of the plan is passed over: the list of a later block has every swap out with its end.
 func (s *SPExitScheduler) followSwapOuts(ctx context.Context) error {
 	lastBlock := s.lastSubscribedSPExitBlockHeight
 	if s.lastSubscribedSwapOutBlockHeight >= lastBlock {
 		return nil
 	}
 	// a swap out of an sp that is not exiting belongs to no plan
-	if s.swapOutPlan != nil && !s.isExited {
+	if s.swapOutPlan != nil && !s.isExited && lastBlock >= s.swapOutPlan.firstBlock {
 		events, err := s.manager.baseApp.GfSpClient().ListSwapOutEvents(ctx, lastBlock, s.selfSP.GetId())
 		if err != nil {
 			return err
@@ -421,23 +409,32 @@ func (s *SPExitScheduler) followSwapOuts(ctx context.Context) error {
 	return s.manager.baseApp.GfSpDB().UpdateSwapOutSubscribeProgress(lastBlock)
 }
 
-func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutPlan, error) {
+// produceSwapOutPlan plans the exit with the swap outs that the index has as open at lastBlock. It picks a successor for
+// each other family and gvg of this sp, and sends these swap outs when each has one.
+func (s *SPExitScheduler) produceSwapOutPlan(ctx context.Context, lastBlock uint64) (*SrcSPSwapOutPlan, error) {
 	var (
-		err              error
 		vgfList          []*virtualgrouptypes.GlobalVirtualGroupFamily
 		secondaryGVGList []*virtualgrouptypes.GlobalVirtualGroup
 		plan             *SrcSPSwapOutPlan
 	)
 
-	if vgfList, err = s.manager.baseApp.Consensus().ListVirtualGroupFamilies(context.Background(), s.selfSP.GetId()); err != nil {
+	events, err := s.manager.baseApp.GfSpClient().ListSwapOutEvents(ctx, lastBlock, s.selfSP.GetId())
+	if err != nil {
+		return nil, fmt.Errorf("failed to list the swap outs of this sp: %w", err)
+	}
+	open := openSwapOuts(s.selfSP, events)
+	if vgfList, err = s.manager.baseApp.Consensus().ListVirtualGroupFamilies(ctx, s.selfSP.GetId()); err != nil {
 		log.Errorw("failed to list virtual group family", "error", err)
 		return plan, err
 	}
 	plan = NewSrcSPSwapOutPlan(s.manager, s, s.manager.virtualGroupManager)
 	for _, f := range vgfList {
 		log.Infow("list sp vgf", "family_info", f)
+		if plan.addOpen(open, &virtualgrouptypes.MsgSwapOut{GlobalVirtualGroupFamilyId: f.GetId()}) {
+			continue
+		}
 		conflictChecker := NewFamilyConflictChecker(f, plan, s.selfSP)
-		swapOutUnits, getFamilySwapOutErr := conflictChecker.GenerateSwapOutUnits(buildMetaByDB)
+		swapOutUnits, getFamilySwapOutErr := conflictChecker.GenerateSwapOutUnits()
 		if getFamilySwapOutErr != nil {
 			log.Errorw("failed to produce swap out plan", "error", getFamilySwapOutErr)
 			return nil, getFamilySwapOutErr
@@ -452,6 +449,9 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 	}
 	for _, g := range secondaryGVGList {
 		log.Infow("list sp secondary gvg", "gvg_info", g)
+		if plan.addOpen(open, &virtualgrouptypes.MsgSwapOut{GlobalVirtualGroupIds: []uint32{g.GetId()}}) {
+			continue
+		}
 		var destSecondarySP *sptypes.StorageProvider
 		excludedSPList := make([]uint32, 0)
 		excludedSPList = append(excludedSPList, g.GetPrimarySpId())
@@ -467,33 +467,70 @@ func (s *SPExitScheduler) produceSwapOutPlan(buildMetaByDB bool) (*SrcSPSwapOutP
 			GlobalVirtualGroupIds:      []uint32{g.GetId()},
 			SuccessorSpId:              destSecondarySP.GetId(),
 		}
-		needSendTX := true
-		if buildMetaByDB {
-			// check db meta, avoid repeated send tx
-			swapOutDBMeta, _ := s.manager.baseApp.GfSpDB().QuerySwapOutUnitInSrcSP(makeSwapOutKey(swapOut))
-			if swapOutDBMeta != nil {
-				if swapOutDBMeta.SwapOutMsg.SuccessorSpId == swapOut.SuccessorSpId {
-					needSendTX = false
-				}
-			}
+		plan.swapOutUnitMap[makeSwapOutKey(swapOut)] = &SwapOutUnit{swapOut: swapOut, destSP: destSecondarySP}
+	}
+	plan.firstBlock = lastBlock
+	// nothing is sent before each swap out has a successor
+	sent := false
+	for key, unit := range plan.swapOutUnitMap {
+		if unit.destSP == nil {
+			continue
 		}
-
-		if needSendTX {
-			swapOut, err = GetSwapOutApprovalAndSendTx(plan.manager.baseApp, destSecondarySP, swapOut)
-			if err != nil {
-				return nil, err
-			}
+		if err = s.sendSwapOut(ctx, key, unit); err != nil {
+			return nil, err
 		}
-
-		sUnit := &SwapOutUnit{
-			swapOut: swapOut,
+		sent = true
+	}
+	if sent {
+		height, heightErr := s.manager.baseApp.Consensus().CurrentHeight(ctx)
+		if heightErr != nil {
+			return nil, heightErr
 		}
-		plan.swapOutUnitMap[makeSwapOutKey(sUnit.swapOut)] = sUnit
+		plan.firstBlock = max(lastBlock, height+1)
 	}
 
 	log.Infow("succeed to produce swap out plan")
-	err = plan.storeToDB(buildMetaByDB)
-	return plan, err
+	return plan, nil
+}
+
+// sendSwapOut asks the successor of a swap out for its approval and sends the swap out to the chain. When the chain has
+// one with this key already, the plan takes it from the index.
+func (s *SPExitScheduler) sendSwapOut(ctx context.Context, key string, unit *SwapOutUnit) error {
+	swapOut, err := GetSwapOutApprovalAndSendTx(s.manager.baseApp, unit.destSP, unit.swapOut)
+	if err == nil {
+		unit.swapOut = swapOut
+		return nil
+	}
+	if !errors.Is(err, errSwapOutExists) {
+		return err
+	}
+	height, err := s.manager.baseApp.Consensus().CurrentHeight(ctx)
+	if err != nil {
+		return err
+	}
+	events, err := s.listSwapOutsWithRetry(ctx, height+1)
+	if err != nil {
+		return err
+	}
+	if sent, found := openSwapOuts(s.selfSP, events)[key]; found {
+		unit.swapOut = sent
+		return nil
+	}
+	// the exit goes on with its other swap outs
+	log.CtxErrorw(ctx, "the chain has a swap out that this sp has not sent", "swap_out_key", key, "height", height)
+	return nil
+}
+
+// listSwapOutsWithRetry lists the swap outs of this sp up to a block that the index may not have reached yet.
+func (s *SPExitScheduler) listSwapOutsWithRetry(ctx context.Context, height uint64) (events []*metadatatypes.ListSwapOutEvents, err error) {
+	for i := 0; i < confirmRetryNumber; i++ {
+		time.Sleep(sendAndConfirmBackoff(i))
+		if events, err = s.manager.baseApp.GfSpClient().ListSwapOutEvents(ctx, height, s.selfSP.GetId()); err == nil {
+			return events, nil
+		}
+		log.CtxErrorw(ctx, "failed to list the swap outs of this sp", "height", height, "error", err)
+	}
+	return nil, err
 }
 
 func (s *SPExitScheduler) listSecondaryGVGsFromChain() ([]*virtualgrouptypes.GlobalVirtualGroup, error) {
@@ -534,6 +571,7 @@ func (s *SPExitScheduler) listSecondaryGVGsFromChain() ([]*virtualgrouptypes.Glo
 // SwapOutUnit is used by swap out plan and task runner.
 type SwapOutUnit struct {
 	swapOut *virtualgrouptypes.MsgSwapOut // is used by srd/dest sp.
+	destSP  *sptypes.StorageProvider      // is set for a swap out that the src sp has to send.
 
 	// check completed swap out's gvg, and send tx
 	completedGVGMutex sync.RWMutex
@@ -609,6 +647,9 @@ type SrcSPSwapOutPlan struct {
 	swapOutUnitMapMutex sync.RWMutex
 	swapOutUnitMap      map[string]*SwapOutUnit
 	completedSwapOut    map[string]*SwapOutUnit
+	// firstBlock is the first block that has all swap outs of the plan. The end of a swap out in a block before it can
+	// belong to an earlier swap out of the same family or gvg.
+	firstBlock uint64
 
 	exitCompleted bool // is used by the swap out loop only.
 }
@@ -669,21 +710,14 @@ func (plan *SrcSPSwapOutPlan) completeSPExit(ctx context.Context, selfSPID uint3
 	return nil
 }
 
-// it is called at start of the execute plan.
-func (plan *SrcSPSwapOutPlan) storeToDB(buildMetaByDB bool) error {
-	var err error
-	for key, swapOutUnit := range plan.swapOutUnitMap {
-		if err = plan.manager.baseApp.GfSpDB().InsertSwapOutUnit(&spdb.SwapOutMeta{
-			SwapOutKey: key,
-			IsDestSP:   false,
-			SwapOutMsg: swapOutUnit.swapOut,
-		}); !buildMetaByDB && err != nil {
-			log.Infow("failed to store swap out plan to db", "error", err)
-			return err
-		}
+// addOpen adds the open swap out with the key of swapOut to the plan. It returns false when there is none.
+func (plan *SrcSPSwapOutPlan) addOpen(open map[string]*virtualgrouptypes.MsgSwapOut, swapOut *virtualgrouptypes.MsgSwapOut) bool {
+	key := makeSwapOutKey(swapOut)
+	sent, found := open[key]
+	if found {
+		plan.swapOutUnitMap[key] = &SwapOutUnit{swapOut: sent}
 	}
-	log.Infow("succeed to store swap out plan to db")
-	return nil
+	return found
 }
 
 // NotifyDestSPIterator is used to notify/check migrate units to dest sp.
@@ -1047,7 +1081,7 @@ func NewFamilyConflictChecker(f *virtualgrouptypes.GlobalVirtualGroupFamily, p *
 
 // GenerateSwapOutUnits generate the family swap out units. A family without gvgs is swapped out too: the sp can only exit
 // when it is not the primary sp of any family.
-func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) ([]*SwapOutUnit, error) {
+func (checker *FamilyConflictChecker) GenerateSwapOutUnits() ([]*SwapOutUnit, error) {
 	var (
 		err                  error
 		familyGVGs           []*virtualgrouptypes.GlobalVirtualGroup
@@ -1080,24 +1114,7 @@ func (checker *FamilyConflictChecker) GenerateSwapOutUnits(buildMetaByDB bool) (
 		GlobalVirtualGroupFamilyId: checker.vgf.GetId(),
 		SuccessorSpId:              destFamilySP.GetId(),
 	}
-	needSendTX := true
-	if buildMetaByDB {
-		// check db meta, avoid repeated send tx
-		swapOutDBMeta, _ := checker.plan.manager.baseApp.GfSpDB().QuerySwapOutUnitInSrcSP(makeSwapOutKey(swapOut))
-		if swapOutDBMeta != nil {
-			if swapOutDBMeta.SwapOutMsg.SuccessorSpId == swapOut.SuccessorSpId {
-				needSendTX = false
-			}
-		}
-	}
-
-	if needSendTX {
-		swapOut, err = GetSwapOutApprovalAndSendTx(checker.plan.manager.baseApp, destFamilySP, swapOut)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return []*SwapOutUnit{{swapOut: swapOut}}, nil
+	return []*SwapOutUnit{{swapOut: swapOut, destSP: destFamilySP}}, nil
 }
 
 // successorExists reports whether the chain has an sp that can replace the exiting sp as the primary of the family, now or
@@ -1113,7 +1130,11 @@ func (checker *FamilyConflictChecker) successorExists(secondarySPIDs []uint32) (
 	}), nil
 }
 
-// GetSwapOutApprovalAndSendTx adds the approval of the dest sp to the swap out and sends it to the chain.
+// errSwapOutExists says that the chain has a swap out of the same family or gvg, which can have another successor.
+var errSwapOutExists = errors.New("the chain has a swap out of this family or gvg")
+
+// GetSwapOutApprovalAndSendTx adds the approval of the dest sp to the swap out and sends it to the chain. It returns
+// errSwapOutExists when the chain has one already.
 func GetSwapOutApprovalAndSendTx(baseApp *gfspapp.GfSpBaseApp, destSP *sptypes.StorageProvider, swapOut *virtualgrouptypes.MsgSwapOut) (*virtualgrouptypes.MsgSwapOut, error) {
 	ctx := context.Background()
 	approved, err := baseApp.GfSpClient().GetSwapOutApproval(ctx, destSP.GetEndpoint(), swapOut)
@@ -1123,13 +1144,15 @@ func GetSwapOutApprovalAndSendTx(baseApp *gfspapp.GfSpBaseApp, destSP *sptypes.S
 	}
 	// the approval comes from the reply
 	swapOut.SuccessorSpApproval = approved.GetSuccessorSpApproval()
+	exists := false
 	if err = SendAndConfirmTx(baseApp.Consensus(),
 		func() (string, error) {
-			var (
-				txHash string
-				txErr  error
-			)
-			if txHash, txErr = baseApp.GfSpClient().SwapOut(ctx, swapOut); txErr != nil && !isAlreadyExists(txErr) {
+			txHash, txErr := baseApp.GfSpClient().SwapOut(ctx, swapOut)
+			if txErr != nil && isAlreadyExists(txErr) {
+				exists = true
+				return "", nil
+			}
+			if txErr != nil {
 				log.Errorw("failed to send swap out tx to chain", "swap_out_msg", swapOut, "error", txErr)
 				return "", txErr
 			}
@@ -1137,6 +1160,9 @@ func GetSwapOutApprovalAndSendTx(baseApp *gfspapp.GfSpBaseApp, destSP *sptypes.S
 		}); err != nil {
 		log.Errorw("failed to send swap out tx and confirm", "swap_out_msg", swapOut, "error", err)
 		return nil, err
+	}
+	if exists {
+		return nil, errSwapOutExists
 	}
 
 	log.Infow("succeed to get approval and send swap out tx", "dest_sp", destSP.GetEndpoint(), "swap_out_msg", swapOut)
