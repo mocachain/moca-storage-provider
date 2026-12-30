@@ -786,3 +786,45 @@ func TestHandleDoneReceivePieceTask_RejectsUpdatingObjectWhenShadowRecordMissing
 	_, err := r.HandleDoneReceivePieceTask(context.TODO(), mockTask)
 	assert.ErrorIs(t, err, ErrInvalidDataChecksum)
 }
+
+func TestHandleDoneReceivePieceTask_MigrationUsesTheChecksumsOfTheSealedObject(t *testing.T) {
+	r := setup(t)
+	r.spID = 2
+	ctrl := gomock.NewController(t)
+	q := taskqueue.NewMockTQueueOnStrategy(ctrl)
+	r.receiveQueue = q
+	r.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	q.EXPECT().Push(gomock.Any()).Return(nil)
+	q.EXPECT().PopByKey(gomock.Any()).Return(nil)
+
+	pieceChecksums := [][]byte{{1, 2, 3}}
+	sealedChecksums := [][]byte{{4, 5, 6}, hash.GenerateIntegrityHash(pieceChecksums)}
+	mockTask := newDoneReceiveTask(sealedChecksums, false, false)
+	mockTask.ObjectInfo.ObjectStatus = storagetypes.OBJECT_STATUS_SEALED
+	mockTask.SetBucketMigration(true)
+	mockSPDB := spdb.NewMockSPDB(ctrl)
+	r.baseApp.SetGfSpDB(mockSPDB)
+	mockSPDB.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(pieceChecksums, nil)
+	mockSPDB.EXPECT().SetPendingIntegrity(mockTask.ObjectInfo, gomock.Any()).Return(nil)
+	mockSPDB.EXPECT().DeleteAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any()).Return(nil)
+
+	mockConsensus := consensus.NewMockConsensus(ctrl)
+	r.baseApp.SetConsensus(mockConsensus)
+	mockConsensus.EXPECT().QueryObjectInfoByID(gomock.Any(), "100").Return(&storagetypes.ObjectInfo{
+		Id:           sdkmath.NewUint(100),
+		ObjectStatus: storagetypes.OBJECT_STATUS_SEALED,
+		Checksums:    sealedChecksums,
+		IsUpdating:   true,
+	}, nil)
+	mockConsensus.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.ShadowObjectInfo{
+		Version: 1, Checksums: [][]byte{{7}, {8}},
+	}, nil).AnyTimes()
+
+	mockGRPCAPI := gfspclient.NewMockGfSpClientAPI(ctrl)
+	r.baseApp.SetGfSpClient(mockGRPCAPI)
+	mockGRPCAPI.EXPECT().SignSecondarySealBls(gomock.Any(), uint64(100), uint32(7), sealedChecksums).Return([]byte("signature"), nil)
+
+	signature, err := r.HandleDoneReceivePieceTask(t.Context(), mockTask)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("signature"), signature)
+}
