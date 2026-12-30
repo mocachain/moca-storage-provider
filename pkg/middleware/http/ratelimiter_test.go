@@ -72,24 +72,67 @@ func TestLimit_FollowsTheMatchedRoute(t *testing.T) {
 	}
 }
 
-func TestLimit_CountsARequestOnceForAPILimits(t *testing.T) {
-	two := []MemoryLimiterConfig{{RateLimit: 2, RatePeriod: "H"}}
-	require.NoError(t, NewAPILimiter(&APILimiterConfig{
-		APILimits: map[string][]MemoryLimiterConfig{testDomain + "-/status": two, testDomain + "-/status?a=1": two},
-	}))
-	router := mux.NewRouter()
-	router.Path("/status").HandlerFunc(func(http.ResponseWriter, *http.Request) {})
-	router.Use(Limit())
-	for _, want := range []int{http.StatusOK, http.StatusOK, http.StatusTooManyRequests} {
-		r := httptest.NewRequest(http.MethodGet, "/status?a=1", http.NoBody)
-		r.Host = testDomain
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, r)
-		assert.Equal(t, want, w.Code)
+// Every limit allows two requests. The host limit is for sp.example.com and the hosts of its buckets.
+func TestLimit_FollowsHostsAndNames(t *testing.T) {
+	limit := func(name string) []MemoryLimiterConfig {
+		return []MemoryLimiterConfig{{Name: name, RateLimit: 2, RatePeriod: "H"}}
+	}
+	other := "127.0.0.1:9033"
+	for name, tt := range map[string]struct {
+		cfg     APILimiterConfig
+		allowed [][2]string // host and URL of requests before the last one
+		refused [2]string
+	}{
+		"host with other letters": {
+			cfg:     APILimiterConfig{HostSequence: []string{"", "^(.+[.])?sp[.]Example[.]com$"}, HostPattern: map[string][]MemoryLimiterConfig{"^(.+[.])?sp[.]Example[.]com$": limit("Host")}},
+			allowed: [][2]string{{testDomain, "/status"}, {other, "/status"}, {"SP.example.COM", "/status"}}, refused: [2]string{testDomain, "/status"},
+		},
+		"host with a port or a final dot": {
+			cfg:     APILimiterConfig{HostSequence: []string{"^sp[.]example[.]com$"}, HostPattern: map[string][]MemoryLimiterConfig{"^sp[.]example[.]com$": limit("Host")}},
+			allowed: [][2]string{{testDomain + ":443", "/status"}, {testDomain + ".", "/status"}}, refused: [2]string{testDomain + ".:443", "/status"},
+		},
+		"host with a port in the Key": {
+			cfg:     APILimiterConfig{HostSequence: []string{":9033$"}, HostPattern: map[string][]MemoryLimiterConfig{":9033$": limit("Host")}},
+			allowed: [][2]string{{other, "/status"}, {testDomain, "/status"}, {other, "/status"}}, refused: [2]string{other, "/status"},
+		},
+		"URL of a host with a port": {
+			cfg:     APILimiterConfig{APILimits: map[string][]MemoryLimiterConfig{"SP.example.com-/status": limit("Status")}},
+			allowed: [][2]string{{testDomain, "/status"}, {testDomain + ":443", "/status"}}, refused: [2]string{"SP.example.com.", "/status"},
+		},
+		"URL with two entries of one limit": {
+			cfg:     APILimiterConfig{APILimits: map[string][]MemoryLimiterConfig{testDomain + "-/status": limit("Status"), testDomain + "-/status?a=1": limit("Status")}},
+			allowed: [][2]string{{testDomain, "/status?a=1"}, {testDomain, "/status?a=1"}}, refused: [2]string{testDomain, "/status?a=1"},
+		},
+		"URLs with a limit each": {
+			cfg:     APILimiterConfig{APILimits: map[string][]MemoryLimiterConfig{testDomain + "-/status": limit("Status"), testDomain + "-/health": limit("Health")}},
+			allowed: [][2]string{{testDomain, "/status"}, {testDomain, "/status"}, {testDomain, "/health"}, {testDomain, "/health"}}, refused: [2]string{testDomain, "/health"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, NewAPILimiter(&tt.cfg))
+			router := mux.NewRouter()
+			for _, path := range []string{"/status", "/health"} {
+				router.Path(path).HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+			}
+			router.Use(Limit())
+			get := func(request [2]string) int {
+				r := httptest.NewRequest(http.MethodGet, request[1], http.NoBody)
+				r.Host = request[0]
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				return w.Code
+			}
+			for _, request := range tt.allowed {
+				assert.Equal(t, http.StatusOK, get(request), request)
+			}
+			assert.Equal(t, http.StatusTooManyRequests, get(tt.refused))
+		})
 	}
 }
 
-func TestNewAPILimiter_RejectsAnInvalidPathPattern(t *testing.T) {
+func TestNewAPILimiter_RejectsAnInvalidPattern(t *testing.T) {
 	err := NewAPILimiter(&APILimiterConfig{PathSequence: []string{"GET-/(view"}})
 	assert.ErrorContains(t, err, `invalid Key "/(view" in APIRateLimiter.PathPattern`)
+	err = NewAPILimiter(&APILimiterConfig{HostSequence: []string{"(sp"}})
+	assert.ErrorContains(t, err, `invalid Key "(sp" in APIRateLimiter.HostPattern`)
 }
