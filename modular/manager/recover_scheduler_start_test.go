@@ -227,7 +227,7 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 				con.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), int64(7)).Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 10}}, nil).AnyTimes()
 				completeSwapIn := reservedSwapIn(con, db, 1)
 				persisted := spdb.RecoverFailedObject{ObjectID: 100, VirtualGroupID: 1, RetryTime: 2}
-				db.EXPECT().GetRecoverFailedObjects(uint32(maxRecoveryRetry-1), uint32(recoverBatchSize)).DoAndReturn(func(uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
+				db.EXPECT().GetRecoverFailedObjects([]uint32{1}, uint32(maxRecoveryRetry-1), uint32(recoverBatchSize)).DoAndReturn(func([]uint32, uint32, uint32) ([]*spdb.RecoverFailedObject, error) {
 					copy := persisted
 					return []*spdb.RecoverFailedObject{&copy}, nil
 				}).Times(2)
@@ -330,7 +330,7 @@ func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.
 
 				var mu sync.Mutex
 				retries, runs := map[uint64]int{}, map[string]int{}
-				db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).DoAndReturn(func(retry, _ uint32) (failed []*spdb.RecoverFailedObject, err error) {
+				db.EXPECT().GetRecoverFailedObjects([]uint32{1}, gomock.Any(), gomock.Any()).DoAndReturn(func(_ []uint32, retry, _ uint32) (failed []*spdb.RecoverFailedObject, err error) {
 					mu.Lock()
 					defer mu.Unlock()
 					for _, id := range slices.Sorted(maps.Keys(tt.sizes)) {
@@ -486,17 +486,23 @@ func TestManageModular_NotesEveryFailedRecovery(t *testing.T) {
 }
 
 // reservedSwapIn makes the secondary slot of the GVG read as reserved by this SP and not yet recovered.
-// After the returned function is called it reads as swapped in.
+// After the returned function is called it reads as swapped in, and its record is gone once the chain was asked.
 func reservedSwapIn(con *consensus.MockConsensus, db *spdb.MockSPDB, gvgID uint32) (complete func()) {
-	var completed atomic.Bool
+	var completed, noticed atomic.Bool
 	con.EXPECT().QuerySwapInInfo(gomock.Any(), uint32(0), gvgID).DoAndReturn(func(context.Context, uint32, uint32) (*virtualgrouptypes.SwapInInfo, error) {
 		if completed.Load() {
+			noticed.Store(true)
 			return nil, errors.New("swap in info not exist")
 		}
 		return &virtualgrouptypes.SwapInInfo{SuccessorSpId: 1}, nil
 	}).AnyTimes()
 	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gvgID).Return(&virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, SecondarySpIds: []uint32{1}}, nil).AnyTimes()
 	db.EXPECT().GetRecoverGVGStats(gvgID).Return(&spdb.RecoverGVGStats{VirtualGroupID: gvgID}, nil).AnyTimes()
-	db.EXPECT().ListRecoverGVGStats().Return(nil, nil).AnyTimes()
+	db.EXPECT().ListRecoverGVGStats().DoAndReturn(func() ([]*spdb.RecoverGVGStats, error) {
+		if noticed.Load() {
+			return nil, nil
+		}
+		return []*spdb.RecoverGVGStats{{VirtualGroupID: gvgID}}, nil
+	}).AnyTimes()
 	return func() { completed.Store(true) }
 }

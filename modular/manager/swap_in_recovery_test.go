@@ -58,6 +58,8 @@ type swapInRun struct {
 	// listed is the cursors of the object listings of each GVG.
 	listed                        map[uint32][]uint64
 	reserves, refusals, completes int
+	// asked has the GVGs of each query for failed objects.
+	asked [][]uint32
 	// verified is the number of objects that the verify schedulers have verified.
 	verified atomic.Uint64
 }
@@ -187,7 +189,12 @@ func newSwapInRun(t *testing.T, m *ManageModular, vgfID, gvgID uint32) *swapInRu
 		maps.DeleteFunc(run.failed, func(_ uint64, gvgID uint32) bool { return gvgID == id })
 		return nil
 	}).AnyTimes()
-	db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(gvgIDs []uint32, _, _ uint32) ([]*spdb.RecoverFailedObject, error) {
+		run.mu.Lock()
+		defer run.mu.Unlock()
+		run.asked = append(run.asked, gvgIDs)
+		return nil, nil
+	}).AnyTimes()
 	indexAtChain(con, client)
 	return run
 }
@@ -436,6 +443,29 @@ func TestResumeRecoveries_ContinuesFromProgressRecords(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The recovery of GVG 9 is another slot and has its own failed objects.
+func TestRecoverFailedObjectSchedulerStart_RetriesTheObjectsOfItsSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := setup(t)
+		run := newSwapInRun(t, m, 4, 0)
+		run.stats[9] = spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Limit: recoverBatchSize}
+		ended := make(chan struct{})
+		go func() {
+			NewRecoverFailedObjectScheduler(m, 4, 0, &run.verified).Start()
+			close(ended)
+		}()
+		run.after(time.Minute, func() {
+			require.NotEmpty(t, run.asked)
+			for _, gvgIDs := range run.asked {
+				require.Equal(t, []uint32{5, 6}, gvgIDs)
+			}
+			run.swapIn = nil
+		})
+		<-ended
+		require.Equal(t, []uint32{9}, slices.Collect(maps.Keys(run.stats)), "progress records that are left")
+	})
 }
 
 func TestResumeRecoveries_ReleasesRecoveryWithoutReservation(t *testing.T) {

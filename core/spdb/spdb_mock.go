@@ -691,18 +691,18 @@ func (mr *MockSPDBMockRecorder) GetRecoverFailedObject(objectID any) *gomock.Cal
 }
 
 // GetRecoverFailedObjects mocks base method.
-func (m *MockSPDB) GetRecoverFailedObjects(retry, limit uint32) ([]*RecoverFailedObject, error) {
+func (m *MockSPDB) GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*RecoverFailedObject, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", retry, limit)
+	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", gvgIDs, retry, limit)
 	ret0, _ := ret[0].([]*RecoverFailedObject)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetRecoverFailedObjects indicates an expected call of GetRecoverFailedObjects.
-func (mr *MockSPDBMockRecorder) GetRecoverFailedObjects(retry, limit any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) GetRecoverFailedObjects(gvgIDs, retry, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockSPDB)(nil).GetRecoverFailedObjects), retry, limit)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockSPDB)(nil).GetRecoverFailedObjects), gvgIDs, retry, limit)
 }
 
 // GetRecoverFailedObjectsByRetryTime mocks base method.
@@ -3603,18 +3603,18 @@ func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObject(objectID any) *g
 }
 
 // GetRecoverFailedObjects mocks base method.
-func (m *MockExitRecoverDB) GetRecoverFailedObjects(retry, limit uint32) ([]*RecoverFailedObject, error) {
+func (m *MockExitRecoverDB) GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*RecoverFailedObject, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", retry, limit)
+	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", gvgIDs, retry, limit)
 	ret0, _ := ret[0].([]*RecoverFailedObject)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetRecoverFailedObjects indicates an expected call of GetRecoverFailedObjects.
-func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObjects(retry, limit any) *gomock.Call {
+func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObjects(gvgIDs, retry, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockExitRecoverDB)(nil).GetRecoverFailedObjects), retry, limit)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockExitRecoverDB)(nil).GetRecoverFailedObjects), gvgIDs, retry, limit)
 }
 
 // GetRecoverFailedObjectsByRetryTime mocks base method.

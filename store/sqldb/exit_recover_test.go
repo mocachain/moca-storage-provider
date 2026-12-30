@@ -36,3 +36,16 @@ func TestSpDBImpl_DeleteRecoverFailedObjectsByGVG(t *testing.T) {
 	assert.NoError(t, s.DeleteRecoverFailedObjectsByGVG(1))
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSpDBImpl_GetRecoverFailedObjects(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `recover_failed_object` WHERE virtual_group_id IN (?,?) AND retry <= ? ORDER BY object_id asc LIMIT 50").
+		WithArgs(5, 6, 4).
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "virtual_group_id", "redundancy_index", "retry"}).AddRow(91, 6, -1, 2))
+
+	failed, err := s.GetRecoverFailedObjects([]uint32{5, 6}, 4, 50)
+
+	assert.NoError(t, err)
+	assert.Equal(t, []*spdb.RecoverFailedObject{{ObjectID: 91, VirtualGroupID: 6, RedundancyIndex: -1, RetryTime: 2}}, failed)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}

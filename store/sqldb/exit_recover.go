@@ -158,7 +158,7 @@ func (s *SpDBImpl) GetRecoverFailedObject(objectID uint64) (*spdb.RecoverFailedO
 	}, nil
 }
 
-func (s *SpDBImpl) GetRecoverFailedObjects(retry, limit uint32) ([]*spdb.RecoverFailedObject, error) {
+func (s *SpDBImpl) GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*spdb.RecoverFailedObject, error) {
 	var (
 		recoverObjects []*RecoverFailedObjectTable
 		returnObjects  []*spdb.RecoverFailedObject
@@ -167,7 +167,7 @@ func (s *SpDBImpl) GetRecoverFailedObjects(retry, limit uint32) ([]*spdb.Recover
 
 	err = s.db.Table(RecoverFailedObjectTableName).
 		Select("*").
-		Where("retry <= ?", retry).
+		Where("virtual_group_id IN ? AND retry <= ?", gvgIDs, retry).
 		Order("object_id asc").
 		Limit(int(limit)).
 		Find(&recoverObjects).Error

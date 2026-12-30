@@ -333,8 +333,8 @@ type ExitRecoverDB interface {
 	DeleteRecoverFailedObjectsByGVG(gvgID uint32) (err error)
 	// GetRecoverFailedObject return the failed object.
 	GetRecoverFailedObject(objectID uint64) (*RecoverFailedObject, error)
-	// GetRecoverFailedObjects return the failed object by retry time
-	GetRecoverFailedObjects(retry, limit uint32) ([]*RecoverFailedObject, error)
+	// GetRecoverFailedObjects return the failed objects of the gvgs by retry time
+	GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*RecoverFailedObject, error)
 	// GetRecoverFailedObjectsByRetryTime return the failed object by retry time
 	GetRecoverFailedObjectsByRetryTime(retry uint32) ([]*RecoverFailedObject, error)
 	// CountRecoverFailedObject return the failed object total count

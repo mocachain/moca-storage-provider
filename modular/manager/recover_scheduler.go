@@ -478,7 +478,8 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 	}
 }
 
-// RecoverFailedObjectScheduler is used to scan the failed_object table for failed object entries, and retry the object recovery
+// RecoverFailedObjectScheduler is used to scan the failed_object table for failed object entries of its slot, and retry the
+// object recovery
 // the entries are inserted from
 // (1) RecoverGVGScheduler: Objects failed to recover.
 // (2) VerifyGVGScheduler: Objects are found to be missed when re-verify by calling api ListObjectsInGVG that verifying the object existence by querying integrate
@@ -551,7 +552,11 @@ func (s *RecoverFailedObjectScheduler) Start() {
 			}
 			continue
 		}
-		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(maxRecoveryRetry-1, recoverBatchSize)
+		gvgIDs := make([]uint32, 0, len(progress))
+		for _, g := range progress {
+			gvgIDs = append(gvgIDs, g.VirtualGroupID)
+		}
+		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(gvgIDs, maxRecoveryRetry-1, recoverBatchSize)
 		if err != nil {
 			log.Errorw("failed to get recover failed object from DB")
 			continue
