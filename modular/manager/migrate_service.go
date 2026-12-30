@@ -70,6 +70,10 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 		log.CtxInfow(ctx, "the bucket has already notified", "bucket_id", bucketID)
 		return quota, fmt.Errorf("the bucket has already notified, pre deduct quota done")
 	}
+	if migrationRunning(state) || state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE) {
+		// the dest sp sends the notice again
+		return quota, fmt.Errorf("the migration of bucket %d to this sp has not ended here yet", bucketID)
+	}
 
 	// get bucket quota and check, lock quota
 	if bucketSize, err = m.getBucketTotalSize(ctx, bucketID); err != nil {

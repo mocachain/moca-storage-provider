@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,4 +175,18 @@ func TestManageModular_NotifyPreMigrateBucketTwiceAtOnce(t *testing.T) {
 	require.NoError(t, done)
 	require.ErrorContains(t, refused, "already notified")
 	require.Equal(t, int64(1), deductions.Load())
+}
+
+// While a migration to this sp has not ended here, a notice that the bucket migrates on is refused and changes nothing.
+func TestManageModular_NotifyPreMigrateBucketDuringItsOwnMigration(t *testing.T) {
+	completed := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE)
+	for _, state := range append(slices.Clone(runningMigrationStates), completed) {
+		m := setup(t)
+		db := spdb.NewMockSPDB(gomock.NewController(t))
+		db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(state, nil)
+		m.baseApp.SetGfSpDB(db)
+		_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), 7)
+		require.ErrorContains(t, err, "has not ended here yet", "state %d", state)
+		require.NotContains(t, err.Error(), "already notified")
+	}
 }
