@@ -148,6 +148,9 @@ type VirtualGroupManager interface {
 	// ReleaseAllSP release all sp and their related GVG, in case that there is no enough balance to create a new GVG.
 	// should use the exisiting GVG even it failed to serve previously.
 	ReleaseAllSP()
+	// KeepEmptyGVGs sets the function that reports whether a GVG is in use although it is empty on the chain. Such a GVG
+	// is not deleted.
+	KeepEmptyGVGs(inUse func(gvgID uint32) bool)
 }
 
 // NewVirtualGroupManager is the virtual group manager init api.

@@ -651,6 +651,7 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 	s.executePlanIDMap = make(map[uint64]*BucketMigrateExecutePlan)
 	s.settleRounds = make(map[uint64]int)
 	s.createdGVGs = make(map[string]createdGVG)
+	s.manager.virtualGroupManager.KeepEmptyGVGs(s.isDestGVG)
 
 	s.bucketCache = NewBucketCache(bucketCacheSize, bucketCacheExpire)
 	if err != nil {
@@ -1466,6 +1467,20 @@ func (s *BucketMigrateScheduler) nextTaskCreateTime(bucketID uint64) int64 {
 	}
 	s.taskCreateTimes[bucketID] = max(time.Now().Unix(), s.startTime+1, s.taskCreateTimes[bucketID]+1)
 	return s.taskCreateTimes[bucketID]
+}
+
+// isDestGVG reports whether a running migration copies a bucket into the gvg.
+func (s *BucketMigrateScheduler) isDestGVG(gvgID uint32) bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	for _, plan := range s.executePlanIDMap {
+		for _, unit := range plan.gvgUnitMap {
+			if unit.DestGVG.GetId() == gvgID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // takeExecutePlan removes the plan of a bucket and returns it, or nil if there is none.

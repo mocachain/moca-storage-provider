@@ -302,6 +302,35 @@ func TestRefreshGVGMeta_FailedDepositOrRemovalKeepsRefreshing(t *testing.T) {
 	}
 }
 
+// An empty group that is in use stays. When it is no longer in use, the time until it is deleted starts anew.
+func TestMonitorGVGUsage_KeepsAnEmptyGVGInUse(t *testing.T) {
+	client := gfspclient.NewMockGfSpClientAPI(gomock.NewController(t))
+	vgm := &virtualGroupManager{gfspClient: client}
+	inUse := true
+	vgm.KeepEmptyGVGs(func(gvgID uint32) bool { return inUse && gvgID == 10 })
+	check := func(gvgID uint32) bool {
+		_, deleted, err := vgm.monitorGVGUsage(&virtualgrouptypes.GlobalVirtualGroup{Id: gvgID}, nil, true)
+		assert.NoError(t, err)
+		return deleted
+	}
+	due := func(gvgID uint32) { vgm.gvgGCMap.Store(gvgID, time.Now().Unix()-1) }
+
+	due(10)
+	due(11)
+	client.EXPECT().DeleteGlobalVirtualGroup(gomock.Any(), &virtualgrouptypes.MsgDeleteGlobalVirtualGroup{GlobalVirtualGroupId: 11}).Return("tx", nil)
+	assert.False(t, check(10))
+	assert.True(t, check(11), "another one is deleted")
+	inUse = false
+	assert.False(t, check(10), "the time starts anew")
+	left, found := vgm.gvgGCMap.Load(uint32(10))
+	if assert.True(t, found) {
+		assert.Greater(t, left.(int64), time.Now().Unix()+emptyGVGSafeDeletePeriod-60)
+	}
+	due(10)
+	client.EXPECT().DeleteGlobalVirtualGroup(gomock.Any(), &virtualgrouptypes.MsgDeleteGlobalVirtualGroup{GlobalVirtualGroupId: 10}).Return("tx", nil)
+	assert.True(t, check(10))
+}
+
 func TestVirtualGroupManager_FailedFirstRefresh(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	chain := consensus.NewMockConsensus(ctrl)
@@ -358,8 +387,11 @@ func TestVirtualGroupManager_PickForBucketMigrate(t *testing.T) {
 					}
 					return tc.available, tc.queryErr
 				})
+			vgm.gvgGCMap.Store(uint32(10), time.Now().Unix()-1)
 			gvg, err := vgm.PickGlobalVirtualGroupForBucketMigrate(anyGVGFilter{})
 			assert.ErrorIs(t, err, tc.wantErr)
+			_, due := vgm.gvgGCMap.Load(uint32(10))
+			assert.Equal(t, tc.wantErr != nil, due, "the time until an empty group is deleted starts anew with its pick")
 			if tc.wantErr == nil {
 				assert.Equal(t, uint32(10), gvg.ID)
 			}

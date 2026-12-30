@@ -21,6 +21,7 @@ import (
 type MockSPPickFilter struct {
 	ctrl     *gomock.Controller
 	recorder *MockSPPickFilterMockRecorder
+	isgomock struct{}
 }
 
 // MockSPPickFilterMockRecorder is the mock recorder for MockSPPickFilter.
@@ -58,6 +59,7 @@ func (mr *MockSPPickFilterMockRecorder) Check(spID any) *gomock.Call {
 type MockVGFPickFilter struct {
 	ctrl     *gomock.Controller
 	recorder *MockVGFPickFilterMockRecorder
+	isgomock struct{}
 }
 
 // MockVGFPickFilterMockRecorder is the mock recorder for MockVGFPickFilter.
@@ -95,6 +97,7 @@ func (mr *MockVGFPickFilterMockRecorder) Check(vgfID any) *gomock.Call {
 type MockGVGPickFilter struct {
 	ctrl     *gomock.Controller
 	recorder *MockGVGPickFilterMockRecorder
+	isgomock struct{}
 }
 
 // MockGVGPickFilterMockRecorder is the mock recorder for MockGVGPickFilter.
@@ -146,6 +149,7 @@ func (mr *MockGVGPickFilterMockRecorder) CheckGVG(gvgMeta any) *gomock.Call {
 type MockGenerateGVGSecondarySPsPolicy struct {
 	ctrl     *gomock.Controller
 	recorder *MockGenerateGVGSecondarySPsPolicyMockRecorder
+	isgomock struct{}
 }
 
 // MockGenerateGVGSecondarySPsPolicyMockRecorder is the mock recorder for MockGenerateGVGSecondarySPsPolicy.
@@ -196,6 +200,7 @@ func (mr *MockGenerateGVGSecondarySPsPolicyMockRecorder) GenerateGVGSecondarySPs
 type MockExcludeFilter struct {
 	ctrl     *gomock.Controller
 	recorder *MockExcludeFilterMockRecorder
+	isgomock struct{}
 }
 
 // MockExcludeFilterMockRecorder is the mock recorder for MockExcludeFilter.
@@ -233,6 +238,7 @@ func (mr *MockExcludeFilterMockRecorder) Apply(id any) *gomock.Call {
 type MockVirtualGroupManager struct {
 	ctrl     *gomock.Controller
 	recorder *MockVirtualGroupManagerMockRecorder
+	isgomock struct{}
 }
 
 // MockVirtualGroupManagerMockRecorder is the mock recorder for MockVirtualGroupManager.
@@ -278,18 +284,6 @@ func (mr *MockVirtualGroupManagerMockRecorder) FreezeSPAndGVGs(spID, gvgs any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FreezeSPAndGVGs", reflect.TypeOf((*MockVirtualGroupManager)(nil).FreezeSPAndGVGs), spID, gvgs)
 }
 
-// ReleaseAllSP indicates an expected call of ReleaseAllSP.
-func (m *MockVirtualGroupManager) ReleaseAllSP() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "ReleaseAllSP")
-}
-
-// FreezeSPAndGVGs indicates an expected call of FreezeSPAndGVGs.
-func (mr *MockVirtualGroupManagerMockRecorder) ReleaseAllSP(spID, gvgs any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAllSP", reflect.TypeOf((*MockVirtualGroupManager)(nil).ReleaseAllSP))
-}
-
 // GenerateGlobalVirtualGroupMeta mocks base method.
 func (m *MockVirtualGroupManager) GenerateGlobalVirtualGroupMeta(genPolicy GenerateGVGSecondarySPsPolicy, excludeSPsFilter ExcludeFilter) (*GlobalVirtualGroupMeta, error) {
 	m.ctrl.T.Helper()
@@ -303,6 +297,18 @@ func (m *MockVirtualGroupManager) GenerateGlobalVirtualGroupMeta(genPolicy Gener
 func (mr *MockVirtualGroupManagerMockRecorder) GenerateGlobalVirtualGroupMeta(genPolicy, excludeSPsFilter any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateGlobalVirtualGroupMeta", reflect.TypeOf((*MockVirtualGroupManager)(nil).GenerateGlobalVirtualGroupMeta), genPolicy, excludeSPsFilter)
+}
+
+// KeepEmptyGVGs mocks base method.
+func (m *MockVirtualGroupManager) KeepEmptyGVGs(inUse func(uint32) bool) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "KeepEmptyGVGs", inUse)
+}
+
+// KeepEmptyGVGs indicates an expected call of KeepEmptyGVGs.
+func (mr *MockVirtualGroupManagerMockRecorder) KeepEmptyGVGs(inUse any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "KeepEmptyGVGs", reflect.TypeOf((*MockVirtualGroupManager)(nil).KeepEmptyGVGs), inUse)
 }
 
 // PickGlobalVirtualGroup mocks base method.
@@ -378,4 +384,16 @@ func (m *MockVirtualGroupManager) QuerySPByID(spID uint32) (*types.StorageProvid
 func (mr *MockVirtualGroupManagerMockRecorder) QuerySPByID(spID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySPByID", reflect.TypeOf((*MockVirtualGroupManager)(nil).QuerySPByID), spID)
+}
+
+// ReleaseAllSP mocks base method.
+func (m *MockVirtualGroupManager) ReleaseAllSP() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "ReleaseAllSP")
+}
+
+// ReleaseAllSP indicates an expected call of ReleaseAllSP.
+func (mr *MockVirtualGroupManagerMockRecorder) ReleaseAllSP() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAllSP", reflect.TypeOf((*MockVirtualGroupManager)(nil).ReleaseAllSP))
 }

@@ -137,6 +137,7 @@ func (w *migrateWorld) listed() []*metadatatypes.ListMigrateBucketEvents {
 type migrateProcess struct {
 	manager   *ManageModular
 	scheduler *BucketMigrateScheduler
+	inUse     func(gvgID uint32) bool // what the virtual group manager asks before it deletes an empty gvg
 }
 
 // start runs a new process of the destination SP on store, as after a restart.
@@ -197,6 +198,8 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 			return &vgmgr.GlobalVirtualGroupMeta{ID: id, FamilyID: 9, PrimarySPID: migrateTestDestSP}, nil
 		}).AnyTimes()
 	groups.EXPECT().PickVirtualGroupFamily(gomock.Any()).Return(&vgmgr.VirtualGroupFamilyMeta{ID: 9}, nil).AnyTimes()
+	process := &migrateProcess{}
+	groups.EXPECT().KeepEmptyGVGs(gomock.Any()).Do(func(inUse func(uint32) bool) { process.inUse = inUse })
 
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
 	chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(1), nil).AnyTimes()
@@ -268,7 +271,7 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 	scheduler := &BucketMigrateScheduler{}
 	manager.bucketMigrateScheduler = scheduler
 	require.NoError(t, scheduler.Init(manager))
-	process := &migrateProcess{manager: manager, scheduler: scheduler}
+	process.manager, process.scheduler = manager, scheduler
 	t.Cleanup(process.kill)
 	return process
 }
@@ -532,6 +535,35 @@ func TestBucketMigrationCompletesOnlyItself(t *testing.T) {
 			require.Len(t, world.completeMsgs(), 1)
 		})
 	}
+}
+
+// The gvgs that a migration copies into are in use from its start to its end, also after a restart.
+func TestBucketMigrationKeepsItsDestGVGs(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, startBlock: 10,
+		gvgs: []*virtualgrouptypes.GlobalVirtualGroup{
+			{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}, {Id: 19, FamilyId: 5, PrimarySpId: migrateTestSrcSP},
+		},
+	}
+	process := world.start(t, store)
+	require.False(t, process.inUse(77))
+	for range 2 {
+		process.poll(world)
+		process.task(t, 18)
+		require.Len(t, world.destGVGs, 2)
+		for _, gvgID := range world.destGVGs {
+			require.True(t, process.inUse(gvgID), "gvg %d", gvgID)
+		}
+		require.False(t, process.inUse(18), "a gvg of the source sp")
+		process.kill()
+		process = world.start(t, store)
+	}
+	process.poll(world)
+	require.True(t, process.inUse(77))
+	world.set(func() { world.cancelSeen, world.bucketStatus = true, storagetypes.BUCKET_STATUS_CREATED })
+	process.poll(world)
+	require.False(t, process.inUse(77))
 }
 
 // After a restart, a migration goes on when its source SP is known: the plan asks it for the quota of the bucket. An

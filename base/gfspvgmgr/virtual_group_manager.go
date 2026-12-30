@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cosmossdk.io/math"
@@ -260,6 +261,7 @@ type virtualGroupManager struct {
 	freezeSPPool        *FreezeSPPool
 	healthChecker       *HealthChecker
 	gvgGCMap            sync.Map // Keep track of empty GVG and the time for GC. Once a GVG is detected empty, it will be put into gvgGCMap, and delete it if it is still empty after 1 day
+	emptyGVGInUse       atomic.Pointer[func(gvgID uint32) bool]
 }
 
 // NewVirtualGroupManager returns a virtual group manager interface.
@@ -452,7 +454,7 @@ func (vgm *virtualGroupManager) PickVirtualGroupFamily(filterByGvgList *vgmgr.Pi
 func (vgm *virtualGroupManager) PickGlobalVirtualGroup(vgfID uint32, excludeGVGsFilter vgmgr.ExcludeFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
 	vgm.mutex.RLock()
 	defer vgm.mutex.RUnlock()
-	return vgm.vgfManager.pickGlobalVirtualGroup(vgfID, vgmgr.NewExcludeIDFilter(vgm.freezeSPPool.GetFreezeGVGsInFamily(vgfID)), excludeGVGsFilter, vgm.healthChecker)
+	return vgm.keepPicked(vgm.vgfManager.pickGlobalVirtualGroup(vgfID, vgmgr.NewExcludeIDFilter(vgm.freezeSPPool.GetFreezeGVGsInFamily(vgfID)), excludeGVGsFilter, vgm.healthChecker))
 }
 
 // PickGlobalVirtualGroupForBucketMigrate picks a global virtual group(If failed to pick,
@@ -464,7 +466,15 @@ func (vgm *virtualGroupManager) PickGlobalVirtualGroupForBucketMigrate(filter vg
 	}
 	vgm.mutex.RLock()
 	defer vgm.mutex.RUnlock()
-	return vgm.vgfManager.pickGlobalVirtualGroupForBucketMigrate(vgfFilter, filter)
+	return vgm.keepPicked(vgm.vgfManager.pickGlobalVirtualGroupForBucketMigrate(vgfFilter, filter))
+}
+
+// keepPicked returns the result of a pick. The time after which an empty GVG is deleted starts anew when it is picked.
+func (vgm *virtualGroupManager) keepPicked(gvg *vgmgr.GlobalVirtualGroupMeta, err error) (*vgmgr.GlobalVirtualGroupMeta, error) {
+	if err == nil {
+		vgm.gvgGCMap.Delete(gvg.ID)
+	}
+	return gvg, err
 }
 
 // PickMigrateDestGlobalVirtualGroup picks a global virtual group(If failed to pick,
@@ -472,7 +482,7 @@ func (vgm *virtualGroupManager) PickGlobalVirtualGroupForBucketMigrate(filter vg
 func (vgm *virtualGroupManager) PickMigrateDestGlobalVirtualGroup(vgfID uint32, excludeGVGsFilter vgmgr.ExcludeFilter) (*vgmgr.GlobalVirtualGroupMeta, error) {
 	vgm.mutex.RLock()
 	defer vgm.mutex.RUnlock()
-	return vgm.vgfManager.pickGlobalVirtualGroup(vgfID, vgmgr.NewExcludeIDFilter(vgm.freezeSPPool.GetFreezeGVGsInFamily(vgfID)), excludeGVGsFilter, vgm.healthChecker)
+	return vgm.keepPicked(vgm.vgfManager.pickGlobalVirtualGroup(vgfID, vgmgr.NewExcludeIDFilter(vgm.freezeSPPool.GetFreezeGVGsInFamily(vgfID)), excludeGVGsFilter, vgm.healthChecker))
 }
 
 // ForceRefreshMeta is used to query metadata service and refresh the virtual group manager meta.
@@ -574,6 +584,12 @@ func (vgm *virtualGroupManager) releaseSPAndGVGLoop() {
 	}
 }
 
+// KeepEmptyGVGs sets the function that reports whether a GVG is in use although it is empty on the chain. The time after
+// which an empty GVG is deleted starts anew when it is no longer in use.
+func (vgm *virtualGroupManager) KeepEmptyGVGs(inUse func(gvgID uint32) bool) {
+	vgm.emptyGVGInUse.Store(&inUse)
+}
+
 func (vgm *virtualGroupManager) monitorGVGUsage(gvg *virtualgrouptypes.GlobalVirtualGroup, vgParams *virtualgrouptypes.Params, byChain bool) (deposited, deleted bool, err error) {
 	needDeposit := func(gvg *virtualgrouptypes.GlobalVirtualGroup, vgParams *virtualgrouptypes.Params) bool {
 		return float64(gvg.GetStoredSize()) >= MaxStorageUsageRatio*float64(util.TotalStakingStoreSizeOfGVG(gvg, vgParams.GvgStakingPerBytes))
@@ -593,6 +609,10 @@ func (vgm *virtualGroupManager) monitorGVGUsage(gvg *virtualgrouptypes.GlobalVir
 			return true
 		})
 
+		if inUse := vgm.emptyGVGInUse.Load(); inUse != nil && (*inUse)(gvg.Id) {
+			vgm.gvgGCMap.Delete(gvg.Id)
+			return
+		}
 		if !byChain {
 			gvgID := gvg.Id
 			gvg, err = vgm.chainClient.QueryGlobalVirtualGroup(context.Background(), gvgID)

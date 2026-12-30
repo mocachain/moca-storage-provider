@@ -520,7 +520,7 @@ func TestManageModular_RetriesAReplicateTaskWithoutAnswerAboutItsGVG(t *testing.
 			con.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{}, nil).AnyTimes()
 			client.EXPECT().ListGlobalVirtualGroupsBySecondarySP(gomock.Any(), uint32(2)).Return(nil, tt.list).AnyTimes()
 			vgm.EXPECT().FreezeSPAndGVGs(gomock.Any(), gomock.Any()).AnyTimes()
-			vgm.EXPECT().ReleaseAllSP(nil, nil).AnyTimes()
+			vgm.EXPECT().ReleaseAllSP().AnyTimes()
 			vgm.EXPECT().ForceRefreshMeta().Return(tt.pick).AnyTimes()
 			vgm.EXPECT().PickGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&vgmgr.GlobalVirtualGroupMeta{ID: 8}, tt.pick).AnyTimes()
 			vgm.EXPECT().GenerateGlobalVirtualGroupMeta(gomock.Any(), gomock.Any()).Return(nil, tt.pick).AnyTimes()
