@@ -109,6 +109,10 @@ func (s *SpDBImpl) GetObjectIntegrity(objectID uint64, redundancyIndex int32) (m
 		RedundancyIndex:   queryReturn.RedundancyIndex,
 		IntegrityChecksum: integrityChecksum,
 		ObjectSize:        queryReturn.ObjectSize,
+		Version:           corespdb.UnknownVersion,
+	}
+	if queryReturn.Version != nil {
+		meta.Version = *queryReturn.Version
 	}
 	meta.PieceChecksumList, err = util.StringToBytesSlice(queryReturn.PieceChecksumList)
 	if err != nil {
@@ -125,7 +129,25 @@ func MysqlErrCode(err error) int {
 	return int(mysqlErr.Number)
 }
 
-var ErrDuplicateEntryCode = 1062
+var (
+	ErrDuplicateEntryCode = 1062
+	ErrDeadlockCode       = 1213
+)
+
+// newIntegrityMetaTable returns the row of the integrity meta info
+func newIntegrityMetaTable(meta *corespdb.IntegrityMeta) *IntegrityMetaTable {
+	row := &IntegrityMetaTable{
+		ObjectID:          meta.ObjectID,
+		RedundancyIndex:   meta.RedundancyIndex,
+		PieceChecksumList: util.BytesSliceToString(meta.PieceChecksumList),
+		IntegrityChecksum: hex.EncodeToString(meta.IntegrityChecksum),
+		ObjectSize:        meta.ObjectSize,
+	}
+	if meta.Version != corespdb.UnknownVersion {
+		row.Version = &meta.Version
+	}
+	return row
+}
 
 // SetObjectIntegrity puts(overwrites) integrity hash info to db
 func (s *SpDBImpl) SetObjectIntegrity(meta *corespdb.IntegrityMeta) (err error) {
@@ -142,19 +164,10 @@ func (s *SpDBImpl) SetObjectIntegrity(meta *corespdb.IntegrityMeta) (err error) 
 			time.Since(startTime).Seconds())
 	}()
 
-	insertIntegrityMetaRecord := &IntegrityMetaTable{
-		ObjectID:          meta.ObjectID,
-		RedundancyIndex:   meta.RedundancyIndex,
-		PieceChecksumList: util.BytesSliceToString(meta.PieceChecksumList),
-		IntegrityChecksum: hex.EncodeToString(meta.IntegrityChecksum),
-		ObjectSize:        meta.ObjectSize,
-	}
+	insertIntegrityMetaRecord := newIntegrityMetaTable(meta)
 	shardTableName := GetIntegrityMetasTableName(meta.ObjectID)
-	result := s.db.Table(shardTableName).Create(insertIntegrityMetaRecord)
-	if result.Error != nil && MysqlErrCode(result.Error) == ErrDuplicateEntryCode {
-		return nil
-	}
-	if result.Error != nil || result.RowsAffected != 1 {
+	result := s.db.Table(shardTableName).Clauses(clause.OnConflict{UpdateAll: true}).Create(insertIntegrityMetaRecord)
+	if result.Error != nil {
 		err = fmt.Errorf("failed to insert integrity meta record: %s", result.Error)
 		return err
 	}
@@ -476,8 +489,9 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksum(objectID uint64, redundancyIdx i
 	return pieceChecksumList, nil
 }
 
-// GetAllReplicatePieceChecksumOptimized gets all replicate piece checksums for a given objectID and redundancyIdx.
-func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {
+// GetAllReplicatePieceChecksumOptimized gets all replicate piece checksums for a given objectID, redundancyIdx and
+// version, in segment order.
+func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error) {
 	var (
 		err            error
 		queryReturns   []PieceHashTable
@@ -497,7 +511,8 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redund
 	}()
 
 	if err = s.db.Model(&PieceHashTable{}).
-		Where("object_id = ? and redundancy_index = ?", objectID, redundancyIdx).
+		Where("object_id = ? and redundancy_index = ? and version = ?", objectID, redundancyIdx, version).
+		Order("segment_index").
 		Limit(int(pieceCount)).
 		Find(&queryReturns).Error; err != nil {
 		return nil, err

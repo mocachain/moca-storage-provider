@@ -130,30 +130,28 @@ func TestSpDBImpl_SetObjectIntegritySuccess(t *testing.T) {
 	}
 	s, mock := setupDB(t)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)").
+	mock.ExpectExec(mockInsertIntegrity).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	err := s.SetObjectIntegrity(meta)
 	assert.Nil(t, err)
 }
 
-func TestSpDBImpl_SetObjectIntegrityFailure1(t *testing.T) {
-	t.Log("Failure case description: duplicate entry code")
+func TestSpDBImpl_SetObjectIntegrityReplaces(t *testing.T) {
 	meta := &corespdb.IntegrityMeta{
 		ObjectID:          10,
 		RedundancyIndex:   2,
-		IntegrityChecksum: []byte("mockIntegrityChecksum"),
-		PieceChecksumList: [][]byte{[]byte("mockPieceChecksumList")},
+		IntegrityChecksum: []byte("b"),
+		PieceChecksumList: [][]byte{[]byte("a")},
 		ObjectSize:        1,
 	}
 	s, mock := setupDB(t)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)").
-		WillReturnError(&mysql.MySQLError{Number: uint16(ErrDuplicateEntryCode), Message: "duplicate entry code"})
-	mock.ExpectRollback()
+	// MySQL reports two affected rows when the insert replaces a row.
+	mock.ExpectExec(mockInsertIntegrity).WithArgs(10, 2, "62", "61", 1, 0).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectCommit()
-	err := s.SetObjectIntegrity(meta)
-	assert.Nil(t, err)
+	assert.NoError(t, s.SetObjectIntegrity(meta))
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestSpDBImpl_SetObjectIntegrityFailure2(t *testing.T) {
@@ -167,7 +165,7 @@ func TestSpDBImpl_SetObjectIntegrityFailure2(t *testing.T) {
 	}
 	s, mock := setupDB(t)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)").
+	mock.ExpectExec(mockInsertIntegrity).
 		WillReturnError(mockDBInternalError)
 	mock.ExpectRollback()
 	mock.ExpectCommit()
@@ -291,7 +289,7 @@ func TestSpDBImpl_UpdatePieceChecksumSuccess2(t *testing.T) {
 	mock.ExpectQuery("SELECT * FROM `integrity_meta_00` WHERE object_id = ? and redundancy_index = ? ORDER BY `integrity_meta_00`.`object_id` LIMIT 1").
 		WillReturnError(gorm.ErrRecordNotFound)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)").
+	mock.ExpectExec(mockInsertIntegrity).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	err := s.UpdatePieceChecksum(objectID, redundancyIndex, checksum, 1)
@@ -309,7 +307,7 @@ func TestSpDBImpl_UpdatePieceChecksumFailure1(t *testing.T) {
 	mock.ExpectQuery("SELECT * FROM `integrity_meta_00` WHERE object_id = ? and redundancy_index = ? ORDER BY `integrity_meta_00`.`object_id` LIMIT 1").
 		WillReturnError(gorm.ErrRecordNotFound)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `integrity_meta_00` (`object_id`,`redundancy_index`,`integrity_checksum`,`piece_checksum_list`,`object_size`) VALUES (?,?,?,?,?)").
+	mock.ExpectExec(mockInsertIntegrity).
 		WillReturnError(mockDBInternalError)
 	mock.ExpectRollback()
 	mock.ExpectCommit()
@@ -521,12 +519,12 @@ func TestSpDBImpl_GetAllReplicatePieceChecksumOptimizedSuccess(t *testing.T) {
 		pieceChecksum = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
 	)
 	s, mock := setupDB(t)
-	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? LIMIT 1").
-		WithArgs(objectID, redundancyIdx).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? and version = ? ORDER BY segment_index LIMIT 1").
+		WithArgs(objectID, redundancyIdx, 2).WillReturnRows(sqlmock.NewRows([]string{
 		"object_id", "segment_index",
 		"redundancy_index", "piece_checksum",
 	}).AddRow(objectID, segmentIdx, redundancyIdx, pieceChecksum))
-	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount)
+	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, 2, pieceCount)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
 }
@@ -538,9 +536,9 @@ func TestSpDBImpl_GetAllReplicatePieceChecksumOptimizedFailure(t *testing.T) {
 		pieceCount    = uint32(1)
 	)
 	s, mock := setupDB(t)
-	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? LIMIT 1").
+	mock.ExpectQuery("SELECT * FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? and version = ? ORDER BY segment_index LIMIT 1").
 		WillReturnError(mockDBInternalError)
-	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount)
+	result, err := s.GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, 2, pieceCount)
 	assert.Equal(t, mockDBInternalError, err)
 	assert.Nil(t, result)
 }

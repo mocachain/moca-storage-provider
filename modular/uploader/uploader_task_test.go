@@ -199,7 +199,7 @@ func TestUploadModular_HandleUploadObjectTaskSuccess1(t *testing.T) {
 
 	m3 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m3)
-	m3.EXPECT().SetObjectIntegrity(gomock.Any()).Return(nil).AnyTimes()
+	m3.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	m3.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil).AnyTimes()
 
 	m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -240,7 +240,7 @@ func TestUploadModular_HandleUploadObjectForUpdateTaskSuccess1(t *testing.T) {
 
 	m3 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m3)
-	m3.EXPECT().SetShadowObjectIntegrity(gomock.Any()).Return(nil).AnyTimes()
+	m3.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	m3.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil).AnyTimes()
 
 	m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -361,7 +361,7 @@ func TestUploadModular_HandleUploadObjectTaskFailure4(t *testing.T) {
 
 	m3 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m3)
-	m3.EXPECT().SetObjectIntegrity(gomock.Any()).Return(mockErr).AnyTimes()
+	m3.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
 
 	m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	u.baseApp.SetGfSpClient(m4)
@@ -479,7 +479,7 @@ func TestUploadModular_ObjectWithoutChecksums(t *testing.T) {
 			client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			u.baseApp.SetGfSpClient(client)
 			db := corespdb.NewMockSPDB(ctrl)
-			db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{}, nil).AnyTimes()
+			db.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{}, nil).AnyTimes()
 			u.baseApp.SetGfSpDB(db)
 
 			require.ErrorIs(t, handle(u), ErrInvalidIntegrity)
@@ -710,7 +710,7 @@ func TestUploadModular_validateResumableUploadOffset(t *testing.T) {
 			db := corespdb.NewMockSPDB(ctrl)
 			u.baseApp.SetGfSpDB(db)
 
-			db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).
+			db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).
 				Return(&corespdb.IntegrityMeta{ObjectSize: tt.persistedSize}, tt.queryErr).AnyTimes()
 
 			task := &gfsptask.GfSpResumableUploadObjectTask{
@@ -733,8 +733,8 @@ func TestUploadModular_validateResumableUploadOffsetUsesShadowProgressForUpdate(
 	ctrl := gomock.NewController(t)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetShadowObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).
-		Return(&corespdb.ShadowIntegrityMeta{ObjectSize: 16}, nil)
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).
+		Return(&corespdb.IntegrityMeta{ObjectSize: 16}, nil)
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		ObjectInfo: &storagetypes.ObjectInfo{
@@ -767,7 +767,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskSuccess(t *testing.T) {
 
 	m3 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m3)
-	m3.EXPECT().SetObjectIntegrity(gomock.Any()).Return(nil).AnyTimes()
+	m3.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	u.baseApp.SetGfSpClient(m4)
@@ -802,7 +802,7 @@ func TestUploadModular_HandleResumableUploadObjectForUpdateTaskSuccess(t *testin
 
 	m3 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m3)
-	m3.EXPECT().SetShadowObjectIntegrity(gomock.Any()).Return(nil).AnyTimes()
+	m3.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
 	u.baseApp.SetGfSpClient(m4)
@@ -825,7 +825,7 @@ func TestUploadModular_HandleResumableUploadObjectForUpdateTaskSuccess(t *testin
 // declared payload size: the handler must reject synchronously (matching how
 // HandleUploadObjectTask's identical check already behaves), not fall through
 // to mark the upload done while a separate goroutine asks the chain to reject
-// the object. No SetObjectIntegrity/UpdateUploadProgress expectation is
+// the object. No SetPendingIntegrity/UpdateUploadProgress expectation is
 // registered below, so gomock fails loudly if the handler still reaches them.
 func TestUploadModular_HandleResumableUploadObjectTaskRejectsPayloadSizeMismatch(t *testing.T) {
 	for _, isAgent := range []bool{true, false} {
@@ -848,7 +848,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskRejectsPayloadSizeMismatch
 			m3 := corespdb.NewMockSPDB(ctrl)
 			u.baseApp.SetGfSpDB(m3)
 			// the stored pieces only total 5 bytes, but the object claims a 100-byte payload
-			m3.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+			m3.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 				ObjectSize: 5,
 			}, nil).Times(2)
 
@@ -962,7 +962,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure3(t *testing.T) {
 
 	m5 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m5)
-	m5.EXPECT().UpdatePieceChecksum(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
+	m5.EXPECT().AppendPendingPieceChecksum(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},
@@ -997,7 +997,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure4(t *testing.T) {
 
 	m4 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m4)
-	m4.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil, mockErr).AnyTimes()
+	m4.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil, mockErr).AnyTimes()
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},
@@ -1033,7 +1033,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure5(t *testing.T) {
 
 	m4 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m4)
-	m4.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	m4.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{[]byte("test")},
 	}, nil).AnyTimes()
 
@@ -1072,10 +1072,10 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure6(t *testing.T) {
 
 	m4 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m4)
-	m4.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	m4.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{[]byte("test")},
 	}, nil).AnyTimes()
-	m4.EXPECT().UpdateIntegrityChecksum(gomock.Any()).Return(mockErr).AnyTimes()
+	m4.EXPECT().SetPendingIntegrityChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},
@@ -1187,7 +1187,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskFailure9(t *testing.T) {
 
 	m5 := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(m5)
-	m5.EXPECT().UpdatePieceChecksum(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
+	m5.EXPECT().AppendPendingPieceChecksum(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(mockErr).AnyTimes()
 
 	task := &gfsptask.GfSpResumableUploadObjectTask{
 		Task: &gfsptask.GfSpTask{TaskPriority: 1},
@@ -1307,23 +1307,13 @@ func TestResumableUploadDiscardsPartialSegmentAndCanResume(t *testing.T) {
 				db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(mockErr),
 				db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil),
 			)
-			if updating {
-				db.EXPECT().GetShadowObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound)
-				db.EXPECT().UpdateShadowPieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("abcdefgh")), int64(0), uint64(8)).Return(nil)
-				db.EXPECT().UpdateShadowPieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), int64(0), uint64(8)).Return(nil)
-				db.EXPECT().GetShadowObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.ShadowIntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).Times(2)
-				db.EXPECT().UpdateShadowPieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("qrs")), int64(0), uint64(3)).Return(nil)
-				db.EXPECT().GetShadowObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.ShadowIntegrityMeta{ObjectSize: 19, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh")), hash.GenerateChecksum([]byte("ijklmnop")), hash.GenerateChecksum([]byte("qrs"))}}, nil).Times(3)
-				db.EXPECT().UpdateShadowIntegrityChecksum(gomock.Any()).Return(nil).Times(2)
-			} else {
-				db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound)
-				db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("abcdefgh")), uint64(8)).Return(nil)
-				db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
-				db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).Times(2)
-				db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("qrs")), uint64(3)).Return(nil)
-				db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 19, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh")), hash.GenerateChecksum([]byte("ijklmnop")), hash.GenerateChecksum([]byte("qrs"))}}, nil).Times(3)
-				db.EXPECT().UpdateIntegrityChecksum(gomock.Any()).Return(nil).Times(2)
-			}
+			db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound)
+			db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("abcdefgh")), uint64(8)).Return(nil)
+			db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
+			db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).Times(2)
+			db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("qrs")), uint64(3)).Return(nil)
+			db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 19, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh")), hash.GenerateChecksum([]byte("ijklmnop")), hash.GenerateChecksum([]byte("qrs"))}}, nil).Times(3)
+			db.EXPECT().SetPendingIntegrityChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			task := &gfsptask.GfSpResumableUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 19, IsUpdating: updating}, StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}}
 			require.ErrorIs(t, u.HandleResumableUploadObjectTask(context.Background(), task, strings.NewReader("abcdefghijk")), ErrClosedStream)
 			<-reported
@@ -1380,17 +1370,9 @@ func TestResumableUploadRetriesPersistedFinalRequest(t *testing.T) {
 				}
 				db := corespdb.NewMockSPDB(ctrl)
 				u.baseApp.SetGfSpDB(db)
-				if updating {
-					db.EXPECT().GetShadowObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.ShadowIntegrityMeta{ObjectSize: uint64(len(tc.payload)), PieceChecksumList: checksums}, nil).AnyTimes()
-				} else {
-					db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: uint64(len(tc.payload)), PieceChecksumList: checksums}, nil).AnyTimes()
-				}
+				db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: uint64(len(tc.payload)), PieceChecksumList: checksums}, nil).AnyTimes()
 				if tc.wantErr == nil {
-					if updating {
-						db.EXPECT().UpdateShadowIntegrityChecksum(gomock.Any()).Return(nil)
-					} else {
-						db.EXPECT().UpdateIntegrityChecksum(gomock.Any()).Return(nil)
-					}
+					db.EXPECT().SetPendingIntegrityChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 					db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil)
 				}
 				task := &gfsptask.GfSpResumableUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: uint64(len(tc.payload)), IsUpdating: updating, Checksums: [][]byte{hash.GenerateIntegrityHash(checksums)}}, StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}, Offset: tc.offset, Completed: true}
@@ -1468,8 +1450,8 @@ func TestResumableUploadRejectsOverlappingRequests(t *testing.T) {
 	pieces.EXPECT().PutPiece(gomock.Any(), "segment0", []byte("abcdefgh")).Return(nil)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
-	db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("abcdefgh")), uint64(8)).Return(nil)
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("abcdefgh")), uint64(8)).Return(nil)
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1524,8 +1506,8 @@ func TestPreResumableUploadReservesObjectBeforeNotifyingManager(t *testing.T) {
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
 	// Segment 0 is already persisted, so offset 8 continues and offset 0 is a replay: both valid.
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
-	db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
+	db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1571,7 +1553,7 @@ func TestResumableUploadReservationExpires(t *testing.T) {
 	}).Times(1)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
 	task := &gfsptask.GfSpResumableUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo, StorageParams: params}
@@ -1621,8 +1603,8 @@ func TestPreResumableUploadKeepsObjectWhileRegistering(t *testing.T) {
 	pieces.EXPECT().PutPiece(gomock.Any(), "segment1", []byte("ijklmnop")).Return(nil)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
-	db.EXPECT().UpdatePieceChecksum(uint64(1), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
+	db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), int32(-1), hash.GenerateChecksum([]byte("ijklmnop")), uint64(8)).Return(nil)
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1678,7 +1660,7 @@ func TestPreResumableUploadRetiresAbandonedRegistration(t *testing.T) {
 	}).Times(1)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(&corespdb.IntegrityMeta{ObjectSize: 8, PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("abcdefgh"))}}, nil).AnyTimes()
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1733,7 +1715,7 @@ func TestPreResumableUploadRetriesAbandonedRegistrationAtSameOffset(t *testing.T
 	client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).DoAndReturn(manager.report).AnyTimes()
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1768,7 +1750,7 @@ func TestPreResumableUploadKeepsAbandonedRegistrationWhenDropFails(t *testing.T)
 	client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).DoAndReturn(manager.report).AnyTimes()
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
@@ -1807,7 +1789,7 @@ func TestHandleResumableUploadReleasesObjectWhenQueueIsFull(t *testing.T) {
 	}).Times(1)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
 	task := &gfsptask.GfSpResumableUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo, StorageParams: params, Completed: true}
@@ -1854,7 +1836,7 @@ func TestPreResumableUploadBoundsManagerRegistration(t *testing.T) {
 	}).Times(4)
 	db := corespdb.NewMockSPDB(ctrl)
 	u.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(-1)).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_CREATED, PayloadSize: 16}
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
 	task := &gfsptask.GfSpResumableUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo, StorageParams: params, Completed: true}

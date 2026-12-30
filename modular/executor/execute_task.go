@@ -262,7 +262,11 @@ func (e *ExecuteModular) HandleReceivePieceTask(ctx context.Context, task coreta
 		log.CtxErrorw(ctx, "failed to confirm receive task, secondary sp mismatch", "expect",
 			gvg.GetSecondarySpIds()[int(task.GetRedundancyIdx())], "current", e.baseApp.OperatorAddress())
 		task.SetError(ErrSecondaryMismatch)
-		err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetRedundancyIdx())
+		if task.GetObjectInfo().GetIsUpdating() {
+			err = e.baseApp.GfSpDB().DropPendingIntegrity(task.GetObjectInfo(), task.GetRedundancyIdx())
+		} else {
+			err = e.baseApp.GfSpDB().DeleteObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetRedundancyIdx())
+		}
 		if err != nil {
 			log.CtxError(ctx, "failed to delete integrity")
 		}
@@ -607,7 +611,7 @@ func (e *ExecuteModular) getECPieceBySegment(ctx context.Context, redundancyIdx 
 }
 
 func (e *ExecuteModular) checkRecoveryChecksum(ctx context.Context, task coretask.RecoveryPieceTask, recoveryChecksum []byte) error {
-	integrityMeta, err := e.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx())
+	integrityMeta, err := e.baseApp.GfSpDB().GetSealedIntegrity(task.GetObjectInfo(), task.GetEcIdx())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get object integrity hash in db when recovery", "objectName:",
 			task.GetObjectInfo().ObjectName, "error", err)
@@ -729,7 +733,7 @@ func (e *ExecuteModular) setPieceMetadata(ctx context.Context, task coretask.Rec
 	segmentCount := e.baseApp.PieceOp().SegmentPieceCount(task.GetObjectInfo().GetPayloadSize(),
 		task.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 
-	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(), segmentCount)
+	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(), version, segmentCount)
 	if err != nil {
 		log.CtxInfow(ctx, "failed to get recover piece checksum", "object_id", objectID,
 			"segment_index", segmentIdx, "error", err)
@@ -765,8 +769,9 @@ func (e *ExecuteModular) setPieceMetadata(ctx context.Context, task coretask.Rec
 			RedundancyIndex:   task.GetEcIdx(),
 			IntegrityChecksum: integrityChecksum,
 			PieceChecksumList: pieceChecksums,
+			Version:           version,
 		}
-		if err = e.baseApp.GfSpDB().SetObjectIntegrity(integrityMeta); err != nil {
+		if err = e.baseApp.GfSpDB().SetSealedIntegrity(integrityMeta); err != nil {
 			log.CtxErrorw(ctx, "failed to set object integrity", "object_id", objectID,
 				"segment_index", segmentIdx, "error", err)
 			return err

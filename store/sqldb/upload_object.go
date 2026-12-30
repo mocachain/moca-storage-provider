@@ -3,17 +3,34 @@ package sqldb
 import (
 	"fmt"
 
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"gorm.io/gorm"
 
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	"github.com/mocachain/moca-storage-provider/util"
 )
 
-func (s *SpDBImpl) InsertUploadProgress(objectID uint64, isAgentUpload bool) error {
+// InsertUploadProgress inserts the upload progress of the object. A progress that is not of the update that the
+// object info is of belongs to an earlier upload: it is deleted first, with the pending integrity of the primary SP.
+func (s *SpDBImpl) InsertUploadProgress(object *storagetypes.ObjectInfo, isAgentUpload bool) error {
+	objectID := object.Id.Uint64()
+	var sameUpdate int64
+	err := s.db.Model(&UploadObjectProgressTable{}).
+		Where("object_id = ? and object_updated_at = ?", objectID, object.GetUpdatedAt()).Count(&sameUpdate).Error
+	if err == nil && sameUpdate == 0 {
+		if err = s.DeleteUploadProgress(objectID); err == nil {
+			err = s.DropPendingIntegrity(object, piecestore.PrimarySPRedundancyIndex)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to delete the upload record of an earlier upload: %s", err)
+	}
 	taskState := storetypes.TaskState_TASK_STATE_INIT_UNSPECIFIED
 	if result := s.db.Create(&UploadObjectProgressTable{
 		ObjectID:              objectID,
+		ObjectUpdatedAt:       object.GetUpdatedAt(),
 		TaskState:             int32(taskState),
 		IsAgentUpload:         isAgentUpload,
 		TaskStateDescription:  taskState.String(),

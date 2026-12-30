@@ -47,13 +47,18 @@ type GCPieceMeta struct {
 	Version         int64 // the version is used to locate the correct piece in Piece Store.  Default is 0.
 }
 
-// IntegrityMeta defines the payload integrity hash and piece checksum with objectID.
+// UnknownVersion is the version of an integrity meta that the SP stored without one.
+const UnknownVersion = int64(-1)
+
+// IntegrityMeta defines the payload integrity hash and piece checksum with objectID, and the version of the object that
+// they are of.
 type IntegrityMeta struct {
 	ObjectID          uint64
 	RedundancyIndex   int32
 	IntegrityChecksum []byte
 	PieceChecksumList [][]byte
 	ObjectSize        uint64
+	Version           int64
 }
 
 // ShadowIntegrityMeta defines the payload integrity hash and piece checksum with objectID. It is used for storing user's
@@ -66,6 +71,17 @@ type ShadowIntegrityMeta struct {
 	PieceChecksumList [][]byte
 	Version           int64
 	ObjectSize        uint64
+}
+
+// OldVersion defines a version of an object that a sealed update replaced, and whose pieces the SP still stores for
+// the redundancy index.
+type OldVersion struct {
+	ID              uint64
+	ObjectID        uint64
+	RedundancyIndex int32
+	Version         int64
+	PieceCount      uint32
+	ReplacedAt      int64
 }
 
 // ReadRecord defines a read request record, will decrease the bucket read quota.

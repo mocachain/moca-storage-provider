@@ -214,7 +214,27 @@ func TestDeletePieceGetFailure(t *testing.T) {
 		func(ctx context.Context, key string, offset, limit int64) (closer io.ReadCloser, err error) {
 			return nil, errors.New("failed to get")
 		}).AnyTimes()
+	p.EXPECT().Delete(gomock.Any(), "mock").Return(errors.New("failed to delete"))
 	client.ps = p
 	err = client.DeletePiece(context.Background(), "mock")
-	assert.Equal(t, errors.New("failed to get"), err)
+	assert.Equal(t, errors.New("failed to delete"), err)
+}
+
+// A piece that is not in the piece store counts as deleted, whatever the store answers to a read of it.
+func TestDeletePieceThatIsNotThere(t *testing.T) {
+	for _, store := range []storage.ObjectStorageConfig{
+		{Storage: storage.MemoryStore, BucketURL: "mock", IAMType: storage.AKSKIAMType},
+		{Storage: storage.DiskFileStore, BucketURL: t.TempDir(), IAMType: storage.AKSKIAMType},
+	} {
+		t.Run(store.Storage, func(t *testing.T) {
+			client, err := NewStoreClient(&storage.PieceStoreConfig{Store: store})
+			assert.NoError(t, err)
+			ctx := context.Background()
+			assert.NoError(t, client.PutPiece(ctx, "s1_s0", []byte("piece")))
+			assert.NoError(t, client.DeletePiece(ctx, "s1_s0"))
+			_, err = client.GetPiece(ctx, "s1_s0", 0, -1)
+			assert.Error(t, err)
+			assert.NoError(t, client.DeletePiece(ctx, "s1_s0"))
+		})
+	}
 }

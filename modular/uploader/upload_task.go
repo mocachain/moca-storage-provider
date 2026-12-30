@@ -295,26 +295,13 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 				return ErrPayloadSize
 			}
 			startUpdateSignature := time.Now()
-			if uploadObjectTask.GetObjectInfo().GetIsUpdating() {
-				integrityMeta := &corespdb.ShadowIntegrityMeta{
-					ObjectID:          uploadObjectTask.GetObjectInfo().Id.Uint64(),
-					RedundancyIndex:   piecestore.PrimarySPRedundancyIndex,
-					PieceChecksumList: checksums,
-					IntegrityChecksum: integrity,
-					Version:           uploadObjectTask.GetObjectInfo().GetVersion(),
-					ObjectSize:        uint64(readSize),
-				}
-				err = u.baseApp.GfSpDB().SetShadowObjectIntegrity(integrityMeta)
-			} else {
-				integrityMeta := &corespdb.IntegrityMeta{
-					ObjectID:          uploadObjectTask.GetObjectInfo().Id.Uint64(),
-					RedundancyIndex:   piecestore.PrimarySPRedundancyIndex,
-					PieceChecksumList: checksums,
-					IntegrityChecksum: integrity,
-					ObjectSize:        uint64(readSize),
-				}
-				err = u.baseApp.GfSpDB().SetObjectIntegrity(integrityMeta)
-			}
+			err = u.baseApp.GfSpDB().SetPendingIntegrity(uploadObjectTask.GetObjectInfo(), &corespdb.IntegrityMeta{
+				ObjectID:          uploadObjectTask.GetObjectInfo().Id.Uint64(),
+				RedundancyIndex:   piecestore.PrimarySPRedundancyIndex,
+				PieceChecksumList: checksums,
+				IntegrityChecksum: integrity,
+				ObjectSize:        uint64(readSize),
+			})
 			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_set_integrity_cost").Observe(time.Since(startUpdateSignature).Seconds())
 			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_set_integrity_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 			if err != nil {
@@ -469,7 +456,6 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
 	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(task.GetObjectInfo().GetPayloadSize(), task.GetStorageParams().GetMaxSegmentSize())
 	offset := task.GetResumeOffset()
-	isUpdate := task.GetObjectInfo().GetIsUpdating()
 	segIdx := uint32(int64(offset) / segmentSize)
 	data := make([]byte, segmentSize)
 
@@ -477,7 +463,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 	var persistedChecksums [][]byte
 	var persistedSize uint64
 	if task.GetObjectInfo().GetPayloadSize() > 0 {
-		persistedChecksums, persistedSize, err = u.getPieceCheckSumListAndPieceSize(task, isUpdate)
+		persistedChecksums, persistedSize, err = u.getPieceCheckSumListAndPieceSize(task)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			err = nil
 		} else if err != nil {
@@ -528,7 +514,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 					return ErrPieceStoreWithDetail(fmt.Sprintf("failed to put segment piece to piece store, piece_key: %s, error: %s",
 						pieceKey, err.Error()))
 				}
-				err = u.updatePieceCheckSum(task, data, isUpdate, uint64(readN))
+				err = u.baseApp.GfSpDB().AppendPendingPieceChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), uint64(readN))
 				if err != nil {
 					log.CtxErrorw(ctx, "failed to append integrity checksum to db", "error", err)
 					return ErrGfSpDBWithDetail("failed to append integrity checksum to db, error: " + err.Error())
@@ -536,7 +522,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			}
 			if task.GetCompleted() {
 				var pieceChecksumList [][]byte
-				pieceChecksumList, pieceSize, err = u.getPieceCheckSumListAndPieceSize(task, isUpdate)
+				pieceChecksumList, pieceSize, err = u.getPieceCheckSumListAndPieceSize(task)
 				if err != nil {
 					log.CtxErrorw(ctx, "failed to get object integrity hash", "error", err)
 					return err
@@ -555,7 +541,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 					err = ErrInvalidIntegrity
 					return ErrInvalidIntegrity
 				}
-				err = u.updateIntegrityChecksum(task.GetObjectInfo().Id.Uint64(), integrityHash, isUpdate)
+				err = u.baseApp.GfSpDB().SetPendingIntegrityChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, integrityHash)
 				if err != nil {
 					log.CtxErrorw(ctx, "failed to write integrity hash to db", "error", err)
 					return ErrGfSpDBWithDetail("failed to write integrity hash to db, error: " + err.Error())
@@ -583,7 +569,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			log.CtxErrorw(ctx, "failed to put segment piece to piece store", "error", err)
 			return ErrPieceStoreWithDetail("failed to put segment piece to piece store, error: " + err.Error())
 		}
-		err = u.updatePieceCheckSum(task, data, isUpdate, uint64(readN))
+		err = u.baseApp.GfSpDB().AppendPendingPieceChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), uint64(readN))
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to append integrity checksum to db", "error", err)
 			return ErrGfSpDBWithDetail("failed to append integrity checksum to db, error: " + err.Error())
@@ -609,23 +595,7 @@ func (u *UploadModular) validateResumableUploadOffset(task coretask.ResumableUpl
 		return ErrInvalidResumeOffset
 	}
 
-	var (
-		persistedSize uint64
-		err           error
-	)
-	if objectInfo.GetIsUpdating() {
-		var meta *corespdb.ShadowIntegrityMeta
-		meta, err = u.baseApp.GfSpDB().GetShadowObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
-		if err == nil {
-			persistedSize = meta.ObjectSize
-		}
-	} else {
-		var meta *corespdb.IntegrityMeta
-		meta, err = u.baseApp.GfSpDB().GetObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
-		if err == nil {
-			persistedSize = meta.ObjectSize
-		}
-	}
+	_, persistedSize, err := u.getPieceCheckSumListAndPieceSize(task)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if offset != 0 {
 			return ErrInvalidResumeOffset
@@ -664,49 +634,12 @@ func StreamReadAt(stream io.Reader, b []byte) (int, error) {
 	}
 }
 
-func (u *UploadModular) updatePieceCheckSum(task coretask.ResumableUploadObjectTask, data []byte, isUpdate bool, dataLength uint64) error {
-	var err error
-	if isUpdate {
-		err = u.baseApp.GfSpDB().UpdateShadowPieceChecksum(task.GetObjectInfo().Id.Uint64(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), task.GetObjectInfo().GetVersion(), dataLength)
-	} else {
-		err = u.baseApp.GfSpDB().UpdatePieceChecksum(task.GetObjectInfo().Id.Uint64(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), dataLength)
-	}
-	return err
-}
-
-func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.ResumableUploadObjectTask, isUpdate bool) ([][]byte, uint64, error) {
-	if isUpdate {
-		shadowIntegrityMeta, err := u.baseApp.GfSpDB().GetShadowObjectIntegrity(task.GetObjectInfo().Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
-		if err != nil {
-			return nil, 0, err
-		}
-		return shadowIntegrityMeta.PieceChecksumList, shadowIntegrityMeta.ObjectSize, nil
-	}
-	integrityMeta, err := u.baseApp.GfSpDB().GetObjectIntegrity(task.GetObjectInfo().Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
+func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.ResumableUploadObjectTask) ([][]byte, uint64, error) {
+	integrityMeta, err := u.baseApp.GfSpDB().GetPendingIntegrity(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		return nil, 0, err
 	}
 	return integrityMeta.PieceChecksumList, integrityMeta.ObjectSize, nil
-}
-
-func (u *UploadModular) updateIntegrityChecksum(objectID uint64, integrityHash []byte, isUpdate bool) error {
-	var err error
-	if isUpdate {
-		shadowIntegrityMeta := &corespdb.ShadowIntegrityMeta{
-			ObjectID:          objectID,
-			RedundancyIndex:   piecestore.PrimarySPRedundancyIndex,
-			IntegrityChecksum: integrityHash,
-		}
-		err = u.baseApp.GfSpDB().UpdateShadowIntegrityChecksum(shadowIntegrityMeta)
-	} else {
-		integrityMeta := &corespdb.IntegrityMeta{
-			ObjectID:          objectID,
-			RedundancyIndex:   piecestore.PrimarySPRedundancyIndex,
-			IntegrityChecksum: integrityHash,
-		}
-		err = u.baseApp.GfSpDB().UpdateIntegrityChecksum(integrityMeta)
-	}
-	return err
 }
 
 // rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload

@@ -6,6 +6,7 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
+	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
 // SPDB contains all sp db operations
@@ -34,8 +35,9 @@ type AuthNonceDB interface {
 
 // UploadObjectProgressDB interface which records upload object related progress(includes foreground and background) and state.
 type UploadObjectProgressDB interface {
-	// InsertUploadProgress inserts a new upload object progress.
-	InsertUploadProgress(objectID uint64, isAgentUpload bool) error
+	// InsertUploadProgress inserts a new upload object progress. A progress of an earlier upload of the object
+	// is deleted first, with the pending integrity of the primary SP.
+	InsertUploadProgress(object *storagetypes.ObjectInfo, isAgentUpload bool) error
 	// DeleteUploadProgress deletes the upload object progress.
 	DeleteUploadProgress(objectID uint64) error
 	// UpdateUploadProgress updates the upload object progress state.
@@ -85,10 +87,6 @@ type SignatureDB interface {
 	SetObjectIntegrity(integrity *IntegrityMeta) error
 	// DeleteObjectIntegrity deletes the integrity hash.
 	DeleteObjectIntegrity(objectID uint64, redundancyIndex int32) error
-	// UpdateIntegrityChecksum update IntegrityMetaTable's integrity checksum
-	UpdateIntegrityChecksum(integrity *IntegrityMeta) error
-	// UpdatePieceChecksum if the IntegrityMetaTable already exists, it will be appended to the existing PieceChecksumList.
-	UpdatePieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, dataLength uint64) error
 	// UpdateIntegrityMeta update both piece checksum and integrity
 	UpdateIntegrityMeta(integrity *IntegrityMeta) error
 	// ListIntegrityMetaByObjectIDRange list integrity meta in range
@@ -103,8 +101,8 @@ type SignatureDB interface {
 	GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) ([]byte, error)
 	// GetAllReplicatePieceChecksum gets all piece hashes.
 	GetAllReplicatePieceChecksum(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error)
-	// GetAllReplicatePieceChecksumOptimized gets all piece hashes.
-	GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error)
+	// GetAllReplicatePieceChecksumOptimized gets all piece hashes of the version of the object, in segment order.
+	GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error)
 	// DeleteReplicatePieceChecksum deletes piece hashes.
 	DeleteReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) (err error)
 	// DeleteAllReplicatePieceChecksum deletes all piece hashes.
@@ -122,16 +120,52 @@ type SignatureDB interface {
 	*/
 	// GetShadowObjectIntegrity gets the shadow object integrity meta info by object id and redundancy index.
 	GetShadowObjectIntegrity(objectID uint64, redundancyIndex int32) (*ShadowIntegrityMeta, error)
-	// SetShadowObjectIntegrity sets(maybe overwrite) shadow integrity hash info to db.
-	SetShadowObjectIntegrity(integrity *ShadowIntegrityMeta) error
-	// DeleteShadowObjectIntegrity deletes the shadow integrity hash.
-	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error
-	// UpdateShadowIntegrityChecksum update ShadowIntegrityMetaTable's integrity checksum
-	UpdateShadowIntegrityChecksum(integrity *ShadowIntegrityMeta) error
-	// UpdateShadowPieceChecksum if the IntegrityMetaTable already exists, it will be appended to the existing PieceChecksumList.
-	UpdateShadowPieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, version int64, dataLength uint64) error
-	// ListShadowIntegrityMeta list Shadow IntegrityMeta records with default limit
-	ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error)
+	// DeleteShadowObjectIntegrity deletes the shadow integrity hash if it is of the version.
+	DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
+	// ListShadowIntegrityMeta lists the shadow integrity metas that follow the object id and redundancy index, in
+	// that order and with the default limit.
+	ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error)
+	// PromoteShadowObjectIntegrity makes the shadow integrity meta info of the version the integrity meta info of
+	// the object, and records the version before it as an old version. Without a shadow integrity meta info of the
+	// version it does nothing. If the SP has the integrity meta info of a later version, that one stays, and the
+	// version of the shadow integrity meta info is recorded as an old version.
+	PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error
+
+	/*
+	  An old version is a version of an object that a sealed update replaced, and whose pieces the SP still stores.
+	*/
+	// ListOldVersion lists the old versions that follow the id and were replaced at the time or earlier, in the
+	// order of their ids and up to the limit.
+	ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error)
+	// GetOldVersion gets the record of an old version.
+	GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error)
+	// DeleteOldVersion deletes the record of an old version.
+	DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error
+
+	/*
+	  Pending integrity is the integrity of an upload that is not sealed yet. It is the ShadowObjectIntegrity for an
+	  object that is being updated, and the object integrity otherwise.
+	*/
+	// SetPendingIntegrity sets the integrity meta info of the upload of the object. For an update, the one of an
+	// earlier update that it replaces is recorded as an old version, and the one of a later update stays, with an
+	// error.
+	SetPendingIntegrity(object *storagetypes.ObjectInfo, integrity *IntegrityMeta) error
+	// GetPendingIntegrity gets the integrity meta info of the upload of the object by redundancy index.
+	GetPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
+	// AppendPendingPieceChecksum appends to the PieceChecksumList of the upload of the object, or creates it.
+	AppendPendingPieceChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error
+	// GetSealedIntegrity gets the integrity meta info of the sealed object: the one whose piece checksums make the
+	// integrity checksum that the object has on chain. If only the shadow integrity meta info of the sealed version
+	// does, it becomes the one of the object.
+	GetSealedIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error)
+	// SetSealedIntegrity makes the integrity meta info of the sealed version the one of the object, and records those
+	// of earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays,
+	// and the given version is recorded as an old version.
+	SetSealedIntegrity(integrity *IntegrityMeta) error
+	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
+	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error
+	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
+	SetPendingIntegrityChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error
 }
 
 // TrafficDB defines a series of traffic interfaces.

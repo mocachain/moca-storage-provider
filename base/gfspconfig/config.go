@@ -306,6 +306,8 @@ type GCConfig struct {
 	// GC stale version object
 	EnableGCStaleVersionObject bool `comment:"optional"`
 	GCStaleVersionTimeInterval int  `comment:"optional"`
+	// GCStaleVersionKeepTime defines the seconds for which the pieces of the version that an update replaced are kept.
+	GCStaleVersionKeepTime int `comment:"optional"`
 
 	// GC expired off-chain-auth keys
 	EnableGCExpiredOffChainAuthKeys       bool `comment:"optional"`

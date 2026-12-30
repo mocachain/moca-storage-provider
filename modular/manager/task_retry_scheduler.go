@@ -528,7 +528,7 @@ func (s *TaskRetryScheduler) assignShadowObjectInfo(objectInfo *storagetypes.Obj
 }
 
 func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, objectInfo *storagetypes.ObjectInfo, secondaryEndpoints []string) ([][]byte, error) {
-	integrityMeta, err := s.manager.baseApp.GfSpDB().GetObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
+	integrityMeta, err := s.manager.baseApp.GfSpDB().GetPendingIntegrity(objectInfo, piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to get object integrity",
 			"objectID", objectInfo.Id.Uint64(), "error", err)

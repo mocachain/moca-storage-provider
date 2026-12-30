@@ -12,6 +12,7 @@ type UploadObjectProgressTable struct {
 	CreateTimestampSecond int64 `gorm:"index:create_timestamp_index"`
 	UpdateTimestampSecond int64 `gorm:"index:update_timestamp_index"`
 	IsAgentUpload         bool
+	ObjectUpdatedAt       int64 `gorm:"not null;default:0"`
 }
 
 // TableName is used to set UploadObjectProgressTable Schema's table name in database.

@@ -138,7 +138,7 @@ func TestExecuteModular_HandleSealObjectTask_SendsTheChecksumsOfAllPieces(t *tes
 		return [][]byte{hash.GenerateChecksum([]byte{byte(redundancyIdx)})}
 	}
 	db := corespdb.NewMockSPDB(ctrl)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).Return(
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(
 		&corespdb.IntegrityMeta{PieceChecksumList: pieceChecksums(piecestore.PrimarySPRedundancyIndex)}, nil)
 	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), uint32(1)).DoAndReturn(
 		func(_ uint64, redundancyIdx int32, _ uint32) ([][]byte, error) {
@@ -550,6 +550,44 @@ func TestExecuteModular_HandleReceivePieceTask(t *testing.T) {
 			tt.fn().HandleReceivePieceTask(context.TODO(), tt.task)
 		})
 	}
+}
+
+func TestExecuteModular_HandleReceivePieceTask_MismatchOfAnUpdateKeepsTheSealedIntegrity(t *testing.T) {
+	e := setup(t)
+	e.spID = 1
+	ctrl := gomock.NewController(t)
+	client := gfspclient.NewMockGfSpClientAPI(ctrl)
+	client.EXPECT().GetObjectByID(gomock.Any(), uint64(1)).Return(&storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, Version: 3,
+	}, nil)
+	client.EXPECT().GetBucketByBucketName(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}}, nil)
+	client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{2, 1}}, nil)
+	e.baseApp.SetGfSpClient(client)
+	upload := &storagetypes.ObjectInfo{
+		Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 3,
+	}
+	// DeleteObjectIntegrity has no expectation: a call of it fails the test
+	db := corespdb.NewMockSPDB(ctrl)
+	db.EXPECT().DropPendingIntegrity(upload, int32(0)).Return(nil)
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	store := piecestore.NewMockPieceStore(ctrl)
+	store.EXPECT().DeletePiece(gomock.Any(), "e1_s0_p0_v3").Return(nil)
+	store.EXPECT().DeletePiece(gomock.Any(), "e1_s1_p0_v3").Return(nil)
+	e.baseApp.SetPieceStore(store)
+
+	task := &gfsptask.GfSpReceivePieceTask{
+		Task:       &gfsptask.GfSpTask{},
+		ObjectInfo: upload,
+		StorageParams: &storagetypes.Params{
+			VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16},
+			MaxPayloadSize:  1 << 20,
+		},
+	}
+	e.HandleReceivePieceTask(context.Background(), task)
+	assert.Equal(t, ErrSecondaryMismatch, task.Error())
 }
 
 func TestExecuteModular_HandleReceivePieceTask_DeletesEveryPieceOfAMismatch(t *testing.T) {
@@ -1172,7 +1210,7 @@ func TestExecuteModular_recoverByPrimarySPSuccess(t *testing.T) {
 	e.baseApp.SetConsensus(m1)
 
 	m2 := corespdb.NewMockSPDB(ctrl)
-	m2.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	m2.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{{
 			35, 13, 131, 88, 220, 142, 136, 144, 180, 197, 141, 238, 182, 41, 18, 238, 47,
 			32, 53, 122, 233, 42, 92, 200, 97, 185, 142, 104, 254, 49, 172, 181,
@@ -1227,7 +1265,7 @@ func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controll
 
 	db := corespdb.NewMockSPDB(ctrl)
 	db.EXPECT().SetReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0), gomock.Any(), gomock.Any()).Return(nil).Times(1)
-	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), segmentCount).Return(accumulated, nil).Times(1)
+	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), gomock.Any(), segmentCount).Return(accumulated, nil).Times(1)
 	e.baseApp.SetGfSpDB(db)
 
 	return db, con
@@ -1249,7 +1287,7 @@ func TestExecuteModular_recoverByPrimarySPSuccessorSkipsLocalIntegrityLookup(t *
 	ctrl := gomock.NewController(t)
 
 	// two segments expected, one accumulated: recovery proceeds without assembly
-	// and without ever calling GetObjectIntegrity (the mock rejects it)
+	// and without ever calling GetSealedIntegrity (the mock rejects it)
 	successorRecoverByPrimarySPFixture(e, ctrl, 2, [][]byte{hash.GenerateChecksum([]byte("body"))})
 
 	err := e.recoverByPrimarySP(context.TODO(), successorRecoveryTask())
@@ -1267,10 +1305,14 @@ func TestExecuteModular_recoverByPrimarySPSuccessorCompletesAgainstSealedChecksu
 		Id:        sdkmath.NewUint(1),
 		Checksums: [][]byte{[]byte("primary-root"), hash.GenerateIntegrityHash([][]byte{pieceChecksum})},
 	}, nil).Times(1)
-	db.EXPECT().SetObjectIntegrity(gomock.Any()).Return(nil).Times(1)
+	db.EXPECT().SetSealedIntegrity(&corespdb.IntegrityMeta{
+		ObjectID: 1, IntegrityChecksum: hash.GenerateIntegrityHash([][]byte{pieceChecksum}), PieceChecksumList: [][]byte{pieceChecksum}, Version: 3,
+	}).Return(nil).Times(1)
 	db.EXPECT().DeleteAllReplicatePieceChecksum(uint64(1), int32(0), uint32(1)).Return(nil).Times(1)
 
-	err := e.recoverByPrimarySP(context.TODO(), successorRecoveryTask())
+	task := successorRecoveryTask()
+	task.ObjectInfo.Version = 3
+	err := e.recoverByPrimarySP(context.TODO(), task)
 	assert.Nil(t, err)
 }
 
@@ -1374,7 +1416,7 @@ func TestExecuteModular_recoverBySecondarySPCancelsAndJoinsWorkersBeforePersisti
 	e.baseApp.SetConsensus(con)
 
 	db := corespdb.NewMockSPDB(ctrl)
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(0)).Return(&corespdb.IntegrityMeta{
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(0)).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{hash.GenerateChecksum(pieceData)},
 	}, nil).Times(1)
 	e.baseApp.SetGfSpDB(db)
@@ -1545,7 +1587,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
 				e.baseApp.SetGfSpDB(m)
 				return e
 			},
@@ -1558,7 +1600,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 					PieceChecksumList: [][]byte{[]byte("a")},
 				}, nil).Times(1)
 				e.baseApp.SetGfSpDB(m)
@@ -1573,7 +1615,7 @@ func TestExecuteModular_checkRecoveryChecksum(t *testing.T) {
 				e := setup(t)
 				ctrl := gomock.NewController(t)
 				m := corespdb.NewMockSPDB(ctrl)
-				m.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+				m.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 					PieceChecksumList: [][]byte{[]byte("test")},
 				}, nil).Times(1)
 				e.baseApp.SetGfSpDB(m)
@@ -1605,7 +1647,7 @@ func TestExecuteModular_checkRecoveryChecksum_RejectsOutOfRangeSegmentIndex(t *t
 	ctrl := gomock.NewController(t)
 	db := corespdb.NewMockSPDB(ctrl)
 	e.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetObjectIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 		PieceChecksumList: [][]byte{[]byte("test")},
 	}, nil).Times(1)
 	task := &gfsptask.GfSpRecoverPieceTask{
@@ -2009,4 +2051,23 @@ func TestExecuteModular_HandleSealObjectTask_RecordsSignatureParseFailure(t *tes
 			assert.Equal(t, ErrInvalidSecondaryBlsSignature, task.Error())
 		})
 	}
+}
+
+func TestExecuteModular_makeCheckSumsForAgentUpload_UsesTheChecksumsOfTheUpload(t *testing.T) {
+	e := setup(t)
+	ctrl := gomock.NewController(t)
+	object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 8, Version: 2, IsUpdating: true}
+	uploaded, replicated := [][]byte{hash.GenerateChecksum([]byte("new"))}, [][]byte{hash.GenerateChecksum([]byte("new piece"))}
+	db := corespdb.NewMockSPDB(ctrl)
+	e.baseApp.SetGfSpDB(db)
+	db.EXPECT().GetPendingIntegrity(object, int32(piecestore.PrimarySPRedundancyIndex)).Return(&corespdb.IntegrityMeta{PieceChecksumList: uploaded}, nil)
+	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), int32(0), uint32(1)).Return(replicated, nil)
+	pieceOp := piecestore.NewMockPieceOp(ctrl)
+	e.baseApp.SetPieceOp(pieceOp)
+	pieceOp.EXPECT().SegmentPieceCount(uint64(8), uint64(16)).Return(uint32(1))
+
+	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}
+	checksums, err := e.makeCheckSumsForAgentUpload(context.Background(), object, 1, params)
+	assert.NoError(t, err)
+	assert.Equal(t, [][]byte{hash.GenerateIntegrityHash(uploaded), hash.GenerateIntegrityHash(replicated)}, checksums)
 }

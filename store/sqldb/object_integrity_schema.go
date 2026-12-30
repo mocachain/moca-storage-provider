@@ -31,6 +31,8 @@ type IntegrityMetaTable struct {
 	IntegrityChecksum string
 	PieceChecksumList string
 	ObjectSize        uint64
+	// Version is null if the row does not tell the version
+	Version *int64
 }
 
 // TableName is used to set IntegrityMetaTable schema's table name in database

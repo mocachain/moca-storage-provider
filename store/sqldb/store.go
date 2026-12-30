@@ -188,6 +188,10 @@ func InitDB(config *config.SQLDBConfig) (*gorm.DB, error) {
 		log.Errorw("failed to create shadow integrity meta table", "error", err)
 		return nil, err
 	}
+	if err = db.AutoMigrate(&OldVersionTable{}); err != nil && !isAlreadyExists(err) {
+		log.Errorw("failed to create old version table", "error", err)
+		return nil, err
+	}
 	// all-in-one deployments get the signer EVM tables too; a standalone
 	// signer never runs InitDB and expects 'signer-evm migrate' instead
 	if err = MigrateSignerEvmTables(db); err != nil {

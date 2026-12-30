@@ -12,6 +12,8 @@ const (
 	IntegrityMetaTableName = "integrity_meta"
 
 	ShadowIntegrityMetaTableName = "shadow_integrity_meta"
+	// OldVersionTableName defines the old version table name.
+	OldVersionTableName = "old_version"
 	// SpInfoTableName defines the SP info table name.
 	SpInfoTableName = "sp_info"
 	// StorageParamsTableName defines the storage params info table name.

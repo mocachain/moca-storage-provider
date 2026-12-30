@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
 )
 
@@ -490,4 +492,97 @@ func TestManageModular_RejectUnSealObject(t *testing.T) {
 	})
 
 	assert.Equal(t, nil, err)
+}
+
+// The gc of stale versions lists a few shadow integrity metas at a time. Those that stay in the table do not keep it
+// from the ones after them: each call goes on after the last one of the call before, and starts again after the end.
+func TestManageModular_gcObjectStaleVersionPieceGoesThroughAll(t *testing.T) {
+	manage := setup(t)
+	manage.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 100)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manage.baseApp.SetGfSpDB(db)
+	metas := func(objectIDs ...uint64) []*spdb.ShadowIntegrityMeta {
+		var list []*spdb.ShadowIntegrityMeta
+		for _, objectID := range objectIDs {
+			list = append(list, &spdb.ShadowIntegrityMeta{ObjectID: objectID, RedundancyIndex: 2, Version: 1})
+		}
+		return list
+	}
+	gomock.InOrder(
+		db.EXPECT().ListShadowIntegrityMeta(uint64(0), int32(0)).Return(metas(1, 2, 3, 4, 5), nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(5), int32(2)).Return(metas(9), nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(9), int32(2)).Return(nil, nil),
+		db.EXPECT().ListShadowIntegrityMeta(uint64(0), int32(0)).Return(nil, nil),
+	)
+
+	var pushed []uint64
+	for i := 0; i < 4; i++ {
+		manage.gcObjectStaleVersionPiece(context.Background())
+		pushed = append(pushed, uint64(manage.gcStaleVersionObjectQueue.Len()))
+	}
+
+	assert.Equal(t, []uint64{5, 6, 6, 6}, pushed)
+}
+
+// The manager pushes the gc stale version object tasks of the old versions whose keep time is over, as many as the
+// queue has room for. Each call goes on after the last old version of the call before, and starts again after the
+// end.
+func TestManageModular_gcOldVersionPiece(t *testing.T) {
+	manage := setup(t)
+	manage.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 3)
+	manage.gcStaleVersionKeepTime = 3600
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manage.baseApp.SetGfSpDB(db)
+	keepTimeAgo := gomock.Cond(func(replacedAt int64) bool {
+		ago := time.Now().Unix() - replacedAt
+		return ago >= 3600 && ago <= 3610
+	})
+	gomock.InOrder(
+		db.EXPECT().ListOldVersion(uint64(0), keepTimeAgo, 3).Return([]*spdb.OldVersion{
+			{ID: 4, ObjectID: 1, RedundancyIndex: -1, Version: 0, PieceCount: 2},
+			{ID: 6, ObjectID: 1, RedundancyIndex: 2, Version: 1, PieceCount: 3},
+		}, nil),
+		db.EXPECT().ListOldVersion(uint64(6), keepTimeAgo, 1).Return(nil, nil),
+		db.EXPECT().ListOldVersion(uint64(0), keepTimeAgo, 1).Return([]*spdb.OldVersion{
+			{ID: 9, ObjectID: 5, RedundancyIndex: -1, Version: 7, PieceCount: 1},
+		}, nil),
+	)
+
+	// the last call finds the queue full and lists nothing
+	for i := 0; i < 4; i++ {
+		manage.gcOldVersionPiece(context.Background())
+	}
+
+	var pushed []string
+	manage.gcStaleVersionObjectQueue.ScanTask(func(queued task.Task) {
+		gcTask := queued.(task.GCStaleVersionObjectTask)
+		pushed = append(pushed, fmt.Sprintf("object %d index %d version %d pieces %d", gcTask.GetObjectId(),
+			gcTask.GetRedundancyIndex(), gcTask.GetVersion(), len(gcTask.GetPieceChecksumList())))
+	})
+	assert.ElementsMatch(t, []string{
+		"object 1 index -1 version 0 pieces 2",
+		"object 1 index 2 version 1 pieces 3",
+		"object 5 index -1 version 7 pieces 1",
+	}, pushed)
+}
+
+// The old versions are deleted whether the gc of stale versions is enabled or not. Only the list of the shadow
+// integrity metas depends on it.
+func TestManageModular_EventLoopListsOldVersionsWithGCStaleVersionDisabled(t *testing.T) {
+	manage := setup(t)
+	manage.gcStaleVersionObjectEnabled = false
+	manage.gcStaleVersionObjectTimeInterval = 1
+	manage.gcStaleVersionObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 3)
+	ctrl := gomock.NewController(t)
+	chain := consensus.NewMockConsensus(ctrl)
+	manage.baseApp.SetConsensus(chain)
+	chain.EXPECT().ListSPs(gomock.Any()).Return(nil, mockErr).AnyTimes()
+	chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	db := spdb.NewMockSPDB(ctrl)
+	manage.baseApp.SetGfSpDB(db)
+	db.EXPECT().ListOldVersion(uint64(0), gomock.Any(), 3).Return(nil, nil).MinTimes(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	manage.eventLoop(ctx)
 }

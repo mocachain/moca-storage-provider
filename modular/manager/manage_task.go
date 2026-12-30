@@ -96,7 +96,7 @@ func (m *ManageModular) HandleCreateUploadObjectTask(ctx context.Context, task t
 		log.CtxErrorw(ctx, "failed to push upload object task to queue", "task_info", task.Info(), "error", err)
 		return err
 	}
-	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo().Id.Uint64(), task.GetIsAgentUpload()); err != nil {
+	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo(), task.GetIsAgentUpload()); err != nil {
 		if strings.Contains(err.Error(), "Duplicate entry") {
 			log.Infow("insert upload progress with duplicate entry", "task_info", task.Info())
 			return nil
@@ -213,7 +213,7 @@ func (m *ManageModular) HandleCreateResumableUploadObjectTask(ctx context.Contex
 		log.CtxErrorw(ctx, "resumable upload object task registered after the caller gave up", "task_info", task.Info(), "error", err)
 		return err
 	}
-	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo().Id.Uint64(), task.GetIsAgentUpload()); err != nil {
+	if err := m.baseApp.GfSpDB().InsertUploadProgress(task.GetObjectInfo(), task.GetIsAgentUpload()); err != nil {
 		if strings.Contains(err.Error(), "Duplicate entry") {
 			return nil
 		} else {
@@ -344,24 +344,7 @@ func (m *ManageModular) HandleReplicatePieceTask(ctx context.Context, task task.
 				_ = m.baseApp.GfSpDB().DeleteReplicatePieceChecksumsByObjectID(task.GetObjectInfo().Id.Uint64())
 			}
 
-			if task.GetObjectInfo().GetIsUpdating() {
-				shadowIntegrityMeta, err := m.baseApp.GfSpDB().GetShadowObjectIntegrity(task.GetObjectInfo().Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
-				if err != nil {
-					log.Debugw("get object integrity meta", "task_info", task.Info(), "error", err)
-					return
-				}
-				gcStaleVersionObjectTask := &gfsptask.GfSpGCStaleVersionObjectTask{}
-				gcStaleVersionObjectTask.InitGCStaleVersionObjectTask(m.baseApp.TaskPriority(gcStaleVersionObjectTask),
-					shadowIntegrityMeta.ObjectID,
-					shadowIntegrityMeta.RedundancyIndex,
-					shadowIntegrityMeta.IntegrityChecksum,
-					shadowIntegrityMeta.PieceChecksumList,
-					shadowIntegrityMeta.Version,
-					shadowIntegrityMeta.ObjectSize,
-					m.baseApp.TaskTimeout(gcStaleVersionObjectTask, 0))
-				err = m.gcStaleVersionObjectQueue.Push(gcStaleVersionObjectTask)
-				log.CtxDebugw(ctx, "push gc stale version object task to queue", "task_info", task.Info(), "error", err)
-			}
+			m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 		}()
 		metrics.ManagerCounter.WithLabelValues(ManagerSuccessReplicateAndSeal).Inc()
 		metrics.ManagerTime.WithLabelValues(ManagerSuccessReplicateAndSeal).Observe(
@@ -520,6 +503,7 @@ func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.Seal
 		m.sealQueue.PopByKey(task.Key())
 		task.AppendLog(fmt.Sprintf("manager-handle-succeed-seal-task-retry:%d", task.GetRetry()))
 		_ = m.baseApp.GfSpDB().InsertPutEvent(task)
+		go m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 		if err := m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
 			ObjectID:  task.GetObjectInfo().Id.Uint64(),
 			TaskState: types.TaskState_TASK_STATE_SEAL_OBJECT_DONE,
@@ -532,6 +516,50 @@ func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.Seal
 		log.Debugw("succeed to seal object on chain", "task_info", task.Info())
 	}()
 	return nil
+}
+
+// gcStaleVersionAfterSeal compares the shadow integrity meta that the SP stores for the redundancy index of an updated
+// object with the version on the chain. The one of the version on the chain becomes the integrity meta of the object, and
+// an earlier one is pushed as a gc stale version object task. A later one stays: the update is canceled, or the chain
+// node is behind.
+func (m *ManageModular) gcStaleVersionAfterSeal(ctx context.Context, objectInfo *storagetypes.ObjectInfo, redundancyIndex int32) {
+	if !objectInfo.GetIsUpdating() {
+		return
+	}
+	shadowIntegrityMeta, err := m.baseApp.GfSpDB().GetShadowObjectIntegrity(objectInfo.Id.Uint64(), redundancyIndex)
+	if err != nil {
+		log.CtxDebugw(ctx, "get object integrity meta", "object_id", objectInfo.Id, "error", err)
+		return
+	}
+	// the request of the task might be done already
+	ctx = context.WithoutCancel(ctx)
+	chainObject, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, objectInfo.Id.String())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query object info", "object_id", objectInfo.Id, "error", err)
+		return
+	}
+	switch version := shadowIntegrityMeta.Version; {
+	case version == chainObject.GetVersion():
+		err = m.baseApp.GfSpDB().PromoteShadowObjectIntegrity(shadowIntegrityMeta.ObjectID, redundancyIndex, version)
+	case version < chainObject.GetVersion():
+		err = m.pushGCStaleVersionObjectTask(shadowIntegrityMeta)
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to handle shadow integrity meta after seal", "object_id", objectInfo.Id, "error", err)
+	}
+}
+
+func (m *ManageModular) pushGCStaleVersionObjectTask(meta *spdb.ShadowIntegrityMeta) error {
+	task := &gfsptask.GfSpGCStaleVersionObjectTask{}
+	task.InitGCStaleVersionObjectTask(m.baseApp.TaskPriority(task),
+		meta.ObjectID,
+		meta.RedundancyIndex,
+		meta.IntegrityChecksum,
+		meta.PieceChecksumList,
+		meta.Version,
+		meta.ObjectSize,
+		m.baseApp.TaskTimeout(task, 0))
+	return m.gcStaleVersionObjectQueue.Push(task)
 }
 
 func (m *ManageModular) handleFailedSealObjectTask(ctx context.Context, handleTask task.SealObjectTask) error {
@@ -578,6 +606,7 @@ func (m *ManageModular) handleFailedSealObjectTask(ctx context.Context, handleTa
 func (m *ManageModular) HandleReceivePieceTask(ctx context.Context, task task.ReceivePieceTask) error {
 	if task.GetSealed() {
 		go m.receiveQueue.PopByKey(task.Key())
+		go m.gcStaleVersionAfterSeal(ctx, task.GetObjectInfo(), task.GetRedundancyIdx())
 		metrics.ManagerCounter.WithLabelValues(ManagerSuccessConfirmReceive).Inc()
 		metrics.ManagerTime.WithLabelValues(ManagerSuccessConfirmReceive).Observe(
 			time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())

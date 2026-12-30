@@ -185,7 +185,7 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 	chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), u.updatedAt).
 		Return(&storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}, nil).AnyTimes()
 	chain.EXPECT().QueryShadowObjectInfo(gomock.Any(), "bucket", "object").Return(u.shadow, nil).AnyTimes()
-	db.EXPECT().GetObjectIntegrity(uint64(1), int32(piecestore.PrimarySPRedundancyIndex)).
+	db.EXPECT().GetPendingIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).
 		Return(&spdb.IntegrityMeta{PieceChecksumList: [][]byte{[]byte("p0")}}, u.integrityErr).AnyTimes()
 	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {

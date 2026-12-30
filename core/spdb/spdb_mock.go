@@ -16,6 +16,7 @@ import (
 	task "github.com/mocachain/moca-storage-provider/core/task"
 	types "github.com/mocachain/moca-storage-provider/store/types"
 	types0 "github.com/mocachain/moca/v2/x/sp/types"
+	types1 "github.com/mocachain/moca/v2/x/storage/types"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -41,6 +42,20 @@ func NewMockSPDB(ctrl *gomock.Controller) *MockSPDB {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockSPDB) EXPECT() *MockSPDBMockRecorder {
 	return m.recorder
+}
+
+// AppendPendingPieceChecksum mocks base method.
+func (m *MockSPDB) AppendPendingPieceChecksum(object *types1.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AppendPendingPieceChecksum", object, redundancyIndex, checksum, dataLength)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AppendPendingPieceChecksum indicates an expected call of AppendPendingPieceChecksum.
+func (mr *MockSPDBMockRecorder) AppendPendingPieceChecksum(object, redundancyIndex, checksum, dataLength any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AppendPendingPieceChecksum", reflect.TypeOf((*MockSPDB)(nil).AppendPendingPieceChecksum), object, redundancyIndex, checksum, dataLength)
 }
 
 // BatchGetRecoverGVGStats mocks base method.
@@ -271,6 +286,20 @@ func (mr *MockSPDBMockRecorder) DeleteObjectIntegrity(objectID, redundancyIndex 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteObjectIntegrity), objectID, redundancyIndex)
 }
 
+// DeleteOldVersion mocks base method.
+func (m *MockSPDB) DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteOldVersion indicates an expected call of DeleteOldVersion.
+func (mr *MockSPDBMockRecorder) DeleteOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteOldVersion", reflect.TypeOf((*MockSPDB)(nil).DeleteOldVersion), objectID, redundancyIndex, version)
+}
+
 // DeleteRecoverFailedObject mocks base method.
 func (m *MockSPDB) DeleteRecoverFailedObject(objectID uint64) error {
 	m.ctrl.T.Helper()
@@ -328,17 +357,17 @@ func (mr *MockSPDBMockRecorder) DeleteReplicatePieceChecksumsByObjectID(objectID
 }
 
 // DeleteShadowObjectIntegrity mocks base method.
-func (m *MockSPDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error {
+func (m *MockSPDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex)
+	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteShadowObjectIntegrity indicates an expected call of DeleteShadowObjectIntegrity.
-func (mr *MockSPDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // DeleteUploadProgress mocks base method.
@@ -353,6 +382,20 @@ func (m *MockSPDB) DeleteUploadProgress(objectID uint64) error {
 func (mr *MockSPDBMockRecorder) DeleteUploadProgress(objectID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteUploadProgress", reflect.TypeOf((*MockSPDB)(nil).DeleteUploadProgress), objectID)
+}
+
+// DropPendingIntegrity mocks base method.
+func (m *MockSPDB) DropPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DropPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DropPendingIntegrity indicates an expected call of DropPendingIntegrity.
+func (mr *MockSPDBMockRecorder) DropPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DropPendingIntegrity", reflect.TypeOf((*MockSPDB)(nil).DropPendingIntegrity), object, redundancyIndex)
 }
 
 // FetchAllSp mocks base method.
@@ -409,18 +452,18 @@ func (mr *MockSPDBMockRecorder) GetAllReplicatePieceChecksum(objectID, redundanc
 }
 
 // GetAllReplicatePieceChecksumOptimized mocks base method.
-func (m *MockSPDB) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {
+func (m *MockSPDB) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetAllReplicatePieceChecksumOptimized", objectID, redundancyIdx, pieceCount)
+	ret := m.ctrl.Call(m, "GetAllReplicatePieceChecksumOptimized", objectID, redundancyIdx, version, pieceCount)
 	ret0, _ := ret[0].([][]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetAllReplicatePieceChecksumOptimized indicates an expected call of GetAllReplicatePieceChecksumOptimized.
-func (mr *MockSPDBMockRecorder) GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, version, pieceCount any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllReplicatePieceChecksumOptimized", reflect.TypeOf((*MockSPDB)(nil).GetAllReplicatePieceChecksumOptimized), objectID, redundancyIdx, pieceCount)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllReplicatePieceChecksumOptimized", reflect.TypeOf((*MockSPDB)(nil).GetAllReplicatePieceChecksumOptimized), objectID, redundancyIdx, version, pieceCount)
 }
 
 // GetAuthKey mocks base method.
@@ -558,6 +601,21 @@ func (mr *MockSPDBMockRecorder) GetObjectReadRecord(objectID, timeRange any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectReadRecord", reflect.TypeOf((*MockSPDB)(nil).GetObjectReadRecord), objectID, timeRange)
 }
 
+// GetOldVersion mocks base method.
+func (m *MockSPDB) GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetOldVersion indicates an expected call of GetOldVersion.
+func (mr *MockSPDBMockRecorder) GetOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOldVersion", reflect.TypeOf((*MockSPDB)(nil).GetOldVersion), objectID, redundancyIndex, version)
+}
+
 // GetOwnSpInfo mocks base method.
 func (m *MockSPDB) GetOwnSpInfo() (*types0.StorageProvider, error) {
 	m.ctrl.T.Helper()
@@ -571,6 +629,21 @@ func (m *MockSPDB) GetOwnSpInfo() (*types0.StorageProvider, error) {
 func (mr *MockSPDBMockRecorder) GetOwnSpInfo() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOwnSpInfo", reflect.TypeOf((*MockSPDB)(nil).GetOwnSpInfo))
+}
+
+// GetPendingIntegrity mocks base method.
+func (m *MockSPDB) GetPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(*IntegrityMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetPendingIntegrity indicates an expected call of GetPendingIntegrity.
+func (mr *MockSPDBMockRecorder) GetPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPendingIntegrity", reflect.TypeOf((*MockSPDB)(nil).GetPendingIntegrity), object, redundancyIndex)
 }
 
 // GetReadRecord mocks base method.
@@ -661,6 +734,21 @@ func (m *MockSPDB) GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32,
 func (mr *MockSPDBMockRecorder) GetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetReplicatePieceChecksum", reflect.TypeOf((*MockSPDB)(nil).GetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx)
+}
+
+// GetSealedIntegrity mocks base method.
+func (m *MockSPDB) GetSealedIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSealedIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(*IntegrityMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSealedIntegrity indicates an expected call of GetSealedIntegrity.
+func (mr *MockSPDBMockRecorder) GetSealedIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).GetSealedIntegrity), object, redundancyIndex)
 }
 
 // GetShadowObjectIntegrity mocks base method.
@@ -942,17 +1030,17 @@ func (mr *MockSPDBMockRecorder) InsertSwapOutUnit(meta any) *gomock.Call {
 }
 
 // InsertUploadProgress mocks base method.
-func (m *MockSPDB) InsertUploadProgress(objectID uint64, isAgentUpload bool) error {
+func (m *MockSPDB) InsertUploadProgress(object *types1.ObjectInfo, isAgentUpload bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "InsertUploadProgress", objectID, isAgentUpload)
+	ret := m.ctrl.Call(m, "InsertUploadProgress", object, isAgentUpload)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // InsertUploadProgress indicates an expected call of InsertUploadProgress.
-func (mr *MockSPDBMockRecorder) InsertUploadProgress(objectID, isAgentUpload any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) InsertUploadProgress(object, isAgentUpload any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockSPDB)(nil).InsertUploadProgress), objectID, isAgentUpload)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockSPDB)(nil).InsertUploadProgress), object, isAgentUpload)
 }
 
 // ListAuthKeysV2 mocks base method.
@@ -1045,6 +1133,21 @@ func (mr *MockSPDBMockRecorder) ListMigrateGVGUnitsByBucketID(bucketID any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateGVGUnitsByBucketID", reflect.TypeOf((*MockSPDB)(nil).ListMigrateGVGUnitsByBucketID), bucketID)
 }
 
+// ListOldVersion mocks base method.
+func (m *MockSPDB) ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListOldVersion", afterID, replacedAt, limit)
+	ret0, _ := ret[0].([]*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListOldVersion indicates an expected call of ListOldVersion.
+func (mr *MockSPDBMockRecorder) ListOldVersion(afterID, replacedAt, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListOldVersion", reflect.TypeOf((*MockSPDB)(nil).ListOldVersion), afterID, replacedAt, limit)
+}
+
 // ListReplicatePieceChecksumByObjectIDRange mocks base method.
 func (m *MockSPDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID int64) ([]*GCPieceMeta, error) {
 	m.ctrl.T.Helper()
@@ -1061,18 +1164,32 @@ func (mr *MockSPDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange(startO
 }
 
 // ListShadowIntegrityMeta mocks base method.
-func (m *MockSPDB) ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error) {
+func (m *MockSPDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta")
+	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta", afterObjectID, afterRedundancyIndex)
 	ret0, _ := ret[0].([]*ShadowIntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListShadowIntegrityMeta indicates an expected call of ListShadowIntegrityMeta.
-func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta() *gomock.Call {
+func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
+}
+
+// PromoteShadowObjectIntegrity mocks base method.
+func (m *MockSPDB) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PromoteShadowObjectIntegrity", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PromoteShadowObjectIntegrity indicates an expected call of PromoteShadowObjectIntegrity.
+func (mr *MockSPDBMockRecorder) PromoteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PromoteShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).PromoteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // QueryBucketMigrateSubscribeProgress mocks base method.
@@ -1208,6 +1325,34 @@ func (mr *MockSPDBMockRecorder) SetOwnSpInfo(sp any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetOwnSpInfo", reflect.TypeOf((*MockSPDB)(nil).SetOwnSpInfo), sp)
 }
 
+// SetPendingIntegrity mocks base method.
+func (m *MockSPDB) SetPendingIntegrity(object *types1.ObjectInfo, integrity *IntegrityMeta) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPendingIntegrity", object, integrity)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPendingIntegrity indicates an expected call of SetPendingIntegrity.
+func (mr *MockSPDBMockRecorder) SetPendingIntegrity(object, integrity any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPendingIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetPendingIntegrity), object, integrity)
+}
+
+// SetPendingIntegrityChecksum mocks base method.
+func (m *MockSPDB) SetPendingIntegrityChecksum(object *types1.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPendingIntegrityChecksum", object, redundancyIndex, integrityChecksum)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPendingIntegrityChecksum indicates an expected call of SetPendingIntegrityChecksum.
+func (mr *MockSPDBMockRecorder) SetPendingIntegrityChecksum(object, redundancyIndex, integrityChecksum any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPendingIntegrityChecksum", reflect.TypeOf((*MockSPDB)(nil).SetPendingIntegrityChecksum), object, redundancyIndex, integrityChecksum)
+}
+
 // SetRecoverGVGStats mocks base method.
 func (m *MockSPDB) SetRecoverGVGStats(stats []*RecoverGVGStats) error {
 	m.ctrl.T.Helper()
@@ -1236,18 +1381,18 @@ func (mr *MockSPDBMockRecorder) SetReplicatePieceChecksum(objectID, segmentIdx, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetReplicatePieceChecksum", reflect.TypeOf((*MockSPDB)(nil).SetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx, checksum, version)
 }
 
-// SetShadowObjectIntegrity mocks base method.
-func (m *MockSPDB) SetShadowObjectIntegrity(integrity *ShadowIntegrityMeta) error {
+// SetSealedIntegrity mocks base method.
+func (m *MockSPDB) SetSealedIntegrity(integrity *IntegrityMeta) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetShadowObjectIntegrity", integrity)
+	ret := m.ctrl.Call(m, "SetSealedIntegrity", integrity)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// SetShadowObjectIntegrity indicates an expected call of SetShadowObjectIntegrity.
-func (mr *MockSPDBMockRecorder) SetShadowObjectIntegrity(integrity any) *gomock.Call {
+// SetSealedIntegrity indicates an expected call of SetSealedIntegrity.
+func (mr *MockSPDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetShadowObjectIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetShadowObjectIntegrity), integrity)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetSealedIntegrity), integrity)
 }
 
 // UpdateAllSp mocks base method.
@@ -1418,20 +1563,6 @@ func (mr *MockSPDBMockRecorder) UpdateGCObjectProgress(gcMeta any) *gomock.Call 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateGCObjectProgress", reflect.TypeOf((*MockSPDB)(nil).UpdateGCObjectProgress), gcMeta)
 }
 
-// UpdateIntegrityChecksum mocks base method.
-func (m *MockSPDB) UpdateIntegrityChecksum(integrity *IntegrityMeta) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateIntegrityChecksum", integrity)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateIntegrityChecksum indicates an expected call of UpdateIntegrityChecksum.
-func (mr *MockSPDBMockRecorder) UpdateIntegrityChecksum(integrity any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateIntegrityChecksum", reflect.TypeOf((*MockSPDB)(nil).UpdateIntegrityChecksum), integrity)
-}
-
 // UpdateIntegrityMeta mocks base method.
 func (m *MockSPDB) UpdateIntegrityMeta(integrity *IntegrityMeta) error {
 	m.ctrl.T.Helper()
@@ -1502,20 +1633,6 @@ func (mr *MockSPDBMockRecorder) UpdateMigrateGVGUnitStatus(migrateKey, migrateSt
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMigrateGVGUnitStatus", reflect.TypeOf((*MockSPDB)(nil).UpdateMigrateGVGUnitStatus), migrateKey, migrateStatus)
 }
 
-// UpdatePieceChecksum mocks base method.
-func (m *MockSPDB) UpdatePieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, dataLength uint64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdatePieceChecksum", objectID, redundancyIndex, checksum, dataLength)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdatePieceChecksum indicates an expected call of UpdatePieceChecksum.
-func (mr *MockSPDBMockRecorder) UpdatePieceChecksum(objectID, redundancyIndex, checksum, dataLength any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdatePieceChecksum", reflect.TypeOf((*MockSPDB)(nil).UpdatePieceChecksum), objectID, redundancyIndex, checksum, dataLength)
-}
-
 // UpdateRecoverFailedObject mocks base method.
 func (m *MockSPDB) UpdateRecoverFailedObject(object *RecoverFailedObject) error {
 	m.ctrl.T.Helper()
@@ -1556,34 +1673,6 @@ func (m *MockSPDB) UpdateSPExitSubscribeProgress(blockHeight uint64) error {
 func (mr *MockSPDBMockRecorder) UpdateSPExitSubscribeProgress(blockHeight any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateSPExitSubscribeProgress", reflect.TypeOf((*MockSPDB)(nil).UpdateSPExitSubscribeProgress), blockHeight)
-}
-
-// UpdateShadowIntegrityChecksum mocks base method.
-func (m *MockSPDB) UpdateShadowIntegrityChecksum(integrity *ShadowIntegrityMeta) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateShadowIntegrityChecksum", integrity)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateShadowIntegrityChecksum indicates an expected call of UpdateShadowIntegrityChecksum.
-func (mr *MockSPDBMockRecorder) UpdateShadowIntegrityChecksum(integrity any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateShadowIntegrityChecksum", reflect.TypeOf((*MockSPDB)(nil).UpdateShadowIntegrityChecksum), integrity)
-}
-
-// UpdateShadowPieceChecksum mocks base method.
-func (m *MockSPDB) UpdateShadowPieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, version int64, dataLength uint64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateShadowPieceChecksum", objectID, redundancyIndex, checksum, version, dataLength)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateShadowPieceChecksum indicates an expected call of UpdateShadowPieceChecksum.
-func (mr *MockSPDBMockRecorder) UpdateShadowPieceChecksum(objectID, redundancyIndex, checksum, version, dataLength any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateShadowPieceChecksum", reflect.TypeOf((*MockSPDB)(nil).UpdateShadowPieceChecksum), objectID, redundancyIndex, checksum, version, dataLength)
 }
 
 // UpdateSwapOutSubscribeProgress mocks base method.
@@ -1825,17 +1914,17 @@ func (mr *MockUploadObjectProgressDBMockRecorder) InsertPutEvent(arg0 any) *gomo
 }
 
 // InsertUploadProgress mocks base method.
-func (m *MockUploadObjectProgressDB) InsertUploadProgress(objectID uint64, isAgentUpload bool) error {
+func (m *MockUploadObjectProgressDB) InsertUploadProgress(object *types1.ObjectInfo, isAgentUpload bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "InsertUploadProgress", objectID, isAgentUpload)
+	ret := m.ctrl.Call(m, "InsertUploadProgress", object, isAgentUpload)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // InsertUploadProgress indicates an expected call of InsertUploadProgress.
-func (mr *MockUploadObjectProgressDBMockRecorder) InsertUploadProgress(objectID, isAgentUpload any) *gomock.Call {
+func (mr *MockUploadObjectProgressDBMockRecorder) InsertUploadProgress(object, isAgentUpload any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).InsertUploadProgress), objectID, isAgentUpload)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertUploadProgress", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).InsertUploadProgress), object, isAgentUpload)
 }
 
 // UpdateUploadProgress mocks base method.
@@ -1957,6 +2046,20 @@ func (m *MockSignatureDB) EXPECT() *MockSignatureDBMockRecorder {
 	return m.recorder
 }
 
+// AppendPendingPieceChecksum mocks base method.
+func (m *MockSignatureDB) AppendPendingPieceChecksum(object *types1.ObjectInfo, redundancyIndex int32, checksum []byte, dataLength uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AppendPendingPieceChecksum", object, redundancyIndex, checksum, dataLength)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AppendPendingPieceChecksum indicates an expected call of AppendPendingPieceChecksum.
+func (mr *MockSignatureDBMockRecorder) AppendPendingPieceChecksum(object, redundancyIndex, checksum, dataLength any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AppendPendingPieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).AppendPendingPieceChecksum), object, redundancyIndex, checksum, dataLength)
+}
+
 // DeleteAllReplicatePieceChecksum mocks base method.
 func (m *MockSignatureDB) DeleteAllReplicatePieceChecksum(objectID uint64, redundancyIdx int32, pieceCount uint32) error {
 	m.ctrl.T.Helper()
@@ -1999,6 +2102,20 @@ func (mr *MockSignatureDBMockRecorder) DeleteObjectIntegrity(objectID, redundanc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteObjectIntegrity), objectID, redundancyIndex)
 }
 
+// DeleteOldVersion mocks base method.
+func (m *MockSignatureDB) DeleteOldVersion(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteOldVersion indicates an expected call of DeleteOldVersion.
+func (mr *MockSignatureDBMockRecorder) DeleteOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).DeleteOldVersion), objectID, redundancyIndex, version)
+}
+
 // DeleteReplicatePieceChecksum mocks base method.
 func (m *MockSignatureDB) DeleteReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) error {
 	m.ctrl.T.Helper()
@@ -2028,17 +2145,31 @@ func (mr *MockSignatureDBMockRecorder) DeleteReplicatePieceChecksumsByObjectID(o
 }
 
 // DeleteShadowObjectIntegrity mocks base method.
-func (m *MockSignatureDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32) error {
+func (m *MockSignatureDB) DeleteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex)
+	ret := m.ctrl.Call(m, "DeleteShadowObjectIntegrity", objectID, redundancyIndex, version)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteShadowObjectIntegrity indicates an expected call of DeleteShadowObjectIntegrity.
-func (mr *MockSignatureDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex any) *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) DeleteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DeleteShadowObjectIntegrity), objectID, redundancyIndex, version)
+}
+
+// DropPendingIntegrity mocks base method.
+func (m *MockSignatureDB) DropPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DropPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DropPendingIntegrity indicates an expected call of DropPendingIntegrity.
+func (mr *MockSignatureDBMockRecorder) DropPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DropPendingIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).DropPendingIntegrity), object, redundancyIndex)
 }
 
 // GetAllReplicatePieceChecksum mocks base method.
@@ -2057,18 +2188,18 @@ func (mr *MockSignatureDBMockRecorder) GetAllReplicatePieceChecksum(objectID, re
 }
 
 // GetAllReplicatePieceChecksumOptimized mocks base method.
-func (m *MockSignatureDB) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, pieceCount uint32) ([][]byte, error) {
+func (m *MockSignatureDB) GetAllReplicatePieceChecksumOptimized(objectID uint64, redundancyIdx int32, version int64, pieceCount uint32) ([][]byte, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetAllReplicatePieceChecksumOptimized", objectID, redundancyIdx, pieceCount)
+	ret := m.ctrl.Call(m, "GetAllReplicatePieceChecksumOptimized", objectID, redundancyIdx, version, pieceCount)
 	ret0, _ := ret[0].([][]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetAllReplicatePieceChecksumOptimized indicates an expected call of GetAllReplicatePieceChecksumOptimized.
-func (mr *MockSignatureDBMockRecorder) GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, pieceCount any) *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, version, pieceCount any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllReplicatePieceChecksumOptimized", reflect.TypeOf((*MockSignatureDB)(nil).GetAllReplicatePieceChecksumOptimized), objectID, redundancyIdx, pieceCount)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllReplicatePieceChecksumOptimized", reflect.TypeOf((*MockSignatureDB)(nil).GetAllReplicatePieceChecksumOptimized), objectID, redundancyIdx, version, pieceCount)
 }
 
 // GetObjectIntegrity mocks base method.
@@ -2086,6 +2217,36 @@ func (mr *MockSignatureDBMockRecorder) GetObjectIntegrity(objectID, redundancyIn
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetObjectIntegrity), objectID, redundancyIndex)
 }
 
+// GetOldVersion mocks base method.
+func (m *MockSignatureDB) GetOldVersion(objectID uint64, redundancyIndex int32, version int64) (*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetOldVersion", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetOldVersion indicates an expected call of GetOldVersion.
+func (mr *MockSignatureDBMockRecorder) GetOldVersion(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).GetOldVersion), objectID, redundancyIndex, version)
+}
+
+// GetPendingIntegrity mocks base method.
+func (m *MockSignatureDB) GetPendingIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPendingIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(*IntegrityMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetPendingIntegrity indicates an expected call of GetPendingIntegrity.
+func (mr *MockSignatureDBMockRecorder) GetPendingIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPendingIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetPendingIntegrity), object, redundancyIndex)
+}
+
 // GetReplicatePieceChecksum mocks base method.
 func (m *MockSignatureDB) GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) ([]byte, error) {
 	m.ctrl.T.Helper()
@@ -2099,6 +2260,21 @@ func (m *MockSignatureDB) GetReplicatePieceChecksum(objectID uint64, segmentIdx 
 func (mr *MockSignatureDBMockRecorder) GetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetReplicatePieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).GetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx)
+}
+
+// GetSealedIntegrity mocks base method.
+func (m *MockSignatureDB) GetSealedIntegrity(object *types1.ObjectInfo, redundancyIndex int32) (*IntegrityMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSealedIntegrity", object, redundancyIndex)
+	ret0, _ := ret[0].(*IntegrityMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSealedIntegrity indicates an expected call of GetSealedIntegrity.
+func (mr *MockSignatureDBMockRecorder) GetSealedIntegrity(object, redundancyIndex any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSealedIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).GetSealedIntegrity), object, redundancyIndex)
 }
 
 // GetShadowObjectIntegrity mocks base method.
@@ -2131,6 +2307,21 @@ func (mr *MockSignatureDBMockRecorder) ListIntegrityMetaByObjectIDRange(startObj
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListIntegrityMetaByObjectIDRange", reflect.TypeOf((*MockSignatureDB)(nil).ListIntegrityMetaByObjectIDRange), startObjectID, endObjectID, includePrivate)
 }
 
+// ListOldVersion mocks base method.
+func (m *MockSignatureDB) ListOldVersion(afterID uint64, replacedAt int64, limit int) ([]*OldVersion, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListOldVersion", afterID, replacedAt, limit)
+	ret0, _ := ret[0].([]*OldVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListOldVersion indicates an expected call of ListOldVersion.
+func (mr *MockSignatureDBMockRecorder) ListOldVersion(afterID, replacedAt, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListOldVersion", reflect.TypeOf((*MockSignatureDB)(nil).ListOldVersion), afterID, replacedAt, limit)
+}
+
 // ListReplicatePieceChecksumByObjectIDRange mocks base method.
 func (m *MockSignatureDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID int64) ([]*GCPieceMeta, error) {
 	m.ctrl.T.Helper()
@@ -2147,18 +2338,32 @@ func (mr *MockSignatureDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange
 }
 
 // ListShadowIntegrityMeta mocks base method.
-func (m *MockSignatureDB) ListShadowIntegrityMeta() ([]*ShadowIntegrityMeta, error) {
+func (m *MockSignatureDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta")
+	ret := m.ctrl.Call(m, "ListShadowIntegrityMeta", afterObjectID, afterRedundancyIndex)
 	ret0, _ := ret[0].([]*ShadowIntegrityMeta)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ListShadowIntegrityMeta indicates an expected call of ListShadowIntegrityMeta.
-func (mr *MockSignatureDBMockRecorder) ListShadowIntegrityMeta() *gomock.Call {
+func (mr *MockSignatureDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedundancyIndex any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).ListShadowIntegrityMeta))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
+}
+
+// PromoteShadowObjectIntegrity mocks base method.
+func (m *MockSignatureDB) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PromoteShadowObjectIntegrity", objectID, redundancyIndex, version)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PromoteShadowObjectIntegrity indicates an expected call of PromoteShadowObjectIntegrity.
+func (mr *MockSignatureDBMockRecorder) PromoteShadowObjectIntegrity(objectID, redundancyIndex, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PromoteShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).PromoteShadowObjectIntegrity), objectID, redundancyIndex, version)
 }
 
 // SetObjectIntegrity mocks base method.
@@ -2175,6 +2380,34 @@ func (mr *MockSignatureDBMockRecorder) SetObjectIntegrity(integrity any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).SetObjectIntegrity), integrity)
 }
 
+// SetPendingIntegrity mocks base method.
+func (m *MockSignatureDB) SetPendingIntegrity(object *types1.ObjectInfo, integrity *IntegrityMeta) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPendingIntegrity", object, integrity)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPendingIntegrity indicates an expected call of SetPendingIntegrity.
+func (mr *MockSignatureDBMockRecorder) SetPendingIntegrity(object, integrity any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPendingIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).SetPendingIntegrity), object, integrity)
+}
+
+// SetPendingIntegrityChecksum mocks base method.
+func (m *MockSignatureDB) SetPendingIntegrityChecksum(object *types1.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPendingIntegrityChecksum", object, redundancyIndex, integrityChecksum)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPendingIntegrityChecksum indicates an expected call of SetPendingIntegrityChecksum.
+func (mr *MockSignatureDBMockRecorder) SetPendingIntegrityChecksum(object, redundancyIndex, integrityChecksum any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPendingIntegrityChecksum", reflect.TypeOf((*MockSignatureDB)(nil).SetPendingIntegrityChecksum), object, redundancyIndex, integrityChecksum)
+}
+
 // SetReplicatePieceChecksum mocks base method.
 func (m *MockSignatureDB) SetReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32, checksum []byte, version int64) error {
 	m.ctrl.T.Helper()
@@ -2189,32 +2422,18 @@ func (mr *MockSignatureDBMockRecorder) SetReplicatePieceChecksum(objectID, segme
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetReplicatePieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).SetReplicatePieceChecksum), objectID, segmentIdx, redundancyIdx, checksum, version)
 }
 
-// SetShadowObjectIntegrity mocks base method.
-func (m *MockSignatureDB) SetShadowObjectIntegrity(integrity *ShadowIntegrityMeta) error {
+// SetSealedIntegrity mocks base method.
+func (m *MockSignatureDB) SetSealedIntegrity(integrity *IntegrityMeta) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetShadowObjectIntegrity", integrity)
+	ret := m.ctrl.Call(m, "SetSealedIntegrity", integrity)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// SetShadowObjectIntegrity indicates an expected call of SetShadowObjectIntegrity.
-func (mr *MockSignatureDBMockRecorder) SetShadowObjectIntegrity(integrity any) *gomock.Call {
+// SetSealedIntegrity indicates an expected call of SetSealedIntegrity.
+func (mr *MockSignatureDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetShadowObjectIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).SetShadowObjectIntegrity), integrity)
-}
-
-// UpdateIntegrityChecksum mocks base method.
-func (m *MockSignatureDB) UpdateIntegrityChecksum(integrity *IntegrityMeta) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateIntegrityChecksum", integrity)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateIntegrityChecksum indicates an expected call of UpdateIntegrityChecksum.
-func (mr *MockSignatureDBMockRecorder) UpdateIntegrityChecksum(integrity any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateIntegrityChecksum", reflect.TypeOf((*MockSignatureDB)(nil).UpdateIntegrityChecksum), integrity)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSignatureDB)(nil).SetSealedIntegrity), integrity)
 }
 
 // UpdateIntegrityMeta mocks base method.
@@ -2229,48 +2448,6 @@ func (m *MockSignatureDB) UpdateIntegrityMeta(integrity *IntegrityMeta) error {
 func (mr *MockSignatureDBMockRecorder) UpdateIntegrityMeta(integrity any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateIntegrityMeta", reflect.TypeOf((*MockSignatureDB)(nil).UpdateIntegrityMeta), integrity)
-}
-
-// UpdatePieceChecksum mocks base method.
-func (m *MockSignatureDB) UpdatePieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, dataLength uint64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdatePieceChecksum", objectID, redundancyIndex, checksum, dataLength)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdatePieceChecksum indicates an expected call of UpdatePieceChecksum.
-func (mr *MockSignatureDBMockRecorder) UpdatePieceChecksum(objectID, redundancyIndex, checksum, dataLength any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdatePieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).UpdatePieceChecksum), objectID, redundancyIndex, checksum, dataLength)
-}
-
-// UpdateShadowIntegrityChecksum mocks base method.
-func (m *MockSignatureDB) UpdateShadowIntegrityChecksum(integrity *ShadowIntegrityMeta) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateShadowIntegrityChecksum", integrity)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateShadowIntegrityChecksum indicates an expected call of UpdateShadowIntegrityChecksum.
-func (mr *MockSignatureDBMockRecorder) UpdateShadowIntegrityChecksum(integrity any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateShadowIntegrityChecksum", reflect.TypeOf((*MockSignatureDB)(nil).UpdateShadowIntegrityChecksum), integrity)
-}
-
-// UpdateShadowPieceChecksum mocks base method.
-func (m *MockSignatureDB) UpdateShadowPieceChecksum(objectID uint64, redundancyIndex int32, checksum []byte, version int64, dataLength uint64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateShadowPieceChecksum", objectID, redundancyIndex, checksum, version, dataLength)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateShadowPieceChecksum indicates an expected call of UpdateShadowPieceChecksum.
-func (mr *MockSignatureDBMockRecorder) UpdateShadowPieceChecksum(objectID, redundancyIndex, checksum, version, dataLength any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateShadowPieceChecksum", reflect.TypeOf((*MockSignatureDB)(nil).UpdateShadowPieceChecksum), objectID, redundancyIndex, checksum, version, dataLength)
 }
 
 // MockTrafficDB is a mock of TrafficDB interface.

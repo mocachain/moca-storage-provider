@@ -379,27 +379,23 @@ func (g *GateModular) queryResumeOffsetHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo); err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to get shadow object info from consensus", "error", err)
-		err = ErrConsensusWithDetail("failed to get shadow object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
-		return
-	}
+	// an update is uploaded from the start, the uploader skips the segments that it has already
+	if !objectInfo.GetIsUpdating() {
+		params, paramsErr := g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
+		if paramsErr != nil {
+			log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", paramsErr)
+			err = ErrConsensusWithDetail("failed to get storage params from consensus, object_name: " + reqCtx.objectName + "bucket_name: " + reqCtx.bucketName + " ,error: " + paramsErr.Error())
+			return
+		}
 
-	params, err := g.baseApp.Consensus().QueryStorageParamsByTimestamp(reqCtx.Context(), objectInfo.GetLatestUpdatedTime())
-	if err != nil {
-		log.CtxErrorw(reqCtx.Context(), "failed to get storage params from consensus", "error", err)
-		err = ErrConsensusWithDetail("failed to get storage params from consensus, object_name: " + reqCtx.objectName + "bucket_name: " + reqCtx.bucketName + " ,error: " + err.Error())
-		return
+		segmentCount, err = g.baseApp.GfSpClient().GetUploadObjectSegment(reqCtx.Context(), objectInfo.Id.Uint64())
+		if err != nil && err.Error() != metadata.ErrNoRecord.String() {
+			// ignore metadata.ErrNoRecord error
+			log.CtxErrorw(reqCtx.Context(), "failed to get uploading object segment", "error", err)
+			return
+		}
+		offset = uint64(segmentCount) * params.GetMaxSegmentSize()
 	}
-
-	segmentCount, err = g.baseApp.GfSpClient().GetUploadObjectSegment(reqCtx.Context(), objectInfo.Id.Uint64())
-	if err != nil && err.Error() != metadata.ErrNoRecord.String() {
-		// ignore metadata.ErrNoRecord error
-		log.CtxErrorw(reqCtx.Context(), "failed to get uploading object segment", "error", err)
-		return
-	}
-
-	offset = uint64(segmentCount) * params.GetMaxSegmentSize()
 
 	xmlInfo := struct {
 		XMLName xml.Name `xml:"QueryResumeOffset"`
