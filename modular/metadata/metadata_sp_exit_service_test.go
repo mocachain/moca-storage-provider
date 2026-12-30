@@ -555,6 +555,42 @@ func TestMetadataModularGfSpGetSPMigratingBucketNumber_Fail(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// A family and a GVG with the same number have a swap out each.
+func TestMetadataModularGfSpListSwapOutEvents_FamilyAndGVGWithOneNumber(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(100), nil).Times(2)
+	family := &bsdb.EventSwapOut{StorageProviderId: 2, GlobalVirtualGroupFamilyId: 9, SuccessorSpId: 1, CreateAt: 10}
+	gvg := &bsdb.EventSwapOut{StorageProviderId: 2, GlobalVirtualGroupIds: []uint32{9}, SuccessorSpId: 3, CreateAt: 10}
+
+	list := func(completed []*bsdb.EventCompleteSwapOut, cancelled []*bsdb.EventCancelSwapOut) (ofFamily, ofGVG *types.ListSwapOutEvents) {
+		m.EXPECT().ListSwapOutEvents(uint64(100), uint32(2)).Return([]*bsdb.EventSwapOut{family, gvg}, completed, cancelled, nil)
+		resp, err := a.GfSpListSwapOutEvents(context.Background(), &types.GfSpListSwapOutEventsRequest{SpId: 2, BlockId: 100})
+		require.NoError(t, err)
+		require.Len(t, resp.Events, 2)
+		ofFamily, ofGVG = resp.Events[0], resp.Events[1]
+		if ofFamily.Events.GlobalVirtualGroupFamilyId == 0 {
+			ofFamily, ofGVG = ofGVG, ofFamily
+		}
+		require.Equal(t, uint32(1), ofFamily.Events.SuccessorSpId)
+		require.Equal(t, uint32(3), ofGVG.Events.SuccessorSpId)
+		return ofFamily, ofGVG
+	}
+
+	ofFamily, ofGVG := list([]*bsdb.EventCompleteSwapOut{
+		{StorageProviderId: 3, SrcStorageProviderId: 2, GlobalVirtualGroupIds: []uint32{9}, CreateAt: 20},
+	}, nil)
+	require.Nil(t, ofFamily.CompleteEvents)
+	require.NotNil(t, ofGVG.CompleteEvents)
+
+	ofFamily, ofGVG = list(nil, []*bsdb.EventCancelSwapOut{
+		{StorageProviderId: 2, GlobalVirtualGroupFamilyId: 9, SuccessorSpId: 1, CreateAt: 20},
+	})
+	require.NotNil(t, ofFamily.CancelEvents)
+	require.Nil(t, ofGVG.CancelEvents)
+}
+
 func TestMetadataModularGfSpListSwapOutEvents_Success(t *testing.T) {
 	a := setup(t)
 	ctrl := gomock.NewController(t)
