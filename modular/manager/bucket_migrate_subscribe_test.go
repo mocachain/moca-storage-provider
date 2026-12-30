@@ -13,6 +13,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
@@ -38,7 +39,6 @@ func newSubscribeScheduler(t *testing.T) (*BucketMigrateScheduler, *spdb.MockSPD
 func TestBucketMigrateScheduler_GCCompletedMigrations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, db, client := newSubscribeScheduler(t)
-		gcDoing := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING)
 		moved := []*storagetypes.EventCompleteMigrationBucket{{BucketId: sdkmath.NewUint(7)}, {BucketId: sdkmath.NewUint(8)}}
 		client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).AnyTimes()
 		queued := func() (keys []coretask.TKey) {
@@ -48,9 +48,9 @@ func TestBucketMigrateScheduler_GCCompletedMigrations(t *testing.T) {
 
 		// neither round is saved
 		client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(41), uint32(3)).Return(moved, uint64(900), nil).Times(3)
-		db.EXPECT().UpdateBucketMigrationProgress(uint64(7), gcDoing).Return(mockErr)
+		db.EXPECT().StartBucketMigrationGC(uint64(7)).Return(false, mockErr)
 		require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
-		db.EXPECT().UpdateBucketMigrationProgress(gomock.Any(), gcDoing).Return(nil).Times(4)
+		db.EXPECT().StartBucketMigrationGC(gomock.Any()).Return(true, nil).Times(4)
 		db.EXPECT().UpdateBucketMigrateGCSubscribeProgress(uint64(900)).Return(mockErr)
 		require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
 		time.Sleep(3 * bucketMigrationGCWaitTime)
@@ -70,6 +70,36 @@ func TestBucketMigrateScheduler_GCCompletedMigrations(t *testing.T) {
 		client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(901), uint32(3)).Return(nil, uint64(0), mockErr)
 		require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
 		require.Equal(t, uint64(900), s.lastSubscribedBlockHeightGC)
+	})
+}
+
+// A bucket that has moved away and has a migration back to this sp since is not cleaned up. While that migration has
+// ended on the chain and not yet here, the round is repeated.
+func TestBucketMigrateScheduler_GCCompletedMigrationsOfABucketThatComesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, db, client := newSubscribeScheduler(t)
+		chain := consensus.NewMockConsensus(gomock.NewController(t))
+		s.manager.baseApp.SetConsensus(chain)
+		client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).AnyTimes()
+		client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(41), uint32(3)).Return(
+			[]*storagetypes.EventCompleteMigrationBucket{{BucketId: sdkmath.NewUint(7)}, {BucketId: sdkmath.NewUint(8)}}, uint64(900), nil).Times(3)
+		db.EXPECT().StartBucketMigrationGC(uint64(7)).Return(false, nil).Times(3)
+
+		chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(nil, mockErr)
+		require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
+
+		chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_CREATED}, nil)
+		require.Error(t, s.gcCompletedMigrations(t.Context()))
+		require.Equal(t, uint64(40), s.lastSubscribedBlockHeightGC)
+
+		chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_MIGRATING}, nil)
+		db.EXPECT().StartBucketMigrationGC(uint64(8)).Return(true, nil)
+		db.EXPECT().UpdateBucketMigrateGCSubscribeProgress(uint64(900)).Return(nil)
+		require.NoError(t, s.gcCompletedMigrations(t.Context()))
+		time.Sleep(3 * bucketMigrationGCWaitTime)
+		var queued []coretask.TKey
+		s.manager.gcBucketMigrationQueue.ScanTask(func(task coretask.Task) { queued = append(queued, task.Key()) })
+		require.Equal(t, []coretask.TKey{gfsptask.GfSpGCBucketMigrationTaskKey(8)}, queued)
 	})
 }
 

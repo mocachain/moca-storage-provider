@@ -12,6 +12,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/modular/blocksyncer/test"
 	"github.com/mocachain/moca-storage-provider/store/config"
 	"github.com/mocachain/moca-storage-provider/store/types"
@@ -205,4 +206,64 @@ func TestBucketMigrationQuotaRecoup(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, again)
 	requireTraffic(month, 40, 0)
+}
+
+// The gc of a bucket that has moved away starts from every state but the ones of a migration to this sp, and its
+// progress is saved while it runs.
+func TestBucketMigrationGCStates(t *testing.T) {
+	user, password, address, name := migrateTestDatabase(t)
+	store, err := NewSpDB(&config.SQLDBConfig{User: user, Passwd: password, Address: address, Database: name})
+	require.NoError(t, err)
+	const (
+		srcGC  = types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING
+		destGC = types.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING
+	)
+	starts := map[types.BucketMigrationState]bool{
+		types.BucketMigrationState_BUCKET_MIGRATION_STATE_INIT_UNSPECIFIED:             true,
+		types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE: true,
+		types.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED:           true,
+		srcGC:  true,
+		destGC: true,
+	}
+	row := func(bucketID uint64) MigrateBucketProgressTable {
+		var progress MigrateBucketProgressTable
+		require.NoError(t, store.db.First(&progress, "bucket_id = ?", bucketID).Error)
+		return progress
+	}
+	for value, stateName := range types.BucketMigrationState_name {
+		state, bucketID := types.BucketMigrationState(value), uint64(value+100)
+		require.NoError(t, store.db.Create(&MigrateBucketProgressTable{BucketID: bucketID, MigrationState: int(state), PreDeductedQuota: 5}).Error)
+
+		// a report of the gc
+		require.NoError(t, store.UpdateBucketMigrationGCProgress(spdb.MigrateBucketProgressMeta{BucketID: bucketID, MigrateState: migrateTestFinished, LastGcObjectID: 9}))
+		if state == srcGC || state == destGC {
+			require.Equal(t, migrateTestFinished, row(bucketID).MigrationState, stateName)
+			require.Equal(t, uint64(9), row(bucketID).LastGcObjectID, stateName)
+			require.NoError(t, store.UpdateBucketMigrationProgress(bucketID, int(state)))
+		} else {
+			require.Equal(t, int(state), row(bucketID).MigrationState, stateName)
+			require.Zero(t, row(bucketID).LastGcObjectID, stateName)
+		}
+
+		started, err := store.StartBucketMigrationGC(bucketID)
+		require.NoError(t, err)
+		require.Equal(t, starts[state], started, stateName)
+		want := state
+		if starts[state] {
+			want = srcGC
+		}
+		require.Equal(t, int(want), row(bucketID).MigrationState, stateName)
+		require.Equal(t, uint64(5), row(bucketID).PreDeductedQuota, stateName)
+	}
+
+	// a bucket without a record
+	require.NoError(t, store.UpdateBucketMigrationGCProgress(spdb.MigrateBucketProgressMeta{BucketID: 7, MigrateState: migrateTestFinished}))
+	_, err = store.QueryMigrateBucketProgress(7)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	for range 2 {
+		started, err := store.StartBucketMigrationGC(7)
+		require.NoError(t, err)
+		require.True(t, started)
+		require.Equal(t, int(srcGC), row(7).MigrationState)
+	}
 }

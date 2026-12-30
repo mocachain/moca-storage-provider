@@ -1512,6 +1512,21 @@ func (mr *MockSPDBMockRecorder) SetSealedIntegrity(integrity any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSealedIntegrity", reflect.TypeOf((*MockSPDB)(nil).SetSealedIntegrity), integrity)
 }
 
+// StartBucketMigrationGC mocks base method.
+func (m *MockSPDB) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StartBucketMigrationGC indicates an expected call of StartBucketMigrationGC.
+func (mr *MockSPDBMockRecorder) StartBucketMigrationGC(bucketID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockSPDB)(nil).StartBucketMigrationGC), bucketID)
+}
+
 // UpdateAllSp mocks base method.
 func (m *MockSPDB) UpdateAllSp(spList []*types0.StorageProvider) error {
 	m.ctrl.T.Helper()
@@ -3425,6 +3440,21 @@ func (m *MockMigrateDB) RecoupBucketMigrationQuota(bucketID uint64, yearMonth st
 func (mr *MockMigrateDBMockRecorder) RecoupBucketMigrationQuota(bucketID, yearMonth any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockMigrateDB)(nil).RecoupBucketMigrationQuota), bucketID, yearMonth)
+}
+
+// StartBucketMigrationGC mocks base method.
+func (m *MockMigrateDB) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StartBucketMigrationGC indicates an expected call of StartBucketMigrationGC.
+func (mr *MockMigrateDBMockRecorder) StartBucketMigrationGC(bucketID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockMigrateDB)(nil).StartBucketMigrationGC), bucketID)
 }
 
 // UpdateBucketMigrateGCSubscribeProgress mocks base method.

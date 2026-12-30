@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -672,44 +673,57 @@ func (s *SpDBImpl) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string)
 	return recouped, nil
 }
 
+// bucketMigrationGCStates are the states of a bucket whose gc has started and is not finished.
+var bucketMigrationGCStates = []int{
+	int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING),
+	int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING),
+}
+
+// StartBucketMigrationGC sets the state of a bucket that has moved away from this sp to SRC_SP_GC_DOING. It does so
+// from the states of a source sp, of a finished migration and of the gc, and for a bucket without a record. The other
+// ones belong to a migration to this sp: it returns false for them and changes nothing.
+func (s *SpDBImpl) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+	gcDoing := int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING)
+	started := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var progress MigrateBucketProgressTable
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ?", bucketID).First(&progress).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			started = true
+			return tx.Create(&MigrateBucketProgressTable{BucketID: bucketID, MigrationState: gcDoing}).Error
+		}
+		if err != nil {
+			return err
+		}
+		started = slices.Contains(append([]int{
+			int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_INIT_UNSPECIFIED),
+			int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE),
+			int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED),
+		}, bucketMigrationGCStates...), progress.MigrationState)
+		if !started {
+			return nil
+		}
+		return tx.Model(&MigrateBucketProgressTable{}).Where("bucket_id = ?", bucketID).Update("migration_state", gcDoing).Error
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to start the gc in migrate bucket table: %w", err)
+	}
+	return started, nil
+}
+
 func (s *SpDBImpl) UpdateBucketMigrationGCProgress(progressMeta spdb.MigrateBucketProgressMeta) error {
-	var (
-		result              *gorm.DB
-		insertMigrateBucket *MigrateBucketProgressTable
-		queryReturn         *MigrateBucketProgressTable
-		needInsert          bool
-	)
-	bucketID := progressMeta.BucketID
-	queryReturn = &MigrateBucketProgressTable{}
-	insertMigrateBucket = &MigrateBucketProgressTable{
-		BucketID:         bucketID,
-		MigrationState:   progressMeta.MigrateState,
-		TotalGvgNum:      progressMeta.TotalGvgNum,
-		GcFinishedGvgNum: progressMeta.GcFinishedGvgNum,
-		LastGcGvgID:      progressMeta.LastGcGvgID,
-		LastGcObjectID:   progressMeta.LastGcObjectID,
-	}
-	result = s.db.First(queryReturn, "bucket_id = ?", bucketID)
-	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		return result.Error
-	}
+	result := s.db.Model(&MigrateBucketProgressTable{}).
+		Where("bucket_id = ? AND migration_state IN ?", progressMeta.BucketID, bucketMigrationGCStates).
+		Updates(&MigrateBucketProgressTable{
+			MigrationState:   progressMeta.MigrateState,
+			TotalGvgNum:      progressMeta.TotalGvgNum,
+			GcFinishedGvgNum: progressMeta.GcFinishedGvgNum,
+			LastGcGvgID:      progressMeta.LastGcGvgID,
+			LastGcObjectID:   progressMeta.LastGcObjectID,
+		})
 	if result.Error != nil {
-		needInsert = errors.Is(result.Error, gorm.ErrRecordNotFound)
+		return fmt.Errorf("failed to update record in migrate bucket table: %w", result.Error)
 	}
-
-	if needInsert {
-		result = s.db.Create(insertMigrateBucket)
-		if result.Error != nil || result.RowsAffected != 1 {
-			return fmt.Errorf("failed to insert record in migrate bucket table: %s", result.Error)
-		}
-	} else { // update
-		result = s.db.Model(&MigrateBucketProgressTable{}).
-			Where("bucket_id = ?", bucketID).Updates(insertMigrateBucket)
-		if result.Error != nil {
-			return fmt.Errorf("failed to update record in migrate bucket table: %s", result.Error)
-		}
-	}
-
 	return nil
 }
 

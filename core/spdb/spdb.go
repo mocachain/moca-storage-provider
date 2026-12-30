@@ -306,7 +306,11 @@ type MigrateDB interface {
 	// transaction. It returns the quota that went back, and changes nothing unless the migration is in the state that
 	// follows the pre-deduction.
 	RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error)
-	// UpdateBucketMigrationGCProgress update bucket migration gc progress
+	// StartBucketMigrationGC saves that the gc of a bucket that has moved away from this sp has started. It returns
+	// false and changes nothing while the bucket has a migration to this sp that has not ended.
+	StartBucketMigrationGC(bucketID uint64) (bool, error)
+	// UpdateBucketMigrationGCProgress updates the gc progress of a bucket whose gc has started and is not finished. It
+	// changes nothing in any other state.
 	UpdateBucketMigrationGCProgress(progressMeta MigrateBucketProgressMeta) error
 	// UpdateBucketMigrationMigratingProgress update bucket migration migrating progress
 	UpdateBucketMigrationMigratingProgress(bucketID uint64, gvgUnits uint32, gvgUnitsFinished uint32) error

@@ -955,19 +955,35 @@ func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) erro
 	if err != nil {
 		return err
 	}
-	// a bucket in this state is also picked up after a restart
+	moved := make([]uint64, 0, len(events))
 	for _, event := range events {
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, event.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING); err != nil {
-			return err
+		bucketID := event.BucketId.Uint64()
+		// a bucket whose gc has started is also picked up after a restart
+		started, startErr := s.manager.baseApp.GfSpDB().StartBucketMigrationGC(bucketID)
+		if startErr != nil {
+			return startErr
 		}
+		if started {
+			moved = append(moved, bucketID)
+			continue
+		}
+		// the bucket has a migration back to this SP; its end decides about the pieces that are here
+		migrating, checkErr := s.checkBucketFromChain(bucketID, storagetypes.BUCKET_STATUS_MIGRATING)
+		if checkErr != nil {
+			return checkErr
+		}
+		if !migrating {
+			return fmt.Errorf("the migration of bucket %d to this sp has not ended here yet", bucketID)
+		}
+		log.CtxInfow(ctx, "no gc for a bucket that migrates back", "complete_migration_bucket_event", event)
 	}
 	if err = s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(lastBlock); err != nil {
 		return err
 	}
 	s.lastSubscribedBlockHeightGC = lastBlock
-	for _, event := range events {
-		log.CtxInfow(ctx, "gc the bucket that has moved away", "complete_migration_bucket_event", event, "last_block", lastBlock)
-		go s.manager.GenerateGCBucketMigrationTask(ctx, event.BucketId.Uint64())
+	for _, bucketID := range moved {
+		log.CtxInfow(ctx, "gc the bucket that has moved away", "bucket_id", bucketID, "last_block", lastBlock)
+		go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
 	}
 	return nil
 }
