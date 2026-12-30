@@ -48,6 +48,13 @@ func (db *DB) UpdateObjectToSQL(ctx context.Context, object *models.Object) (str
 	return stat.SQL.String(), stat.Vars
 }
 
+// UpdateObjectColumnsToSQL writes the named columns of the object, also those with a zero value.
+func (db *DB) UpdateObjectColumnsToSQL(ctx context.Context, object *models.Object, columns ...string) (string, []interface{}) {
+	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(bsdb.GetObjectsTableName(object.BucketName)).
+		Where("object_id = ?", object.ObjectID).Select(columns).Updates(object).Statement
+	return stat.SQL.String(), stat.Vars
+}
+
 func (db *DB) UpdateObjectByBucketNameAndObjectNameToSQL(ctx context.Context, object *models.Object) (string, []interface{}) {
 	stat := db.Db.Session(&gorm.Session{DryRun: true}).Table(bsdb.GetObjectsTableName(object.BucketName)).
 		Where("bucket_name = ? AND removed=false", object.BucketName).Where(bsdb.ExactName("object_name", object.ObjectName)).Updates(object).Statement
