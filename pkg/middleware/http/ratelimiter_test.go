@@ -53,6 +53,7 @@ func TestLimit_FollowsTheMatchedRoute(t *testing.T) {
 		"parameter that no route needs":    {"/", testDomain, "/?a=1"},
 		"another host name":                {"/", "10.0.0.1:9033", "/"},
 		"parameter that only a Key names":  {"/bucket/?max-keys=1000", testDomain, "/bucket/?max-keys=1000"},
+		"line break in a bucket name":      {"/bucket/object?object-meta", testDomain, "/my%0Abucket/object?a=1&object-meta"},
 		"question mark in an object name":  {"/bucket/object", testDomain, "/bucket/a%3Fobject-meta?object-metaX=1"},
 		"last Key after one without limit": {"/", testDomain, "/"},
 	} {

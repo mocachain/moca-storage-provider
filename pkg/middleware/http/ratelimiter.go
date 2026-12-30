@@ -115,7 +115,7 @@ func NewAPILimiter(cfg *APILimiterConfig) error {
 		if path == "" {
 			continue
 		}
-		compiled, err := regexp.Compile(path)
+		compiled, err := regexp.Compile("(?s)" + path) // a dot stands for any character
 		if err != nil {
 			return fmt.Errorf("invalid Key %q in APIRateLimiter.PathPattern: %w", path, err)
 		}

@@ -518,7 +518,7 @@ Workers = 0
 # 2. Also we avoid to setup a too large or too small rate limit value.
 # 3. For upload/download APIs, it is diffiult to use a rate limit as a protect mechanism for the servers. Because the performance of upload/download interactions usually dependens on how large the file is processed.
 # 4. We tetatively setup 50~75 as the rate limit for the download/upload APIs and we can ajdust them once we have a better experience.
-# 5. A Key is matched with "/<bucket>/<object>?<query of the route>" in lower case, for the host of a bucket and for encoded URLs too. A ? in an object name is %3f there. The first match counts.
+# 5. A Key is matched with "/<bucket>/<object>?<query of the route>" in lower case, for the host of a bucket and for encoded URLs too. A ? in an object name is %3f there, and a dot in a Key stands for any character. The first match counts.
 #    The URL as the client sent it is matched as well, so a Key can use other query parameters. Start a Key with ^, or it also matches inside object names. End it with $ if it stands for one path: ^/status also matches /statuspage/x.
 
 # optional
@@ -541,11 +541,11 @@ PathPattern = [
     {Key = "^/.+/.+[?]offset.*", Method = "POST", Names = ["ResumablePutObject"]},
     {Key = "^/.+/.+[?]upload-context.*", Method = "GET", Names = ["QueryResumeOffset"]},
     {Key = "^/.+/.+[?]upload-progress.*", Method = "GET", Names = ["QueryUploadProgress"]},
-    {Key = "^/.+/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
+    {Key = "^/.+[?]bucket-meta.*", Method = "GET", Names = ["GetBucketMeta"]},
     {Key = "^/.+/.+[?]object-meta.*", Method = "GET", Names = ["GetObjectMeta"]},
     {Key = "^/.+/.+[?]object-policies.*", Method = "GET", Names = ["ListObjectPolicies"]},
     {Key = "^/.+[?]read-quota.*", Method = "GET", Names = ["GetBucketReadQuota"]},
-    {Key = "^/.+[?]list-read-quota.*", Method = "GET", Names = ["listBucketReadRecord"]},
+    {Key = "^/.+[?]list-read-record.*", Method = "GET", Names = ["listBucketReadRecord"]},
     {Key = "^/[?].*group-query.*", Method = "GET", Names = ["getGroupList"]},
     {Key = "^/[?].*objects-query.*", Method = "GET", Names = ["listObjectsByIDs"]},
     {Key = "^/[?].*buckets-query.*", Method = "GET", Names = ["listBucketsByIDs"]},
