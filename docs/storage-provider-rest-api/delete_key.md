@@ -8,6 +8,8 @@ title: Delete User Account Key
 
 This API is used to delete the current user account key records.
 
+A deleted key can't be registered on this SP for at least 8 days, also if it wasn't registered there before. Register a new key instead. The deletion counts for the SP that receives it: send it to every SP.
+
 See [off-chain authentication specification](../../guide/storage-provider/modules/authenticator.md)
 
 ## HTTP Request Format
@@ -42,7 +44,7 @@ The request does not have a query parameter.
 ### Request Body
 
 The request body need contains a list of public keys that need to be deleted. 
-The keys must be use comma to separate.
+The keys must be use comma to separate. Each key has 64 hexadecimal characters, and a request has at most 100 keys.
 E.g.  key_1,key_2,key_3
 
 

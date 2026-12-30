@@ -263,6 +263,10 @@ func getSampleRequestWithAuthSig(domain string, nonce string, eddsaPublicKey str
 }
 
 func getSampleRequestURLWithAuthSigV2(domain string, eddsaPublicKey string, validExpiryDate string) *http.Request {
+	return getRegistrationRequestV2(domain, eddsaPublicKey, time.Now().Format(ExpiryDateFormat), validExpiryDate)
+}
+
+func getRegistrationRequestV2(domain string, eddsaPublicKey string, issuedAt string, validExpiryDate string) *http.Request {
 	// Account information.
 	privateKey, _ := crypto.GenerateKey()
 
@@ -271,7 +275,7 @@ func getSampleRequestURLWithAuthSigV2(domain string, eddsaPublicKey string, vali
 
 	unSignedContent := UnsignedContentTemplateV2
 
-	unSignedContent = fmt.Sprintf(unSignedContent, domain, address.Hex(), eddsaPublicKey, domain, validExpiryDate, validExpiryDate)
+	unSignedContent = fmt.Sprintf(unSignedContent, domain, address.Hex(), eddsaPublicKey, domain, issuedAt, validExpiryDate)
 
 	log.Infof("unSignedContent is: %s", unSignedContent)
 	unSignedContentHash := accounts.TextHash([]byte(unSignedContent))
@@ -1059,6 +1063,50 @@ func TestUpdateUserPublicKeyV2Handler(t *testing.T) {
 	}
 }
 
+func TestUpdateUserPublicKeyV2HandlerIssueTime(t *testing.T) {
+	const day = 24 * time.Hour
+	now := time.Now()
+	tests := []struct {
+		name     string
+		issuedAt string
+		expiry   time.Time
+		status   int
+	}{
+		{"seven days from now", now.Format(ExpiryDateFormat), now.Add(7 * day), http.StatusOK},
+		{"seven days, the clock read twice", now.Add(-time.Hour).Format(ExpiryDateFormat), now.Add(7*day - time.Hour + time.Second), http.StatusOK},
+		{"seven days, with milliseconds", now.Add(-3 * day).UTC().Format("2006-01-02T15:04:05.000Z07:00"), now.Add(4 * day), http.StatusOK},
+		{"a clock that is 23 hours ahead", now.Add(23 * time.Hour).Format(ExpiryDateFormat), now.Add(2 * day), http.StatusOK},
+		{"nine days", now.Add(-3 * day).Format(ExpiryDateFormat), now.Add(6 * day), http.StatusBadRequest},
+		{"in 25 hours", now.Add(25 * time.Hour).Format(ExpiryDateFormat), now.Add(6 * day), http.StatusBadRequest},
+		{"in the year 9999", "9999-12-31T23:59:59Z", now.Add(6 * day), http.StatusBadRequest},
+		{"in the year 1", "0001-01-01T00:00:00Z", now.Add(6 * day), http.StatusBadRequest},
+		{"another format", now.Format(time.RFC1123), now.Add(6 * day), http.StatusBadRequest},
+		{"no time", "now", now.Add(6 * day), http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := gfspclient.NewMockGfSpClientAPI(gomock.NewController(t))
+			if tt.status == http.StatusOK {
+				client.EXPECT().UpdateUserPublicKeyV2(gomock.Any(), gomock.Any(), SampleDAppDomain, gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(true, nil)
+			}
+			gateway := &GateModular{env: gfspapp.EnvLocal, domain: testDomain, baseApp: &gfspapp.GfSpBaseApp{}}
+			gateway.baseApp.SetGfSpClient(client)
+
+			key, expiry := strings.Repeat("ab", ExpectedEddsaPubKeyLength/2), tt.expiry.Format(ExpiryDateFormat)
+			req := getRegistrationRequestV2(SampleDAppDomain, key, tt.issuedAt, expiry)
+			req.Header.Set(GnfdOffChainAuthAppDomainHeader, SampleDAppDomain)
+			req.Header.Set("Origin", SampleDAppDomain)
+			w := httptest.NewRecorder()
+			gateway.updateUserPublicKeyV2Handler(w, req)
+			assert.Equal(t, tt.status, w.Code, w.Body.String())
+			if tt.status != http.StatusOK {
+				assert.Contains(t, w.Body.String(), "50053")
+			}
+		})
+	}
+}
+
 func TestListUserPublicKeyV2Handler(t *testing.T) {
 	type fields struct {
 		mockGfSpClient *gfspclient.MockGfSpClientAPI
@@ -1231,11 +1279,12 @@ func TestDeleteUserPublicKeyV2HandlerAllowsSameAccountRequest(t *testing.T) {
 func TestDeleteUserPublicKeyV2HandlerAllowsLowercaseSameAccountRequest(t *testing.T) {
 	accountKey, err := crypto.GenerateKey()
 	assert.NoError(t, err)
-	accountAddress := strings.ToLower(crypto.PubkeyToAddress(accountKey.PublicKey).Hex())
+	registeredAddress := crypto.PubkeyToAddress(accountKey.PublicKey).Hex()
+	accountAddress := strings.ToLower(registeredAddress)
 
 	ctrl := gomock.NewController(t)
 	mockedClient := gfspclient.NewMockGfSpClientAPI(ctrl)
-	mockedClient.EXPECT().DeleteAuthKeysV2(gomock.Any(), accountAddress, SampleDAppDomain, []string{SamplePublicKey}).
+	mockedClient.EXPECT().DeleteAuthKeysV2(gomock.Any(), registeredAddress, SampleDAppDomain, []string{SamplePublicKey}).
 		Return(true, nil).Times(1)
 
 	gateway := &GateModular{
@@ -1258,6 +1307,53 @@ func TestDeleteUserPublicKeyV2HandlerAllowsLowercaseSameAccountRequest(t *testin
 	gateway.deleteUserPublicKeyV2Handler(recorder, req)
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
+}
+
+// The deletion names the account and the keys as a registration stores them.
+func TestDeleteUserPublicKeyV2HandlerNamesTheRegisteredKeys(t *testing.T) {
+	otherKey := strings.Repeat("ab", ExpectedEddsaPubKeyLength/2)
+	tests := []struct {
+		name   string
+		body   string
+		keys   []string
+		status int
+	}{
+		{"blanks around the keys", SamplePublicKey + ", " + otherKey + "\n", []string{SamplePublicKey, otherKey}, http.StatusOK},
+		{"empty keys", "," + SamplePublicKey + ",,", []string{SamplePublicKey}, http.StatusOK},
+		{"no key", "", nil, http.StatusOK},
+		{"with a prefix", SamplePublicKey + ",0x" + otherKey, nil, http.StatusBadRequest},
+		{"too short", SamplePublicKey[1:], nil, http.StatusBadRequest},
+		{"another character", SamplePublicKey[1:] + "g", nil, http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accountKey, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			address := crypto.PubkeyToAddress(accountKey.PublicKey).Hex()
+
+			client := gfspclient.NewMockGfSpClientAPI(gomock.NewController(t))
+			if tt.status == http.StatusOK {
+				client.EXPECT().DeleteAuthKeysV2(gomock.Any(), address, SampleDAppDomain, tt.keys).Return(true, nil)
+			}
+			gateway := &GateModular{env: gfspapp.EnvLocal, domain: testDomain, baseApp: &gfspapp.GfSpBaseApp{}}
+			gateway.baseApp.SetGfSpClient(client)
+
+			req := httptest.NewRequest(http.MethodPost, AuthDeleteKeysV2Path, strings.NewReader(tt.body))
+			req.Header.Set(GnfdUserAddressHeader, strings.TrimPrefix(address, "0x"))
+			req.Header.Set(GnfdOffChainAuthAppDomainHeader, SampleDAppDomain)
+			req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Minute).UTC().Format(ExpiryDateFormat))
+			signature, err := crypto.Sign(commonhttp.GetMsgToSignInGNFD1Auth(req), accountKey)
+			require.NoError(t, err)
+			req.Header.Set(GnfdAuthorizationHeader, commonhttp.Gnfd1Ecdsa+",Signature="+hex.EncodeToString(signature))
+
+			w := httptest.NewRecorder()
+			gateway.deleteUserPublicKeyV2Handler(w, req)
+			assert.Equal(t, tt.status, w.Code, w.Body.String())
+			if tt.status != http.StatusOK {
+				assert.Contains(t, w.Body.String(), "50052")
+			}
+		})
+	}
 }
 
 func TestDeleteUserPublicKeyV2HandlerRejectsAnOversizedBody(t *testing.T) {

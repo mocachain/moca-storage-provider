@@ -3,6 +3,7 @@ package authenticator
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	"github.com/mocachain/moca-storage-provider/util"
 	paymenttypes "github.com/mocachain/moca/v2/x/payment/types"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
@@ -46,6 +48,7 @@ var (
 	ErrInvalidPublicKeyLength            = gfsperrors.Register(module.AuthenticationModularName, http.StatusBadRequest, 20018, "The length of publicKeys must be less or equal to 100")
 	ErrPublicKeyNotExist                 = gfsperrors.Register(module.AuthenticationModularName, http.StatusBadRequest, 20019, "The publicKey was not registered")
 	ErrBucketIsRateLimited               = gfsperrors.Register(module.AuthenticationModularName, http.StatusBadRequest, 20020, "bucket is rate limited")
+	ErrPublicKeyRevoked                  = gfsperrors.Register(module.AuthenticationModularName, http.StatusBadRequest, 20021, "The publicKey was deleted, register a new one")
 )
 
 func ErrUnexpectedObjectStatusWithDetail(objectName string, expectedStatus storagetypes.ObjectStatus, actualStatus storagetypes.ObjectStatus) *gfsperrors.GfSpError {
@@ -236,6 +239,9 @@ func (a *AuthenticationModular) UpdateUserPublicKeyV2(ctx context.Context, accou
 	err := a.baseApp.GfSpDB().InsertAuthKeyV2(newRecord)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to UpdateUserPublicKeyV2 when saving key", "error", err)
+		if errors.Is(err, sqldb.ErrAuthKeyRevoked) {
+			return false, ErrPublicKeyRevoked
+		}
 		return false, err
 	}
 	log.CtxInfow(ctx, "succeed to UpdateUserPublicKeyV2")

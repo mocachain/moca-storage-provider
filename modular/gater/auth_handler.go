@@ -2,6 +2,7 @@ package gater
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	commonhash "github.com/mocachain/moca-common/go/hash"
 	commonhttp "github.com/mocachain/moca-common/go/http"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
+	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	modelgateway "github.com/mocachain/moca-storage-provider/model/gateway"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
@@ -29,6 +31,9 @@ const (
 	ExpiryDateFormat          string = time.RFC3339
 	ExpectedEddsaPubKeyLength int    = 64
 	SignedContentV2Pattern           = `(.+) wants you to sign in with your Moca Chain account:\n*(.+)\n*Register your identity public key (.+)\n*URI: (.+)\n*Version: (.+)\n*Chain ID: (.+)\n*Issued At: (.+)\n*Expiration Time: (.+)`
+	// maxIssueTimeOffset is added to MaxExpiryAgeInSec for the time from the issue to the expiry of a registration,
+	// for apps that read the clock once for each of the two.
+	maxIssueTimeOffset = time.Minute
 	// MaxAuthKeyListBodySize bounds a request body that carries a comma separated list
 	// of eddsa public keys. Each key is ExpectedEddsaPubKeyLength hex characters plus a
 	// separator, so this holds well over a hundred of them.
@@ -393,7 +398,7 @@ func (g *GateModular) listUserPublicKeyV2Handler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	userPublicKeys, err := g.baseApp.GfSpClient().ListAuthKeysV2(reqCtx.ctx, account, domain)
+	userPublicKeys, err := g.baseApp.GfSpClient().ListAuthKeysV2(reqCtx.ctx, reqCtx.account, domain)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to listUserPublicKeyV2", "error", err)
 		return
@@ -466,7 +471,11 @@ func (g *GateModular) deleteUserPublicKeyV2Handler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	publicKeys := strings.Split(string(data), ",")
+	publicKeys, err := parseAuthKeyList(string(data))
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to parse publicKeys from request body", "error", err)
+		return
+	}
 
 	// validate domain header
 	if domain == "" {
@@ -475,7 +484,7 @@ func (g *GateModular) deleteUserPublicKeyV2Handler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	result, err := g.baseApp.GfSpClient().DeleteAuthKeysV2(reqCtx.ctx, account, domain, publicKeys)
+	result, err := g.baseApp.GfSpClient().DeleteAuthKeysV2(reqCtx.ctx, reqCtx.account, domain, publicKeys)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to deleteUserPublicKeyV2", "error", err)
 		return
@@ -492,6 +501,22 @@ func (g *GateModular) deleteUserPublicKeyV2Handler(w http.ResponseWriter, r *htt
 	}
 	w.Header().Set(ContentTypeHeader, ContentTypeXMLHeaderValue)
 	w.Write(b)
+}
+
+// parseAuthKeyList returns the public keys of a comma separated list, without blanks around a key and without empty ones.
+func parseAuthKeyList(list string) ([]string, error) {
+	var publicKeys []string
+	for _, publicKey := range strings.Split(list, ",") {
+		publicKey = strings.TrimSpace(publicKey)
+		if publicKey == "" {
+			continue
+		}
+		if _, err := hex.DecodeString(publicKey); err != nil || len(publicKey) != ExpectedEddsaPubKeyLength {
+			return nil, ErrInvalidPublicKeyList
+		}
+		publicKeys = append(publicKeys, publicKey)
+	}
+	return publicKeys, nil
 }
 
 // parseSignedMsgAndSigFromRequest get sig for personal auth, it expects the auth string should look like "Signature=xxxxx,SignedMsg=xxx".
@@ -611,6 +636,8 @@ func (g *GateModular) verifySignedContent(signedContent string, expectedDomain s
 	return nil
 }
 
+// verifySignedContentV2 checks the signed text of a key registration. Its issue time is at most AuthKeyIssueAllowance
+// ahead of the clock, and its expiry date at most MaxExpiryAgeInSec after the issue time.
 func (g *GateModular) verifySignedContentV2(signedContent string, expectedDomain string, expectedPublicKey string, expectedExpiryDate string) error {
 	re := regexp.MustCompile(SignedContentV2Pattern)
 	patternMatches := re.FindStringSubmatch(signedContent)
@@ -620,6 +647,7 @@ func (g *GateModular) verifySignedContentV2(signedContent string, expectedDomain
 	// Extract variable values
 	dappDomain := patternMatches[1]
 	publicKey := patternMatches[3]
+	eip4361IssuedAt := patternMatches[7]
 	eip4361ExpirationTime := patternMatches[8]
 
 	if dappDomain != expectedDomain {
@@ -630,6 +658,14 @@ func (g *GateModular) verifySignedContentV2(signedContent string, expectedDomain
 	}
 	if eip4361ExpirationTime != expectedExpiryDate {
 		return ErrSignedMsgNotMatchExpiry
+	}
+	issuedAt, err := time.Parse(ExpiryDateFormat, strings.TrimSpace(eip4361IssuedAt))
+	if err != nil || time.Until(issuedAt) > corespdb.AuthKeyIssueAllowance {
+		return ErrInvalidIssueTime
+	}
+	expiryDate, err := time.Parse(ExpiryDateFormat, eip4361ExpirationTime)
+	if err != nil || expiryDate.Sub(issuedAt) > time.Duration(MaxExpiryAgeInSec)*time.Second+maxIssueTimeOffset {
+		return ErrInvalidIssueTime
 	}
 
 	return nil

@@ -180,6 +180,8 @@ Although we defined an expiry date for registered `EdDSA_public_K`, users might 
 To list a user's registered EdDSA account public keys in an SP, apps can invoke [SP API "list\_key"](../../../api/storage-provider-rest/list_key.md).
 To delete a user's registered EdDSA account public key in an SP, apps can invoke  [SP API "delete\_key"](../../../api/storage-provider-rest/delete_key.md)
 
+An SP refuses to register a deleted key, also one that wasn't registered there. It keeps the row of a deleted key for eight days and an hour, which is longer than any registration that it would have accepted at the deletion is valid: the issue time of a registration is at most 24 hours ahead of the SP's clock, and its expiry date at most seven days after the issue time. A deletion counts for the SP that receives it, so apps send it to every SP. The manager removes the rows of expired keys, and those of deleted keys after that time. When the modules run in processes of their own, upgrade the manager before the authenticator.
+
 ### Auth API Specification
 
 See [SP Auth Rest API Doc](../../../api/storage-provider-rest/README.md)

@@ -40,13 +40,15 @@ Update_key API expects `GNFD1-ETH-PERSONAL_SIGN` as [authentication type](README
 
 Application needs to popup wallet to let users sign for a text, which includes user's `EdDSA public key`, `Expiration Time` for SPs and other related information, so that users can understand what they sign for.
 
+For `/auth/update_key_v2`, `Issued At` and `Expiration Time` are ISO 8601 datetime strings. `Issued At` is the current time, and `Expiration Time` is at most 7 days after it. An `Issued At` that is more than 24 hours ahead of the SP's clock is refused.
+
 The text message to be signed by users can be formalized by following template:
 
 ```js
 var app_domain = "https://moca.dapp.cc"
 var account_address = "0x3d0a49B091ABF8940AD742c0139416cEB30CdEe0"
 var public_key = "4db642fe6bc2ceda2e002feb8d78dfbcb2879d8fe28e84e02b7a940bc0440083"
-var issue_time = "2023-04-28T16:25:24Z"
+var issue_time = "2023-04-27T16:25:24Z"   // the current time
 var expiry_time = "2023-04-28T16:25:24Z"
 var sp_addr1 = "0x70d1983A9A76C8d5d80c4cC13A801dc570890819"   // SP operator address
 var sp_name1 = "SP_001" // SP name, can be found in https://mocascan.com
