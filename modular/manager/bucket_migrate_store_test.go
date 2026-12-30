@@ -84,6 +84,7 @@ type migrateWorld struct {
 	quotaErr     error // what the source SP answers when it is asked for the quota of the bucket
 	postErr      error // what the source SP answers when it is told how a migration ended
 	completeErr  error // what this SP gets back for the transaction that completes the migration
+	bucketGone   bool  // the index has no bucket any more
 	destGVGs     []uint32
 	firstDestGVG uint32 // the id of the first of them, 77 if it is not set
 	preDeducts   int
@@ -236,6 +237,9 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 		func(context.Context, int64, bool, ...any) (*metadatatypes.Bucket, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
+			if w.bucketGone {
+				return nil, nil
+			}
 			return &metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{
 				Id: sdkmath.NewUint(migrateTestBucket), BucketName: "bucket", BucketStatus: w.bucketStatus,
 			}}, nil
@@ -535,6 +539,33 @@ func TestBucketMigrationCompletesOnlyItself(t *testing.T) {
 			require.Len(t, world.completeMsgs(), 1)
 		})
 	}
+}
+
+// A bucket is deleted when its last gvg is copied. The plan ends with the event of the cancelled migration, which the
+// subscribe loop sees later.
+func TestBucketMigrationEndsWithItsDeletedBucket(t *testing.T) {
+	store := newMigrateStore(t)
+	world := &migrateWorld{
+		bucketStatus: storagetypes.BUCKET_STATUS_MIGRATING, startBlock: 10,
+		gvgs: []*virtualgrouptypes.GlobalVirtualGroup{{Id: 18, FamilyId: 5, PrimarySpId: migrateTestSrcSP}},
+	}
+	process := world.start(t, store)
+	process.poll(world)
+	copied := process.task(t, 18)
+	copied.SetFinished(true)
+	world.set(func() { world.bucketGone = true })
+	require.ErrorIs(t, process.manager.HandleMigrateGVGTask(context.Background(), copied), errMigratingBucketDeleted)
+	require.True(t, process.inUse(77))
+
+	world.set(func() { world.cancelSeen = true })
+	process.poll(world)
+	_, err := process.scheduler.getExecutePlanByBucketID(migrateTestBucket)
+	require.Error(t, err)
+	require.False(t, process.inUse(77))
+	units, err := store.ListMigrateGVGUnitsByBucketID(migrateTestBucket)
+	require.NoError(t, err)
+	require.Empty(t, units)
+	require.Empty(t, world.completeMsgs())
 }
 
 // The gvgs that a migration copies into are in use from its start to its end, also after a restart.

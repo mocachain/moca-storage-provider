@@ -238,6 +238,9 @@ func (plan *BucketMigrateExecutePlan) QueryMigrateGVG(migrateKey string) (*spdb.
 	return gvgMeta, nil
 }
 
+// errMigratingBucketDeleted says that the index has no bucket for a plan. The event of the canceled migration ends the plan.
+var errMigratingBucketDeleted = errors.New("the bucket of the migration has been deleted")
+
 // send CompleteMigrateBucket to chain 1) empty bucket: gvgUnitMap is empty; 2) normal bucket
 func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx() error {
 	var (
@@ -257,11 +260,7 @@ func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx() error {
 		return err
 	}
 	if bucket == nil {
-		log.Debugw("send complete migrate bucket has been deleted", "bucket_id", plan.bucketID)
-		if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return err
-		}
-		return nil
+		return errMigratingBucketDeleted
 	}
 	var gvgMappings []*storagetypes.GVGMapping
 	for _, migrateGVGUnit := range plan.gvgUnitMap {
@@ -339,11 +338,7 @@ func (plan *BucketMigrateExecutePlan) rejectBucketMigration() error {
 		return err
 	}
 	if bucket == nil {
-		log.Debugw("reject bucket migration has been deleted", "bucket_id", plan.bucketID)
-		if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return err
-		}
-		return nil
+		return errMigratingBucketDeleted
 	}
 	rejectMigrateBucket := &storagetypes.MsgRejectMigrateBucket{
 		Operator:   plan.manager.baseApp.OperatorAddress(),
