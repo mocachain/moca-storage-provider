@@ -407,8 +407,9 @@ func TestObjectsSegmentsStats_IgnoresLateReportFromEarlierVersion(t *testing.T) 
 
 // An object can't be recovered. The GVG waits for it for an hour, until the object is not in the GVG any more.
 func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
-	sealed := &types0.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: types0.OBJECT_STATUS_SEALED}
-	discontinued := &types0.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: types0.OBJECT_STATUS_DISCONTINUED}
+	sealed := &types0.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 9, ObjectStatus: types0.OBJECT_STATUS_SEALED}
+	discontinued := &types0.ObjectInfo{Id: sdkmath.NewUint(1), PayloadSize: 9, ObjectStatus: types0.OBJECT_STATUS_DISCONTINUED}
+	empty := &types0.ObjectInfo{Id: sdkmath.NewUint(1), Version: 1, ObjectStatus: types0.OBJECT_STATUS_SEALED}
 	for name, tc := range map[string]struct {
 		object *types0.ObjectInfo
 		err    error
@@ -419,6 +420,7 @@ func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
 		"discontinued":                     {object: discontinued},
 		"discontinued, still in the index": {object: discontinued, listed: true},
 		"updated into another gvg":         {object: sealed},
+		"updated to an empty one":          {object: empty, listed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

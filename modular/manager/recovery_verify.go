@@ -23,19 +23,19 @@ const (
 	recoveryPieceReadTimeout = 30 * time.Second
 )
 
-// errRecoveryObjectDeleted means that the chain no longer has the object, or deletes it soon
-var errRecoveryObjectDeleted = errors.New("recovery object deleted or discontinued on chain")
+// errNothingToRecover means that the chain no longer has the object, deletes it soon, or has it without content
+var errNothingToRecover = errors.New("object deleted, discontinued or empty on chain")
 
-// queryRecoveryObject reads the object from the chain, errRecoveryObjectDeleted if it is gone or discontinued.
+// queryRecoveryObject reads the object from the chain, errNothingToRecover if it is gone, discontinued or empty.
 func (m *ManageModular) queryRecoveryObject(objectID uint64) (*storagetypes.ObjectInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryObjectQueryTimeout)
 	defer cancel()
 	object, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(objectID))
 	if err != nil && isNotFound(err) {
-		return nil, errRecoveryObjectDeleted
+		return nil, errNothingToRecover
 	}
-	if err == nil && object.GetObjectStatus() == storagetypes.OBJECT_STATUS_DISCONTINUED {
-		return nil, errRecoveryObjectDeleted
+	if err == nil && (object.GetObjectStatus() == storagetypes.OBJECT_STATUS_DISCONTINUED || object.GetPayloadSize() == 0) {
+		return nil, errNothingToRecover
 	}
 	return object, err
 }

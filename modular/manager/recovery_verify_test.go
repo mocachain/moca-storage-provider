@@ -164,8 +164,8 @@ func TestVerifyIntegrityEmptyObjectUsesUploadProtocolVector(t *testing.T) {
 func TestQueryRecoveryObjectTellsDeletionFromOtherErrors(t *testing.T) {
 	unavailable := status.Error(codes.Unavailable, "connection refused")
 	for _, tc := range []struct{ rpcErr, want error }{
-		{status.Error(codes.Unknown, "No such object: unknown request"), errRecoveryObjectDeleted},
-		{status.Error(codes.InvalidArgument, "No such object: invalid request"), errRecoveryObjectDeleted},
+		{status.Error(codes.Unknown, "No such object: unknown request"), errNothingToRecover},
+		{status.Error(codes.InvalidArgument, "No such object: invalid request"), errNothingToRecover},
 		{unavailable, unavailable},
 		{context.DeadlineExceeded, context.DeadlineExceeded},
 	} {
