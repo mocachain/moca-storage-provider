@@ -71,6 +71,11 @@ var (
 	// ErrNoObjectChecksums is returned for a normal upload to an object that was created or updated for a delegated upload.
 	ErrNoObjectChecksums = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50050, "the object has no checksums on chain because it was created or updated for a delegated upload: "+
 		"repeat the delegated upload (the resumable one for an update), or cancel the creation or update and start it again with checksums")
+	// ErrInvalidPublicKeyList is returned when a key in an auth-key request body is no eddsa public key.
+	ErrInvalidPublicKeyList = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50052, "each public key in the request body must have "+strconv.Itoa(ExpectedEddsaPubKeyLength)+" hexadecimal characters")
+	// ErrInvalidIssueTime is returned for a key registration whose signed text has an issue time that isn't accepted.
+	ErrInvalidIssueTime = gfsperrors.Register(module.GateModularName, http.StatusBadRequest, 50053, "The issue time in the signed message in "+GnfdAuthorizationHeader+" is incorrect. "+
+		"It is expected to be formatted in RFC3339, not to be in the future, and to be at most "+strconv.Itoa(int(MaxExpiryAgeInSec))+" seconds before the expiry date.")
 )
 
 func ErrEncodeResponseWithDetail(detail string) *gfsperrors.GfSpError {

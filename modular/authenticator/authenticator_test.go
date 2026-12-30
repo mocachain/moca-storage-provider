@@ -26,6 +26,7 @@ import (
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	paymenttypes "github.com/mocachain/moca/v2/x/payment/types"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -567,6 +568,16 @@ func TestAuthModular_UpdateUserPublicKeyV2_Err(t *testing.T) {
 	result, err := a.UpdateUserPublicKeyV2(context.Background(), userAddress, userDomain, publicKey, mockedData.ExpiryDate.UnixMilli())
 	assert.Equal(t, false, result)
 	assert.NotNil(t, err)
+}
+
+func TestAuthModular_UpdateUserPublicKeyV2_DeletedKey(t *testing.T) {
+	a := setup(t)
+	m := spdb.NewMockSPDB(gomock.NewController(t))
+	m.EXPECT().InsertAuthKeyV2(gomock.Any()).Return(sqldb.ErrAuthKeyRevoked)
+	a.baseApp.SetGfSpDB(m)
+	result, err := a.UpdateUserPublicKeyV2(context.Background(), "address", "domain", "key", time.Now().UnixMilli())
+	assert.False(t, result)
+	assert.Equal(t, ErrPublicKeyRevoked, err)
 }
 
 func TestAuthModular_VerifyGNFD2EddsaSignature(t *testing.T) {

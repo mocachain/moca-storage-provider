@@ -158,6 +158,51 @@ Deploy in this order:
 3. Deploy this SP version.
 
 
+## Who may send a sign request
+
+Every `GfSpSign` call needs a client certificate with a URI SAN in
+`SignerAuth.AllowedClientURIs`. The signer also knows which modules send each sign request
+type; the table is `signRequestSenders` in `base/gfspapp/signer_auth.go`:
+
+| Sender | Sign request types |
+| --- | --- |
+| `approver` | CreateBucketInfo, MigrateBucketInfo, CreateObjectInfo, GfspBucketMigrateInfo |
+| `gateway` | SignSecondarySpMigrationBucket, SignSwapOut, DelegateCreateObject, DelegateUpdateObjectContent |
+| `manager` | SealObjectInfo, SealObjectInfoV2, RejectObjectInfo, DiscontinueBucketInfo, CreateGlobalVirtualGroup, Deposit, DeleteGlobalVirtualGroup, CompleteMigrateBucket, RejectMigrateBucket, GfspBucketMigrateInfo, PeerApprovalRequest, SwapOut, CompleteSwapOut, CompleteSwapIn, CompleteSpExit |
+| `p2p` | PingMsg, PongMsg, GfspReplicatePieceApprovalTask |
+| `receiver` | SignSecondarySealBls |
+| `taskexecutor` | SealObjectInfo, SealObjectInfoV2, GfspReceivePieceTask, GfspRecoverPieceTask, GfspMigrateGvgTask |
+| `uploader` | RejectObjectInfo |
+| `command` (the `moca-sp` operator commands) | SpExit, SpStoragePrice, ReserveSwapIn, CancelSwapIn, CompleteSwapOut, CompleteSwapIn, CompleteSpExit |
+
+No module sends `GfspMigratePieceTask`.
+A request type that `signRequestSenders` doesn't list is refused for every client.
+`SignerAuth.ClientModules` maps a client URI to the modules that client runs. The signer then
+accepts from that client only the request types of those modules.
+
+- **All modules in one process, one certificate** (localup, the all-in-one deployment): leave
+  `ClientModules` unset. The one client may send every request type, as before. To keep the
+  `command` requests away from the process certificate, issue a second certificate for the
+  operator commands, list it with `['command']`, and list the process certificate with its
+  seven modules.
+- **One certificate per workload**: list each client with the modules of its `Server` setting
+  that appear in the table.
+- **Upgrades**: without `ClientModules` nothing changes. With it, upgrade the signer workload
+  first, because the table ships with the signer.
+
+A refused request fails with gRPC `PermissionDenied` naming the request type, is logged with
+the client URIs, and is counted in the `request_qps` metric under `signer_refused`.
+
+## Request content checks
+
+The chain derives the storage provider from the transaction sender, which is always the
+signer's own key, so a request cannot act for another SP. The signer checks the content that
+the chain does not check and that spends this SP's funds, in `modular/signer/signer.go`:
+
+- A GVG deposit, on create or top-up, uses the chain's deposit denom and is at most the stake
+  of a full family (`validateGVGDeposit`).
+- A top-up goes to a GVG whose primary SP is this SP (`checkDepositTarget`).
+
 ## SignReplicatePieceApproval
 
 The second params of SignReplicatePieceApproval is a task interface, the corresponding interface definition is shown below:

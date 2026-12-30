@@ -141,6 +141,9 @@ type OffChainAuthKey struct {
 	ModifiedTime time.Time
 }
 
+// AuthKeyIssueAllowance is how far the issue time of a key registration may be ahead of the clock of the storage provider.
+const AuthKeyIssueAllowance = 24 * time.Hour
+
 type OffChainAuthKeyV2 struct {
 	UserAddress string
 	Domain      string

@@ -914,7 +914,8 @@ func TestSealsInFlightSettledByAnotherSigner(t *testing.T) {
 	if again.hash != original {
 		t.Fatalf("got %s, want %s", again.hash, original)
 	}
-	env.requireSent(7)
+	// the other signer might have sent the same transaction again
+	env.requireExecuted(1)
 }
 
 func TestSealsInFlightRequestLeaves(t *testing.T) {

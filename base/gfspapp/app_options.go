@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -115,6 +116,7 @@ const (
 
 	SignerSuccess                           = "signer_success"
 	SignerFailure                           = "signer_failure"
+	SignerRefused                           = "signer_refused"
 	SignerSuccessBucketApproval             = "signer_bucket_approval_success"
 	SignerFailureBucketApproval             = "signer_bucket_approval_failure"
 	SignerSuccessMigrateBucketApproval      = "signer_migrate_bucket_approval_success"
@@ -240,7 +242,7 @@ func DefaultStaticOption(app *GfSpBaseApp, cfg *gfspconfig.GfSpConfig) error {
 	}
 	app.grpcClientCredentials = clientCredentials
 	app.newRPCServer(serverCredentials, cfg.EnableGRPCReflection, grpc.ChainUnaryInterceptor(
-		signerAuthUnaryInterceptor(cfg.SignerAuth.AllowedClientURIs),
+		signerAuthUnaryInterceptor(cfg.SignerAuth),
 	))
 	return nil
 }
@@ -249,6 +251,18 @@ func validateSignerAuthConfig(servers []string, cfg gfspconfig.SignerAuthConfig)
 	for _, server := range servers {
 		if strings.EqualFold(server, coremodule.SignModularName) && len(cfg.AllowedClientURIs) == 0 {
 			return errors.New("SignerAuth.AllowedClientURIs is required for signer")
+		}
+	}
+	senders := signSenders()
+	for uri, modules := range cfg.ClientModules {
+		if !slices.Contains(cfg.AllowedClientURIs, uri) {
+			return fmt.Errorf("SignerAuth.ClientModules lists %q, which is not in SignerAuth.AllowedClientURIs", uri)
+		}
+		for _, module := range modules {
+			if !slices.Contains(senders, module) {
+				return fmt.Errorf("SignerAuth.ClientModules lists %q for %q; the modules that send sign requests are %v",
+					module, uri, senders)
+			}
 		}
 	}
 	return nil
