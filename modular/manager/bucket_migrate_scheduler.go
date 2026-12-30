@@ -1548,6 +1548,14 @@ func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask)
 		log.Errorw("failed to push task to migrate gvg queue", "task", task, "error", err)
 		return err
 	}
+	if task.GetFinished() {
+		// its task has left the queue: a unit that can't be saved as migrated gets another one
+		defer func() {
+			if migrateExecuteUnit.MigrateStatus == Migrating {
+				migrateExecuteUnit.MigrateStatus = WaitForMigrate
+			}
+		}()
+	}
 	migrateKey := MakeBucketMigrateKey(migrateExecuteUnit.BucketID, migrateExecuteUnit.SrcGVG.GetId())
 
 	if err = executePlan.manager.baseApp.GfSpDB().UpdateMigrateGVGMigratedBytesSize(migrateKey, task.GetMigratedBytesSize()); err != nil {
@@ -1592,6 +1600,7 @@ func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask)
 			return err
 		}
 		migrateExecuteUnit.LastMigratedObjectID = task.GetLastMigratedObjectID()
+		migrateExecuteUnit.MigratedBytesSize = task.GetMigratedBytesSize()
 	}
 	return nil
 }

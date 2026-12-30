@@ -52,7 +52,7 @@ type BucketMigrateGVGExecuteUnit struct {
 	DestGVG  *virtualgrouptypes.GlobalVirtualGroup
 	// TaskCreateTime is the create time of the task that is pushed for the unit.
 	TaskCreateTime int64
-	// MigratedBytesSize is the size that was saved as migrated when the unit was loaded.
+	// MigratedBytesSize is the size that is migrated up to LastMigratedObjectID.
 	MigratedBytesSize uint64
 }
 

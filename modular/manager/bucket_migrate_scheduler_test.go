@@ -456,6 +456,63 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 
 var errNotAsked = errors.New("the source sp is not asked in this round")
 
+// When the report of a copied gvg can't be saved, the gvg gets another task, which goes on from the last saved object.
+func TestUpdateMigrateProgressSchedulesAnUnsavedGVGAgain(t *testing.T) {
+	for _, failing := range []string{"the size", "the status"} {
+		t.Run(failing, func(t *testing.T) {
+			manager := setup(t)
+			manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
+			db := spdb.NewMockSPDB(gomock.NewController(t))
+			manager.baseApp.SetGfSpDB(db)
+			s := &BucketMigrateScheduler{manager: manager, executePlanIDMap: make(map[uint64]*BucketMigrateExecutePlan)}
+			manager.bucketMigrateScheduler = s
+			srcSP := &sptypes.StorageProvider{Id: 2, TotalDeposit: sdkmath.ZeroInt()}
+			gvg := func(id uint32) *virtualgrouptypes.GlobalVirtualGroup {
+				return &virtualgrouptypes.GlobalVirtualGroup{Id: id, TotalDeposit: sdkmath.ZeroInt()}
+			}
+			plan := newBucketMigrateExecutePlan(manager, 7, s, srcSP)
+			plan.gvgUnitMap[18] = newBucketMigrateGVGExecuteUnit(7, gvg(18), srcSP, nil, WaitForMigrate, 0, gvg(77))
+			s.executePlanIDMap[7] = plan
+			queued := func() *gfsptask.GfSpMigrateGVGTask {
+				found := manager.migrateGVGQueue.PopByKey(gfsptask.GfSpMigrateGVGTaskKey(18, 7, piecestore.PrimarySPRedundancyIndex))
+				require.NotNil(t, found)
+				require.NoError(t, manager.migrateGVGQueue.Push(found))
+				copied := *found.(*gfsptask.GfSpMigrateGVGTask)
+				return &copied
+			}
+
+			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrating)).Return(nil).Times(2)
+			db.EXPECT().UpdateBucketMigrationProgress(uint64(7), gomock.Any()).Return(nil).Times(2)
+			plan.schedule()
+			db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(300)).Return(nil)
+			db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(gomock.Any(), uint64(40)).Return(nil)
+			report := queued()
+			report.SetLastMigratedObjectID(40)
+			report.SetMigratedBytesSize(300)
+			require.NoError(t, s.UpdateMigrateProgress(report))
+
+			report = queued()
+			report.SetLastMigratedObjectID(90)
+			report.SetMigratedBytesSize(500)
+			report.SetFinished(true)
+			if failing == "the size" {
+				db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(500)).Return(mockErr)
+			} else {
+				db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(500)).Return(nil)
+				db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(mockErr)
+			}
+			require.ErrorIs(t, s.UpdateMigrateProgress(report), mockErr)
+			require.Zero(t, manager.migrateGVGQueue.Len())
+
+			plan.schedule()
+			again := queued()
+			require.False(t, again.GetFinished())
+			require.Equal(t, uint64(40), again.GetLastMigratedObjectID())
+			require.Equal(t, uint64(300), again.GetMigratedBytesSize())
+		})
+	}
+}
+
 // A report on a migrate gvg task counts only for the task that the running plan of the bucket has pushed. The report
 // of another task with the same key, which is what the job of an earlier migration of the bucket sends, is refused
 // and leaves the plan and its task in the queue as they are.
