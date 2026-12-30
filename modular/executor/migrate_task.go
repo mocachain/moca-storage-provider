@@ -196,6 +196,9 @@ func (e *ExecuteModular) doObjectMigrationRetry(ctx context.Context, gvgTask cor
 		srcGvgID = gvgTask.GetSrcGvg().GetId()
 		err      error
 	)
+	if object.GetObject().GetObjectInfo().GetPayloadSize() == 0 { // it has no pieces
+		return nil
+	}
 	for retry := 0; retry < e.maxObjectMigrationRetry; retry++ {
 		// when cancel migrate bucket, the dest sp event may be slower than src sp, so we retry this migration
 		if err = e.doObjectMigration(ctx, gvgTask, bucketID, object); err != nil {
