@@ -72,9 +72,16 @@ type rateLimiterWithName struct {
 
 // pathPattern holds the limits of the requests with one method whose path matches.
 type pathPattern struct {
+	method  string
+	path    *regexp.Regexp
+	limits  []MemoryLimiterConfig
+	ofRoute bool // it is the first one that matches the text of a route
+}
+
+// routeMethod is a route together with one of its methods.
+type routeMethod struct {
+	route  *mux.Route
 	method string
-	path   *regexp.Regexp
-	limits []MemoryLimiterConfig
 }
 
 // hostPattern holds the limits of the requests whose host matches.
@@ -88,6 +95,7 @@ type apiLimiter struct {
 	apiLimits    map[string][]MemoryLimiterConfig // host-path in lower case => limits
 	hostPatterns []hostPattern
 	pathPatterns []pathPattern
+	ofRoutes     map[routeMethod]int // index of the path pattern of each route, -1 for none
 	ipLimit      IPLimitConfig
 	ipResolver   *ipResolver
 }
@@ -165,6 +173,45 @@ func checkRates(cfg *APILimiterConfig) error {
 	return nil
 }
 
+// routeVariable matches a variable in the template of a route, like {object:.+}.
+var routeVariable = regexp.MustCompile(`{([^:{}]+)(:[^{}]*)?}`)
+
+// routeText returns the text that stands for all requests of a route, like
+// /{bucket}/{object}?object-meta=. It is the same for the path and for the host of a bucket.
+func routeText(route *mux.Route) string {
+	text, _ := route.GetPathTemplate() // empty for a route that takes any path on the host of a bucket
+	if _, err := route.GetHostTemplate(); err == nil {
+		text = "/{bucket}" + text
+	}
+	if queries, _ := route.GetQueriesTemplates(); len(queries) > 0 {
+		text += "?" + strings.Join(queries, "&")
+	}
+	return strings.ToLower(routeVariable.ReplaceAllString(text, "{$1}"))
+}
+
+// assignRoutes looks up the path pattern of each route, and returns the names of the routes without one.
+func (a *apiLimiter) assignRoutes(router *mux.Router) ([]string, error) {
+	a.ofRoutes = make(map[routeMethod]int)
+	var without []string
+	err := router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		methods, _ := route.GetMethods() // none for the parent of other routes
+		text := routeText(route)
+		for _, method := range methods {
+			i := slices.IndexFunc(a.pathPatterns, func(p pathPattern) bool {
+				return strings.EqualFold(p.method, method) && p.path.MatchString(text)
+			})
+			a.ofRoutes[routeMethod{route, method}] = i
+			if i >= 0 {
+				a.pathPatterns[i].ofRoute = true
+			} else if !slices.Contains(without, route.GetName()) {
+				without = append(without, route.GetName())
+			}
+		}
+		return nil
+	})
+	return without, err
+}
+
 // requestHosts returns the host as the client sent it, and without a port and a final dot, in lower case.
 func requestHosts(r *http.Request) []string {
 	host := strings.ToLower(r.Host)
@@ -212,10 +259,16 @@ func (a *apiLimiter) findLimiter(r *http.Request) []rateLimiterWithName {
 	if _, err := mux.CurrentRoute(r).GetHostTemplate(); err == nil {
 		bucketPath = "/" + strings.ToLower(mux.Vars(r)["bucket"])
 	}
+	own, assigned := a.ofRoutes[routeMethod{mux.CurrentRoute(r), r.Method}]
 	for _, text := range texts {
-		for _, p := range a.pathPatterns {
+		for i, p := range a.pathPatterns {
+			// the pattern of a route is for all requests of that route, and for no other request
+			if assigned && p.ofRoute && i != own {
+				continue
+			}
 			// to find a limiter, the request path and request method shall both match the pattern
-			if !strings.EqualFold(p.method, r.Method) || !p.path.MatchString(bucketPath+text) {
+			matches := strings.EqualFold(p.method, r.Method) && p.path.MatchString(bucketPath+text)
+			if !matches && !(assigned && i == own) {
 				continue
 			}
 			add(p.limits)
@@ -280,7 +333,17 @@ func (t *apiLimiter) HTTPAllow(ctx context.Context, r *http.Request) bool {
 	return true
 }
 
-func Limit() func(http.Handler) http.Handler {
+// Limit returns the middleware that applies the limits. The router has to have all its routes.
+func Limit(router *mux.Router) func(http.Handler) http.Handler {
+	if limiter != nil {
+		without, err := limiter.assignRoutes(router)
+		if err != nil {
+			log.Errorw("failed to look up the limits of the routes", "error", err)
+		}
+		if len(without) > 0 {
+			log.Warnw("routes that no Key in APIRateLimiter.PathPattern matches", "routes", without)
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !limiter.Allow(context.Background(), r) {

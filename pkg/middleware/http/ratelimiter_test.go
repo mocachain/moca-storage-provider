@@ -22,26 +22,27 @@ func newLimitedRouter(t *testing.T) *mux.Router {
 	require.NoError(t, NewAPILimiter(&APILimiterConfig{
 		PathPattern: map[string][]MemoryLimiterConfig{
 			"GET-^/my file":               limit("File"),
+			"GET-^/own-bucket/.+":         limit("OwnBucket"),
 			"GET-^/.+/.+[?]object-meta.*": limit("ObjectMeta"),
 			"GET-^/.+[?].*max-keys=1000":  limit("LongList"),
 			"GET-^/.+/.+":                 limit("Object"),
 			"GET-^/$":                     limit("Buckets"),
 		},
 		// the empty entry stands for a pattern without a limit
-		PathSequence: []string{"", "GET-^/my file", "GET-^/.+/.+[?]object-meta.*", "GET-^/.+[?].*max-keys=1000", "GET-^/.+/.+", "GET-^/$"},
+		PathSequence: []string{"", "GET-^/my file", "GET-^/own-bucket/.+", "GET-^/.+/.+[?]object-meta.*", "GET-^/.+[?].*max-keys=1000", "GET-^/.+/.+", "GET-^/$"},
 	}))
 
 	ok := func(http.ResponseWriter, *http.Request) {}
 	router := mux.NewRouter()
 	bucketHost := router.Host("{bucket:.+}." + testDomain).Subrouter()
-	router.Path("/my file").HandlerFunc(ok)
+	router.Path("/my file").Methods(http.MethodGet).HandlerFunc(ok)
 	for _, r := range []*mux.Router{bucketHost, router.PathPrefix("/{bucket}").Subrouter()} {
-		r.Path("/{object:.+}").Queries("object-meta", "").HandlerFunc(ok)
-		r.Path("/{object:.+}").HandlerFunc(ok)
-		r.Path("/").HandlerFunc(ok)
+		r.Path("/{object:.+}").Methods(http.MethodGet).Queries("object-meta", "").HandlerFunc(ok)
+		r.Path("/{object:.+}").Methods(http.MethodGet).HandlerFunc(ok)
+		r.Path("/").Name("List").Methods(http.MethodGet).HandlerFunc(ok)
 	}
-	router.Path("/").HandlerFunc(ok)
-	router.Use(Limit())
+	router.Path("/").Methods(http.MethodGet).HandlerFunc(ok)
+	router.Use(Limit(router))
 	return router
 }
 
@@ -56,6 +57,9 @@ func TestLimit_FollowsTheMatchedRoute(t *testing.T) {
 		"line break in a bucket name":      {"/bucket/object?object-meta", testDomain, "/my%0Abucket/object?a=1&object-meta"},
 		"question mark in an object name":  {"/bucket/object", testDomain, "/bucket/a%3Fobject-meta?object-metaX=1"},
 		"last Key after one without limit": {"/", testDomain, "/"},
+		"bucket named like a fixed route":  {"/bucket/object", testDomain, "/my%20file/object"},
+		"object that completes a route":    {"/bucket/object", "my file." + testDomain, "/object"},
+		"Key of one bucket":                {"/own-bucket/object", "own-bucket." + testDomain, "/a?object-meta"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			router := newLimitedRouter(t)
@@ -70,6 +74,31 @@ func TestLimit_FollowsTheMatchedRoute(t *testing.T) {
 			assert.Equal(t, http.StatusTooManyRequests, get(tt.secondHost, tt.second))
 		})
 	}
+}
+
+func TestLimit_KeepsOtherRequestsApart(t *testing.T) {
+	for name, tt := range map[string]struct{ first, second string }{
+		"bucket named like a fixed route": {"/my%20file/object", "/my%20file"},
+		"Key of one bucket":               {"/own-bucket/object", "/bucket/object"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := newLimitedRouter(t)
+			for _, target := range []string{tt.first, tt.second} {
+				r := httptest.NewRequest(http.MethodGet, target, http.NoBody)
+				r.Host = testDomain
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				assert.Equal(t, http.StatusOK, w.Code, target)
+			}
+		})
+	}
+}
+
+func TestAssignRoutes_ReturnsRoutesWithoutKey(t *testing.T) {
+	router := newLimitedRouter(t) // no Key matches /{bucket}/
+	without, err := limiter.assignRoutes(router)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"List"}, without)
 }
 
 // Every limit allows two requests. The host limit is for sp.example.com and the hosts of its buckets.
@@ -114,7 +143,7 @@ func TestLimit_FollowsHostsAndNames(t *testing.T) {
 			for _, path := range []string{"/status", "/health"} {
 				router.Path(path).HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 			}
-			router.Use(Limit())
+			router.Use(Limit(router))
 			get := func(request [2]string) int {
 				r := httptest.NewRequest(http.MethodGet, request[1], http.NoBody)
 				r.Host = request[0]
