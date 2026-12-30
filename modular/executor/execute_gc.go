@@ -10,6 +10,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
@@ -249,6 +250,12 @@ func (gc *GCWorker) isTakingOver(gvg *virtualgrouptypes.GlobalVirtualGroup, redu
 	return unit.SrcSPID == holder && unit.DestSPID == spID
 }
 
+// isCanceled reports whether the manager has answered a report with ErrCanceledTask. The error comes with the
+// response, so it is another value with the same code.
+func isCanceled(err error) bool {
+	return gfsperrors.MakeGfSpError(err).GetInnerCode() == manager.ErrCanceledTask.GetInnerCode()
+}
+
 func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {
 	done, err := e.gcDeletedObjects(ctx, task)
 	if done {
@@ -286,7 +293,7 @@ func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCO
 			}
 			task.SetCurrentBlockNumber(uint64(object.GetUpdateAt()))
 			metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
-			if errors.Is(e.ReportTask(ctx, task), manager.ErrCanceledTask) {
+			if isCanceled(e.ReportTask(ctx, task)) {
 				log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
 				return false, nil
 			}
@@ -421,7 +428,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 	reportProgress := func() bool {
 		reportErr := e.ReportTask(ctx, task)
 		log.CtxDebugw(ctx, "gc object task report progress", "task_info", task.Info(), "error", reportErr)
-		return errors.Is(reportErr, manager.ErrCanceledTask)
+		return isCanceled(reportErr)
 	}
 	defer func() {
 		task.SetTotalGvgNum(gvgTotalNum)

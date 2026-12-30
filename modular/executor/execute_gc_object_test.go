@@ -9,14 +9,17 @@ import (
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/modular/manager"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
@@ -34,6 +37,8 @@ type gcObjectRun struct {
 	deleted []string
 	// reported has the current block and the last deleted object id of each report of the task.
 	reported [][2]uint64
+	// answer is what the manager answers to a report.
+	answer error
 }
 
 func newGCObjectRun(t *testing.T) *gcObjectRun {
@@ -44,7 +49,7 @@ func newGCObjectRun(t *testing.T) *gcObjectRun {
 	r.client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.Task) error {
 		gcTask := task.(coretask.GCObjectTask)
 		r.reported = append(r.reported, [2]uint64{gcTask.GetCurrentBlockNumber(), gcTask.GetLastDeletedObjectId()})
-		return nil
+		return r.answer
 	}).AnyTimes()
 	r.e.baseApp.SetGfSpClient(r.client)
 
@@ -191,4 +196,22 @@ func TestGCObjectTaskStaysOpenIfADeleteFails(t *testing.T) {
 	assert.Equal(t, slices.Concat(allOf(7), []string{"s8_"}), r.deleted)
 	assert.ErrorContains(t, task.Error(), "request timeout")
 	assert.Equal(t, uint64(5), task.GetCurrentBlockNumber())
+}
+
+// The task stops after a report that the manager answers with ErrCanceledTask. The answer comes out of a response, so it
+// is a copy of that error.
+func TestGCObjectTaskStopsWhenItIsCanceled(t *testing.T) {
+	r := newGCObjectRun(t)
+	data, err := manager.ErrCanceledTask.Marshal()
+	require.NoError(t, err)
+	answer := &gfsperrors.GfSpError{}
+	require.NoError(t, answer.Unmarshal(data))
+	r.answer = answer
+	r.list(1, 2000, []*metadatatypes.Object{deletedObject(1, 300, 0), deletedObject(2, 400, 0)}, 2000)
+
+	task := &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{}, StartBlockNumber: 1, EndBlockNumber: 2000}
+	r.e.HandleGCObjectTask(context.Background(), task)
+
+	assert.Equal(t, allOf(1), r.deleted)
+	assert.LessOrEqual(t, task.GetCurrentBlockNumber(), task.GetEndBlockNumber())
 }

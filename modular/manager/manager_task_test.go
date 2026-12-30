@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -578,6 +579,81 @@ func TestManageModular_HandleGCObjectTask_FinishesWithItsRow(t *testing.T) {
 	require.True(t, m.gcObjectQueue.Has(finished.Key()))
 	require.NoError(t, m.HandleGCObjectTask(context.Background(), finished))
 	require.False(t, m.gcObjectQueue.Has(finished.Key()))
+}
+
+// Two runs of a gc object task report. The run that is behind is canceled, and the task stays in the queue for the other.
+func TestManageModular_HandleGCObjectTask_CancelsTheRunThatIsBehind(t *testing.T) {
+	m := setup(t)
+	m.gcObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	m.baseApp.SetGfSpDB(db)
+	run := func(block uint64) *gfsptask.GfSpGCObjectTask {
+		return &gfsptask.GfSpGCObjectTask{Task: &gfsptask.GfSpTask{MaxRetry: 3}, StartBlockNumber: 1, EndBlockNumber: 10, CurrentBlockNumber: block}
+	}
+	require.NoError(t, m.gcObjectQueue.Push(run(7)))
+
+	require.ErrorIs(t, m.HandleGCObjectTask(context.Background(), run(3)), ErrCanceledTask)
+
+	queued := m.gcObjectQueue.PopByKey(run(7).Key())
+	require.NotNil(t, queued)
+	require.Equal(t, uint64(7), queued.(*gfsptask.GfSpGCObjectTask).GetCurrentBlockNumber())
+	require.NoError(t, m.gcObjectQueue.Push(queued))
+	db.EXPECT().DeleteGCObjectProgress(run(11).Key().String()).Return(nil)
+	require.NoError(t, m.HandleGCObjectTask(context.Background(), run(11)))
+}
+
+// The tasks of a full queue keep their places while they report their progress and the manager tries to hand out the next
+// block range.
+func TestManageModular_HandleGCObjectTask_KeepsItsPlaceInAFullQueue(t *testing.T) {
+	const tasks, reports = 4, 1000
+	ctx := context.Background()
+	m := setup(t)
+	m.gcObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", tasks)
+	m.gcBlockHeight, m.gcObjectBlockInterval = 1_000_000, 1000
+	ctrl := gomock.NewController(t)
+	chain := consensus.NewMockConsensus(ctrl)
+	chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(1)<<40, nil).AnyTimes()
+	m.baseApp.SetConsensus(chain)
+	db := spdb.NewMockSPDB(ctrl)
+	db.EXPECT().InsertGCObjectProgress(gomock.Any()).Return(nil).AnyTimes()
+	db.EXPECT().DeleteGCObjectProgress(gomock.Any()).Return(nil).AnyTimes()
+	db.EXPECT().UpdateGCObjectProgress(gomock.Any()).Return(nil).Times(tasks * reports)
+	m.baseApp.SetGfSpDB(db)
+	run := func(id, block uint64) *gfsptask.GfSpGCObjectTask {
+		start := id * 10 * reports
+		return &gfsptask.GfSpGCObjectTask{
+			Task: &gfsptask.GfSpTask{MaxRetry: 3, Timeout: 600}, StartBlockNumber: start, EndBlockNumber: start + 2*reports, CurrentBlockNumber: start + block,
+		}
+	}
+	for id := range uint64(tasks) {
+		require.NoError(t, m.gcObjectQueue.Push(run(id, 0)))
+	}
+
+	var runs, ticks sync.WaitGroup
+	done := make(chan struct{})
+	ticks.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				m.pushGCObjectTask(ctx)
+			}
+		}
+	})
+	for id := range uint64(tasks) {
+		runs.Go(func() {
+			for block := range uint64(reports) {
+				if !assert.NoError(t, m.HandleGCObjectTask(ctx, run(id, block+1)), "task %d, report %d", id, block) {
+					return
+				}
+			}
+		})
+	}
+	runs.Wait()
+	close(done)
+	ticks.Wait()
+	require.Equal(t, uint64(1_000_000), m.gcBlockHeight, "no room for another range")
 }
 
 func TestManageModular_PickVirtualGroupFamily(t *testing.T) {

@@ -80,6 +80,7 @@ type ManageModular struct {
 	sealQueue                 taskqueue.TQueueOnStrategyWithLimit
 	receiveQueue              taskqueue.TQueueOnStrategyWithLimit
 	gcObjectQueue             taskqueue.TQueueOnStrategyWithLimit
+	gcObjectQueueMux          sync.Mutex // makes one step of each report of a gc object task and each push of a new one
 	gcZombieQueue             taskqueue.TQueueOnStrategyWithLimit
 	gcMetaQueue               taskqueue.TQueueOnStrategyWithLimit
 	gcBucketMigrationQueue    taskqueue.TQueueOnStrategyWithLimit
@@ -502,7 +503,10 @@ func (m *ManageModular) pushGCObjectTask(ctx context.Context) {
 		log.CtxErrorw(ctx, "failed to init the gc object task", "error", err)
 		return
 	}
-	if err = m.gcObjectQueue.Push(task); err != nil {
+	m.gcObjectQueueMux.Lock()
+	err = m.gcObjectQueue.Push(task)
+	m.gcObjectQueueMux.Unlock()
+	if err != nil {
 		deleteErr := m.baseApp.GfSpDB().DeleteGCObjectProgress(task.Key().String())
 		log.CtxErrorw(ctx, "failed to push gc object task", "task_info", task.Info(), "error", err, "delete_error", deleteErr)
 		return
