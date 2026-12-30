@@ -827,6 +827,7 @@ type VerifyGVGScheduler struct {
 	gvgID                uint32
 	redundancyIndex      int32
 	curStartAfter        uint64
+	chainHeight          uint64                     // of the current pass, 0 before its start
 	verifyFailedObjects  map[uint64]struct{}        // of the current pass
 	verifySuccessObjects map[objectVersion]struct{} // cache
 	verified             *atomic.Uint64             // counts verifySuccessObjects over all GVGs of the slot
@@ -868,6 +869,9 @@ func (s *VerifyGVGScheduler) Start() {
 		}
 		if gvgStats.Status != spdb.Processed {
 			log.Infow("Wait for all objects in GVG to be processed")
+			continue
+		}
+		if s.curStartAfter == 0 && !s.indexCaughtUp() {
 			continue
 		}
 		objects, err := s.manager.baseApp.GfSpClient().ListObjectsInGVG(context.Background(), gvgStats.VirtualGroupID, s.curStartAfter, verifyGVGQueryLimit)
@@ -949,6 +953,7 @@ func (s *VerifyGVGScheduler) Start() {
 				log.Errorw("remaining objects need to be discontinue", "gvg_id", s.gvgID, "objects_count", needDiscontinueCount)
 			}
 			// the next pass lists the objects that the GVG has by then
+			s.chainHeight = 0
 			clear(s.verifyFailedObjects)
 		}
 
@@ -961,6 +966,32 @@ func (s *VerifyGVGScheduler) Start() {
 			s.curStartAfter = objectID
 		}
 	}
+}
+
+// indexCaughtUp reports whether the block index has reached the height that the chain had at the start of the pass, so
+// that the pass sees every object that was sealed before it.
+func (s *VerifyGVGScheduler) indexCaughtUp() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryObjectQueryTimeout)
+	defer cancel()
+	if s.chainHeight == 0 {
+		height, err := s.manager.baseApp.Consensus().CurrentHeight(ctx)
+		if err != nil {
+			log.Errorw("failed to get the chain height", "gvg_id", s.gvgID, "error", err)
+			return false
+		}
+		s.chainHeight = height
+	}
+	spID, err := s.manager.getSPID()
+	if err != nil {
+		log.Errorw("failed to get self sp id", "error", err)
+		return false
+	}
+	// the index refuses a height that it has not reached
+	if _, err = s.manager.baseApp.GfSpClient().ListSpExitEvents(ctx, s.chainHeight, spID); err != nil {
+		log.Infow("wait for the block index to reach the chain", "gvg_id", s.gvgID, "chain_height", s.chainHeight, "error", err)
+		return false
+	}
+	return true
 }
 
 // verifyObject checks one object of the GVG and records it as failed if this SP does not hold it.

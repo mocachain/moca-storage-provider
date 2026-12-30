@@ -188,6 +188,7 @@ func newSwapInRun(t *testing.T, m *ManageModular, vgfID, gvgID uint32) *swapInRu
 		return nil
 	}).AnyTimes()
 	db.EXPECT().GetRecoverFailedObjects(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	indexAtChain(con, client)
 	return run
 }
 

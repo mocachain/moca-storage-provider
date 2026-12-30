@@ -428,6 +428,7 @@ func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
 				m.baseApp.SetGfSpDB(db)
 				m.baseApp.SetConsensus(con)
 				m.baseApp.SetGfSpClient(spClient)
+				indexAtChain(con, spClient)
 				start := time.Now()
 				left := func() bool { return time.Since(start) > time.Hour }
 				progress, completed := spdb.RecoverGVGStats{Status: spdb.Processed}, time.Duration(0)
@@ -468,4 +469,43 @@ func TestVerifyGVGSchedulerStart_WaitsForObjectsToBeDiscontinued(t *testing.T) {
 			})
 		})
 	}
+}
+
+// indexAtChain makes the block index as high as the chain.
+func indexAtChain(con *consensus.MockConsensus, client *gfspclient.MockGfSpClientAPI) {
+	con.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(100), nil).AnyTimes()
+	client.EXPECT().ListSpExitEvents(gomock.Any(), uint64(100), uint32(1)).Return(nil, nil).AnyTimes()
+}
+
+// The block index is behind the chain and does not have the object of the GVG yet.
+func TestVerifyGVGSchedulerStart_WaitsForTheIndex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, object, _, db, chain, _, _ := recoveryFixture(t, -1)
+		start, held := time.Now(), false
+		behind := func() bool { return time.Since(start) < 10*time.Minute }
+		run := newVerifyRunOf(t, m, db, func() []*types0.ObjectInfo {
+			if behind() {
+				return nil
+			}
+			return []*types0.ObjectInfo{object}
+		})
+		first := chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(0), errors.New("chain not reachable"))
+		chain.EXPECT().CurrentHeight(gomock.Any()).Return(uint64(500), nil).After(first).MinTimes(1)
+		m.baseApp.GfSpClient().(*gfspclient.MockGfSpClientAPI).EXPECT().ListSpExitEvents(gomock.Any(), uint64(500), uint32(1)).DoAndReturn(
+			func(context.Context, uint64, uint32, ...grpc.DialOption) (*metadatatypes.ListSpExitEvents, error) {
+				if behind() {
+					return nil, errors.New("request block height exceed latest height")
+				}
+				return nil, nil
+			}).AnyTimes()
+		db.EXPECT().GetObjectIntegrity(uint64(91), int32(-1)).DoAndReturn(func(uint64, int32) (*spdb.IntegrityMeta, error) {
+			held = !behind()
+			return nil, gorm.ErrRecordNotFound
+		}).AnyTimes()
+
+		run.start(t, m)
+
+		assert.False(t, run.completed, "the GVG was completed without its object")
+		assert.True(t, held && run.failed[91], "the object was not checked")
+	})
 }

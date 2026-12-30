@@ -42,6 +42,14 @@ const verifyRunDeadline = 30 * time.Minute
 
 func newVerifyRun(t *testing.T, m *ManageModular, db *spdb.MockSPDB, object *st.ObjectInfo) *verifyRun {
 	t.Helper()
+	run := newVerifyRunOf(t, m, db, func() []*st.ObjectInfo { return []*st.ObjectInfo{object} })
+	indexAtChain(m.baseApp.Consensus().(*consensus.MockConsensus), m.baseApp.GfSpClient().(*gfspclient.MockGfSpClientAPI))
+	return run
+}
+
+// newVerifyRunOf is a run over the objects that list returns at the time.
+func newVerifyRunOf(t *testing.T, m *ManageModular, db *spdb.MockSPDB, list func() []*st.ObjectInfo) *verifyRun {
+	t.Helper()
 	run := &verifyRun{
 		stats:  spdb.RecoverGVGStats{VirtualGroupID: 7, RedundancyIndex: -1, Status: spdb.Processed},
 		failed: make(map[uint64]bool),
@@ -50,10 +58,13 @@ func newVerifyRun(t *testing.T, m *ManageModular, db *spdb.MockSPDB, object *st.
 	m.baseApp.SetGfSpClient(client)
 	client.EXPECT().ListObjectsInGVG(gomock.Any(), uint32(7), gomock.Any(), verifyGVGQueryLimit).DoAndReturn(
 		func(_ context.Context, _ uint32, startAfter uint64, _ uint32, _ ...grpc.DialOption) ([]*metatypes.ObjectDetails, error) {
-			if startAfter < object.Id.Uint64() {
-				return []*metatypes.ObjectDetails{{Object: &metatypes.Object{ObjectInfo: object}}}, nil
+			var listed []*metatypes.ObjectDetails
+			for _, object := range list() {
+				if startAfter < object.Id.Uint64() {
+					listed = append(listed, &metatypes.ObjectDetails{Object: &metatypes.Object{ObjectInfo: object}})
+				}
 			}
-			return nil, nil
+			return listed, nil
 		}).AnyTimes()
 	started := time.Now()
 	db.EXPECT().GetRecoverGVGStats(uint32(7)).DoAndReturn(func(uint32) (*spdb.RecoverGVGStats, error) {
