@@ -528,8 +528,6 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 			"objectID", objectInfo.Id.Uint64(), "error", err)
 		return nil, err
 	}
-	expectChecksums := make([][]byte, 0)
-	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
 	params, err := s.manager.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, objectInfo.GetLatestUpdatedTime())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to query storage params by timestamp",
@@ -537,6 +535,11 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 		return nil, err
 	}
 	spc := s.manager.baseApp.PieceOp().SegmentPieceCount(objectInfo.GetPayloadSize(), params.VersionedParams.GetMaxSegmentSize())
+	if stored := len(integrityMeta.PieceChecksumList); stored != int(spc) {
+		return nil, fmt.Errorf("the upload has the checksums of %d segments, the object has %d segments", stored, spc)
+	}
+	expectChecksums := make([][]byte, 0)
+	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
 	for redundancyIdx := range secondaryEndpoints {
 		var ecHash [][]byte
 		ecHash, err = s.manager.baseApp.GfSpDB().GetAllReplicatePieceChecksum(objectInfo.Id.Uint64(), int32(redundancyIdx), spc)
