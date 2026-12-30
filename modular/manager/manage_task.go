@@ -556,6 +556,7 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 }
 
 // replicateWithoutSP freezes the secondary SP that did not take the pieces of the task and replicates them to another gvg.
+// The SP stays available if the object does not wait for these pieces.
 // It returns true if the task needs no retry.
 func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.ReplicatePieceTask, spIdx int) (bool, error) {
 	objectInfo, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(failed.GetObjectInfo().Id.Uint64()))
@@ -566,10 +567,24 @@ func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.Repl
 		log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
 		return true, nil
 	}
+	waits, err := m.waitsForPieces(ctx, objectInfo, failed.GetObjectInfo().GetVersion())
+	if err != nil {
+		return false, fmt.Errorf("query shadow object info: %w", err)
+	}
+	if !waits {
+		return false, fmt.Errorf("the object does not wait for the pieces of version %d", failed.GetObjectInfo().GetVersion())
+	}
 	gvgID := failed.GetGlobalVirtualGroupId()
 	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
 	if err != nil {
 		return false, fmt.Errorf("query gvg %d: %w", gvgID, err)
+	}
+	bucketInfo, err := m.baseApp.Consensus().QueryBucketInfo(ctx, objectInfo.GetBucketName())
+	if err != nil {
+		return false, fmt.Errorf("query bucket info: %w", err)
+	}
+	if bucketInfo.GetGlobalVirtualGroupFamilyId() != gvg.GetFamilyId() {
+		return false, fmt.Errorf("the bucket has moved from family %d to %d", gvg.GetFamilyId(), bucketInfo.GetGlobalVirtualGroupFamilyId())
 	}
 	// gvg is freshly re-queried and may have drifted since the index was recorded (e.g. a secondary SP swap-out
 	// changed the membership), so the index is not guaranteed to still be in range.
@@ -596,6 +611,18 @@ func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.Repl
 	log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again", "failed_sp_id", sspID,
 		"task_info", failed.Info(), "excludedGVGs", shouldFreezeGVGs, "error", err)
 	return err == nil, err
+}
+
+// waitsForPieces reports whether the object waits for the pieces of the version, for its first seal or for an update.
+func (m *ManageModular) waitsForPieces(ctx context.Context, objectInfo *storagetypes.ObjectInfo, version int64) (bool, error) {
+	if objectInfo.GetIsUpdating() {
+		shadowObject, err := m.baseApp.Consensus().QueryShadowObjectInfo(ctx, objectInfo.GetBucketName(), objectInfo.GetObjectName())
+		if err != nil {
+			return false, err
+		}
+		return shadowObject.GetVersion() == version, nil
+	}
+	return objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_CREATED && objectInfo.GetVersion() == version, nil
 }
 
 func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.SealObjectTask) error {
