@@ -28,6 +28,7 @@ conventional FIFO operations, task queue also has some customized operations for
 ## TQueueWithLimit
 
 TQueueWithLimit is the interface task queue that takes resources into account. Only tasks with less than required resources can be popped out.
+MarkByLimit changes the task that PopByLimit would pop and leaves it in the queue.
 
 ## TQueueOnStrategy
 
@@ -37,4 +38,5 @@ customize strategies to filter task for popping and retiring task.
 ## TQueueOnStrategyWithLimit
 
 TQueueOnStrategyWithLimit is a combination of TQueueWithLimit and TQueueStrategy，it is the interface to task queue that 
-takes resources into account, and the queue supports customize strategies to filter task for popping and retiring task.
+takes resources into account, and the queue supports customize strategies to filter task for popping and retiring task. With
+an account strategy, the accounts take turns: the next task is one of the account that has the fewest running tasks.

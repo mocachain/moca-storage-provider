@@ -11,7 +11,6 @@ import (
 	"github.com/0xPolygon/polygon-edge/bls"
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
-	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
@@ -193,14 +192,9 @@ func (s *TaskRetryScheduler) retryReplicateTask(meta *spdb.UploadObjectMeta) err
 	}
 	replicateTask.GlobalVirtualGroupId = gvgMeta.ID
 	replicateTask.SecondaryEndpoints = gvgMeta.SecondarySPEndpoints
-	meta.GlobalVirtualGroupID = gvgMeta.ID
-	meta.SecondaryEndpoints = gvgMeta.SecondarySPEndpoints
-	if err = s.manager.baseApp.GfSpDB().UpdateUploadProgress(meta); err != nil {
-		log.Errorw("failed to update object task state", "task_info", replicateTask.Info(), "error", err)
-	}
-	err = s.manager.replicateQueue.Push(replicateTask)
+	err = s.manager.pushRetriedReplicate(context.Background(), replicateTask)
 	if err != nil {
-		if errors.Is(err, gfsptqueue.ErrTaskQueueExceed) {
+		if errors.Is(err, ErrExceedTask) {
 			time.Sleep(backoffIntervalSecond)
 		}
 		log.Errorw("failed to push replicate piece task to queue", "object_info", objectInfo, "error", err)
@@ -534,8 +528,6 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 			"objectID", objectInfo.Id.Uint64(), "error", err)
 		return nil, err
 	}
-	expectChecksums := make([][]byte, 0)
-	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
 	params, err := s.manager.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, objectInfo.GetLatestUpdatedTime())
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to query storage params by timestamp",
@@ -543,6 +535,11 @@ func (s *TaskRetryScheduler) makeCheckSumsForAgentUpload(ctx context.Context, ob
 		return nil, err
 	}
 	spc := s.manager.baseApp.PieceOp().SegmentPieceCount(objectInfo.GetPayloadSize(), params.VersionedParams.GetMaxSegmentSize())
+	if stored := len(integrityMeta.PieceChecksumList); stored != int(spc) {
+		return nil, fmt.Errorf("the upload has the checksums of %d segments, the object has %d segments", stored, spc)
+	}
+	expectChecksums := make([][]byte, 0)
+	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
 	for redundancyIdx := range secondaryEndpoints {
 		var ecHash [][]byte
 		ecHash, err = s.manager.baseApp.GfSpDB().GetAllReplicatePieceChecksum(objectInfo.Id.Uint64(), int32(redundancyIdx), spc)

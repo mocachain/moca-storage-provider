@@ -87,6 +87,22 @@ Manager module dispatches tasks to Executor. When dispatching tasks, Manager mod
 
 - [Limit](./common/lifecycle_modular.md#limit)
 
+A dispatched task stays in its queue until its result arrives, or until it has timed out too often. `DispatchTask` picks one of the task queues at random, weighted by the priority of the tasks, and takes the oldest waiting task that fits the limit. In the replicate and seal queues that is the oldest task of the bucket owner with the fewest running tasks, so one busy owner doesn't hold up the others. If no task fits, `DispatchTask` waits for a new task or for the end of the request.
+
+### Limits for Uploads
+
+An upload counts as unfinished while its data arrives and then until its object is sealed, or until the SP gives it up. An upload in parts counts while one of its parts arrives. The SP refuses a new upload with HTTP status 406 when one of these limits is reached. To make room, it first ends the uploads that have sent no data for a minute. They are in the `[Parallel]` section of the config, and 0 means the default:
+
+| Setting | Limits the unfinished uploads of | Default |
+|---|---|---|
+| `GlobalMaxUploadingParallel` | the SP | 40960 |
+| `MaxUploadingParallelPerAccount` | one bucket owner | half of `GlobalMaxUploadingParallel` |
+| `GlobalUploadObjectParallel` | the SP whose data is still arriving, for normal and for resumable uploads each | 10240 |
+
+The limit of one bucket owner applies to new uploads. An upload that the SP takes up again itself counts for its owner, and only the limit of the SP can hold it back. To keep room for other owners while data arrives, set `MaxUploadingParallelPerAccount` below `GlobalUploadObjectParallel`. With the default values it is above.
+
+The replicate and seal queues have room for at least `GlobalMaxUploadingParallel` tasks, also when `GlobalReplicatePieceParallel` or `GlobalSealObjectParallel` is smaller.
+
 ### Virtual Group Manager
 
 The PutObject process uses the remaining space weight algorithm to pick a group in the virtual group manager for replicating data and completing the seal process.

@@ -2,11 +2,8 @@ package manager
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"math/rand"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +14,6 @@ import (
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
-	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/module"
@@ -45,9 +41,6 @@ const (
 	// RejectUnSealObjectTimeout defines the timeout of sending reject unseal object tx.
 	RejectUnSealObjectTimeout = 3
 
-	// DefaultBackupTaskTimeout defines the timeout of backing up task for dispatching
-	DefaultBackupTaskTimeout = 1
-
 	// ShadowIntegrity
 	DefaultGCStaleVersionLimit = 10
 )
@@ -64,16 +57,16 @@ type ManageModular struct {
 	baseApp *gfspapp.GfSpBaseApp
 	scope   rcmgr.ResourceScope
 
-	taskCh        chan task.Task
-	backupTaskNum int64
-	backupTaskMux sync.Mutex
+	dispatchMux sync.Mutex
+	taskAdded   chan struct{} // tells one waiting DispatchTask that there is a new task
 
 	// loading task at startup.
 	enableLoadTask           bool
 	loadTaskLimitToReplicate int
 	loadTaskLimitToSeal      int
 
-	uploadMux                 sync.Mutex // makes one step of each change of the upload queues
+	uploadMux                 sync.Mutex                 // makes one step of each change of the upload queues
+	movingUploads             map[task.TKey]movingUpload // the unfinished uploads between two queues, guarded by uploadMux
 	uploadQueue               taskqueue.TQueueOnStrategy
 	resumableUploadQueue      taskqueue.TQueueOnStrategy
 	replicateQueue            taskqueue.TQueueOnStrategyWithLimit
@@ -89,13 +82,11 @@ type ManageModular struct {
 	downloadQueue      taskqueue.TQueueOnStrategy
 	challengeQueue     taskqueue.TQueueOnStrategy
 	recoveryQueue      taskqueue.TQueueOnStrategyWithLimit
-	recoveryQueueMux   sync.Mutex
-	recoveryHandedOut  map[task.TKey]task.Task // taken out of recoveryQueue until an executor has the task
-	recoveryDropped    map[task.Task]struct{}  // dropped while they were handed out
 	migrateGVGQueue    taskqueue.TQueueOnStrategyWithLimit
 	migrateGVGQueueMux sync.Mutex
 
-	maxUploadObjectNumber int
+	maxUploadObjectNumber           int
+	maxUploadObjectNumberPerAccount int
 
 	gcObjectTimeInterval  int
 	gcBlockHeight         uint64
@@ -178,8 +169,10 @@ func (m *ManageModular) Start(ctx context.Context) error {
 	m.resumableUploadQueue.SetRetireTaskStrategy(m.GCResumableUploadObjectQueue)
 	m.replicateQueue.SetRetireTaskStrategy(m.GCReplicatePieceQueue)
 	m.replicateQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	m.replicateQueue.SetAccountStrategy(uploadAccount)
 	m.sealQueue.SetRetireTaskStrategy(m.GCSealObjectQueue)
 	m.sealQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	m.sealQueue.SetAccountStrategy(uploadAccount)
 	m.receiveQueue.SetRetireTaskStrategy(m.GCReceiveQueue)
 	m.receiveQueue.SetFilterTaskStrategy(m.FilterReceiveTask)
 	m.gcObjectQueue.SetRetireTaskStrategy(m.ResetGCObjectTask)
@@ -276,7 +269,6 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 	gcExpiredOffChainAuthKeysTicker := time.NewTicker(time.Duration(m.gcExpiredOffChainAuthKeysTimeInterval) * time.Second)
 	syncAvailableVGFTicker := time.NewTicker(time.Duration(m.syncAvailableVGFInterval) * time.Second)
 
-	backupTaskTicker := time.NewTicker(time.Duration(DefaultBackupTaskTimeout) * time.Second)
 	for {
 		select {
 		case <-ctx.Done():
@@ -285,8 +277,6 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 			log.CtxDebug(ctx, m.Statistics())
 		case <-syncConsensusInfoTicker.C:
 			m.syncConsensusInfo(ctx)
-		case <-backupTaskTicker.C:
-			m.backUpTask()
 		case <-gcObjectTicker.C:
 			m.pushGCObjectTask(ctx)
 		case <-gcZombiePieceTicker.C:
@@ -626,9 +616,10 @@ func (m *ManageModular) LoadTaskFromDB() error {
 		}
 		replicateTask.GlobalVirtualGroupId = gvgMeta.ID
 		replicateTask.SecondaryEndpoints = gvgMeta.SecondarySPEndpoints
-		meta.GlobalVirtualGroupID = gvgMeta.ID
-		meta.SecondaryEndpoints = gvgMeta.SecondarySPEndpoints
-		if err = m.baseApp.GfSpDB().UpdateUploadProgress(meta); err != nil {
+		if err = m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
+			ObjectID:  meta.ObjectID,
+			TaskState: types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
+		}); err != nil {
 			log.Errorw("failed to update object task state", "task_info", replicateTask.Info(), "error", err)
 		}
 
@@ -702,7 +693,7 @@ func (m *ManageModular) TaskUploading(ctx context.Context, task task.Task) bool 
 }
 
 func (m *ManageModular) TaskRecovering(ctx context.Context, task task.Task) bool {
-	if m.recoveryQueueHas(task.Key()) {
+	if m.recoveryQueue.Has(task.Key()) {
 		log.CtxDebugw(ctx, "recovery object repeated")
 		return true
 	}
@@ -710,8 +701,79 @@ func (m *ManageModular) TaskRecovering(ctx context.Context, task task.Task) bool
 	return false
 }
 
-func (m *ManageModular) UploadingObjectNumber() int {
-	return m.uploadQueue.Len() + m.replicateQueue.Len() + m.sealQueue.Len() + m.resumableUploadQueue.Len()
+// hasUploadRoom reports whether the accounts that count have fewer unfinished uploads than the limit. At the limit it
+// first ends their uploads whose timeout is over. Below it such an upload goes on when its data does.
+func (m *ManageModular) hasUploadRoom(limit int, counts func(account string) bool) bool {
+	if m.unfinishedUploads(counts) < limit {
+		return true
+	}
+	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
+		var expired []task.TKey
+		uploads.ScanTask(func(t task.Task) {
+			if t.Expired() && counts(uploadAccount(t)) {
+				expired = append(expired, t.Key())
+			}
+		})
+		for _, key := range expired {
+			uploads.Has(key) // the queue retires the task
+		}
+	}
+	return m.unfinishedUploads(counts) < limit
+}
+
+// unfinishedUploads returns the number of unfinished uploads of the accounts that count. An upload that moves counts once,
+// also when a queue has its task.
+func (m *ManageModular) unfinishedUploads(counts func(account string) bool) (number int) {
+	for _, moving := range m.movingUploads {
+		if counts(moving.account) {
+			number++
+		}
+	}
+	countQueued := func(t task.Task) {
+		if _, moving := m.movingUploads[t.Key()]; !moving && counts(uploadAccount(t)) {
+			number++
+		}
+	}
+	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
+		uploads.ScanTask(countQueued)
+	}
+	for _, queue := range []taskqueue.TQueueOnStrategyWithLimit{m.replicateQueue, m.sealQueue} {
+		queue.ScanTask(func(t task.Task) {
+			if !t.Expired() {
+				countQueued(t)
+			}
+		})
+	}
+	return number
+}
+
+// uploadAccount returns the account that the upload of an object counts for, the owner of the bucket.
+func uploadAccount(t task.Task) string {
+	return t.(task.ObjectTask).GetObjectInfo().GetOwner()
+}
+
+// movingUpload is an upload of the account while reports about its object take its task from one queue to the next.
+type movingUpload struct {
+	account string
+	reports int
+}
+
+// moveUpload keeps the object of the task, and counts its upload as unfinished, until the returned func is called. The
+// upload is between two queues in the meantime.
+func (m *ManageModular) moveUpload(t task.Task) (moved func()) {
+	key, account := t.Key(), uploadAccount(t)
+	m.uploadMux.Lock()
+	defer m.uploadMux.Unlock()
+	m.movingUploads[key] = movingUpload{account: account, reports: m.movingUploads[key].reports + 1}
+	return func() {
+		m.uploadMux.Lock()
+		defer m.uploadMux.Unlock()
+		if reports := m.movingUploads[key].reports; reports > 1 {
+			m.movingUploads[key] = movingUpload{account: account, reports: reports - 1}
+		} else {
+			delete(m.movingUploads, key)
+		}
+	}
 }
 
 func (m *ManageModular) GCUploadObjectQueue(qTask task.Task) bool {
@@ -902,40 +964,6 @@ func (m *ManageModular) FilterReceiveTask(qTask task.Task) bool {
 	return false
 }
 
-func (m *ManageModular) PickUpTask(ctx context.Context, tasks []task.Task) (task.Task, []task.Task) {
-	if len(tasks) == 0 {
-		return nil, nil
-	}
-	if len(tasks) == 1 {
-		log.CtxDebugw(ctx, "only one task for picking")
-		return tasks[0], nil
-	}
-	sort.Slice(tasks, func(i, j int) bool {
-		return tasks[i].GetPriority() < tasks[j].GetPriority()
-	})
-	var totalPriority int
-	for _, t := range tasks {
-		totalPriority += int(t.GetPriority())
-	}
-	// If all current tasks have an UnSchedulingPriority, i.e., all priorities are 0, then there is no need for scheduling.
-	if totalPriority <= 0 {
-		return nil, nil
-	}
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	randPriority := r.Intn(totalPriority)
-	log.Debugw("pick up task", "total_priority", totalPriority, "rand_priority", randPriority)
-
-	totalPriority = 0
-	for i, t := range tasks {
-		totalPriority += int(t.GetPriority())
-		if totalPriority >= randPriority {
-			t.AppendLog("pickup-to-backup-task-pool")
-			return t, append(tasks[:i], tasks[i+1:]...)
-		}
-	}
-	return nil, tasks
-}
-
 func (m *ManageModular) syncConsensusInfo(ctx context.Context) {
 	spList, err := m.baseApp.Consensus().ListSPs(ctx)
 	if err != nil {
@@ -987,238 +1015,34 @@ func (m *ManageModular) RejectUnSealObject(ctx context.Context, object *storaget
 
 func (m *ManageModular) Statistics() string {
 	return fmt.Sprintf(
-		"current inner status, upload[%d], resumableUpload[%d], replicate[%d], seal[%d], receive[%d], recovery[%d] gcObject[%d], gcZombie[%d], gcMeta[%d], gcStaleVersionObject[%d], download[%d], challenge[%d], migrateGVG[%d], gcBlockHeight[%d], gcSafeDistance[%d], backupTaskNum[%d]",
+		"current inner status, upload[%d], resumableUpload[%d], replicate[%d], seal[%d], receive[%d], recovery[%d] gcObject[%d], gcZombie[%d], gcMeta[%d], gcStaleVersionObject[%d], download[%d], challenge[%d], migrateGVG[%d], gcBlockHeight[%d], gcSafeDistance[%d]",
 		m.uploadQueue.Len(), m.resumableUploadQueue.Len(), m.replicateQueue.Len(), m.sealQueue.Len(),
 		m.receiveQueue.Len(), m.recoveryQueue.Len(), m.gcObjectQueue.Len(), m.gcZombieQueue.Len(),
 		m.gcMetaQueue.Len(), m.gcStaleVersionObjectQueue.Len(), m.downloadQueue.Len(), m.challengeQueue.Len(), m.migrateGVGQueue.Len(),
-		m.gcBlockHeight, m.gcSafeBlockDistance, m.backupTaskNum)
+		m.gcBlockHeight, m.gcSafeBlockDistance)
 }
 
-func (m *ManageModular) backUpTask() {
-	m.backupTaskMux.Lock()
-	defer m.backupTaskMux.Unlock()
-
-	startPopTime := time.Now().String()
-	var (
-		backupTasks   []task.Task
-		reservedTasks []task.Task
-		targetTask    task.Task
-
-		ctx   = context.Background()
-		limit = &rcmgr.Unlimited{}
-	)
-
-	targetTask = m.replicateQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add replicate piece task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
+// recoveryQueueRetry returns the task after a failed run, or nil if the recovery queue does not have it. The task leaves
+// the queue after its last run and waits there for the next one otherwise.
+func (m *ManageModular) recoveryQueueRetry(key task.TKey) task.Task {
+	failed := m.recoveryQueue.MarkByKey(key, func(t task.Task) { t.SetUpdateTime(time.Now().Unix()) })
+	if failed != nil && failed.ExceedRetry() {
+		m.recoveryQueue.PopByKey(key)
 	}
-	targetTask = m.sealQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add seal object task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.gcObjectQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add gc object task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.gcZombieQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add gc zombie piece task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.gcMetaQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add gc meta task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.receiveQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add confirm receive piece to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.recoveryQueuePopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add confirm recovery piece to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.migrateGVGQueuePopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add confirm migrate gvg to backup set", "task_key", targetTask.Key().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.gcBucketMigrationQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add gc bucket migration task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	targetTask = m.gcStaleVersionObjectQueue.PopByLimit(limit)
-	if targetTask != nil {
-		log.CtxDebugw(ctx, "add gc stale version object task to backup set", "task_key", targetTask.Key().String(),
-			"task_limit", targetTask.EstimateLimit().String())
-		backupTasks = append(backupTasks, targetTask)
-	}
-	endPopTime := time.Now().String()
-
-	startPickUpTime := time.Now().String()
-	targetTask, reservedTasks = m.PickUpTask(ctx, backupTasks)
-	if targetTask != nil {
-		targetTask.AppendLog("start-pop-task-from-queue:" + startPopTime)
-		targetTask.AppendLog("end-pop-task-from-queue:" + endPopTime)
-		targetTask.AppendLog("start-pickup-task-to-dispatch:" + startPickUpTime)
-		targetTask.AppendLog("end-pickup-task-to-dispatch")
-
-		atomic.AddInt64(&m.backupTaskNum, 1)
-		m.taskCh <- targetTask
-	}
-
-	for _, reservedTask := range reservedTasks {
-		m.repushTask(reservedTask)
-	}
+	return failed
 }
 
-// repushTask puts a task back in its queue. It reports false for a recovery task that was dropped while it was handed out.
-func (m *ManageModular) repushTask(reserved task.Task) bool {
-	switch t := reserved.(type) {
-	case *gfsptask.GfSpReplicatePieceTask:
-		err := m.replicateQueue.Push(t)
-		log.Infow("retry push replicate task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpSealObjectTask:
-		err := m.sealQueue.Push(t)
-		log.Infow("retry push seal task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpReceivePieceTask:
-		err := m.receiveQueue.Push(t)
-		log.Infow("retry push receive task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpGCObjectTask:
-		err := m.gcObjectQueue.Push(t)
-		log.Infow("retry push gc object task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpGCZombiePieceTask:
-		err := m.gcZombieQueue.Push(t)
-		log.Infow("retry push gc zombie task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpGCMetaTask:
-		err := m.gcMetaQueue.Push(t)
-		log.Infow("retry push gc meta task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpRecoverPieceTask:
-		err := m.recoveryQueueReturn(t)
-		log.Infow("retry push recovery task to queue after dispatching", "error", err)
-		return !errors.Is(err, ErrCanceledTask)
-	case *gfsptask.GfSpMigrateGVGTask:
-		err := m.migrateGVGQueuePush(t)
-		log.Infow("retry push migration gvg task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpGCBucketMigrationTask:
-		err := m.gcBucketMigrationQueue.Push(t)
-		log.Infow("retry push gc bucket migration task to queue after dispatching", "error", err)
-	case *gfsptask.GfSpGCStaleVersionObjectTask:
-		err := m.gcStaleVersionObjectQueue.Push(t)
-		log.Infow("retry push gc stale version object task to queue after dispatching", "error", err)
-	}
-	return true
-}
-
-// recoveryQueueHas reports whether the recovery queue has the task or a place for it while it is handed out.
-func (m *ManageModular) recoveryQueueHas(key task.TKey) bool {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	_, handedOut := m.recoveryHandedOut[key]
-	return handedOut || m.recoveryQueue.Has(key)
-}
-
-// recoveryQueueLen returns the number of recovery tasks in the queue, with those that are handed out.
-func (m *ManageModular) recoveryQueueLen() int {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	return m.recoveryQueue.Len() + len(m.recoveryHandedOut)
-}
-
-// recoveryQueuePush puts a new task in the recovery queue. A task that is handed out keeps its place.
-func (m *ManageModular) recoveryQueuePush(task task.Task) error {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	if _, handedOut := m.recoveryHandedOut[task.Key()]; handedOut {
-		return gfsptqueue.ErrTaskRepeated
-	}
-	if n := len(m.recoveryHandedOut); n > 0 && m.recoveryQueue.Len()+n >= m.recoveryQueue.Cap() {
-		return gfsptqueue.ErrTaskQueueExceed
-	}
-	return m.recoveryQueue.Push(task)
-}
-
-// recoveryQueuePopByLimit takes a task out of the recovery queue to hand it out. recoveryQueueReturn puts it back.
-func (m *ManageModular) recoveryQueuePopByLimit(limit rcmgr.Limit) task.Task {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	popped := m.recoveryQueue.PopByLimit(limit)
-	if popped != nil {
-		if m.recoveryHandedOut == nil {
-			m.recoveryHandedOut = make(map[task.TKey]task.Task)
-		}
-		m.recoveryHandedOut[popped.Key()] = popped
-	}
-	return popped
-}
-
-// recoveryQueueReturn puts a task that is handed out back in the recovery queue, unless it was dropped meanwhile.
-func (m *ManageModular) recoveryQueueReturn(task task.Task) error {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	if _, dropped := m.recoveryDropped[task]; dropped {
-		delete(m.recoveryDropped, task)
-		return ErrCanceledTask
-	}
-	delete(m.recoveryHandedOut, task.Key())
-	return m.recoveryQueue.Push(task)
-}
-
-// recoveryQueueRetry returns the task after a failed run, or nil if the recovery queue does not have it. The task stays
-// in the queue if it has another run.
-func (m *ManageModular) recoveryQueueRetry(key task.TKey) (task.Task, error) {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
-	failed := m.recoveryQueue.PopByKey(key)
-	if failed == nil || failed.ExceedRetry() {
-		return failed, nil
-	}
-	failed.SetUpdateTime(time.Now().Unix())
-	return failed, m.recoveryQueue.Push(failed)
-}
-
-// dropRecoveryTasks drops the tasks that recover pieces of the GVG for this SP as its successor, in the recovery queue and
-// handed out. The report of a run that has not ended yet finds no task and is refused.
+// dropRecoveryTasks takes the tasks that recover pieces of the GVG for this SP as its successor out of the recovery queue.
+// The report of a run that has not ended yet finds no task and is refused.
 func (m *ManageModular) dropRecoveryTasks(gvgID uint32) {
-	m.recoveryQueueMux.Lock()
-	defer m.recoveryQueueMux.Unlock()
 	var dropped []task.TKey
-	isOfGVG := func(qTask task.Task) bool {
-		recovery, ok := qTask.(task.RecoveryPieceTask)
-		return ok && recovery.BySuccessorSP() && recovery.GetGVGID() == gvgID
-	}
 	m.recoveryQueue.ScanTask(func(qTask task.Task) {
-		if isOfGVG(qTask) {
-			dropped = append(dropped, qTask.Key())
+		if recovery := qTask.(task.RecoveryPieceTask); recovery.BySuccessorSP() && recovery.GetGVGID() == gvgID {
+			dropped = append(dropped, recovery.Key())
 		}
 	})
 	for _, key := range dropped {
 		m.recoveryQueue.PopByKey(key)
-	}
-	for key, handedOut := range m.recoveryHandedOut {
-		if !isOfGVG(handedOut) {
-			continue
-		}
-		if m.recoveryDropped == nil {
-			m.recoveryDropped = make(map[task.Task]struct{})
-		}
-		m.recoveryDropped[handedOut] = struct{}{}
-		delete(m.recoveryHandedOut, key)
-		dropped = append(dropped, key)
 	}
 	m.recoverMtx.Lock()
 	defer m.recoverMtx.Unlock()
@@ -1232,14 +1056,6 @@ func (m *ManageModular) migrateGVGQueuePush(task task.Task) error {
 	defer m.migrateGVGQueueMux.Unlock()
 
 	return m.migrateGVGQueue.Push(task)
-}
-
-func (m *ManageModular) migrateGVGQueuePopByLimit(limit rcmgr.Limit) task.Task {
-	m.migrateGVGQueueMux.Lock()
-	defer m.migrateGVGQueueMux.Unlock()
-	task := m.migrateGVGQueue.PopByLimit(limit)
-
-	return task
 }
 
 func (m *ManageModular) migrateGVGQueuePopByKey(key task.TKey) {

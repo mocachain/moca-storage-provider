@@ -387,6 +387,8 @@ GlobalCreateObjectApprovalParallel = 0
 # optional
 GlobalMaxUploadingParallel = 0
 # optional
+MaxUploadingParallelPerAccount = 0
+# optional
 GlobalUploadObjectParallel = 0
 # optional
 GlobalReplicatePieceParallel = 0
@@ -404,8 +406,6 @@ GlobalGCMetaParallel = 0
 GlobalRecoveryPieceParallel = 0
 # optional
 GlobalMigrateGVGParallel = 0
-# optional
-GlobalBackupTaskParallel = 0
 # optional
 GlobalDownloadObjectTaskCacheSize = 0
 # optional

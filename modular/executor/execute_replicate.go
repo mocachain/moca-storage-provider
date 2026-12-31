@@ -456,9 +456,12 @@ func (e *ExecuteModular) makeCheckSumsForAgentUpload(ctx context.Context, object
 			"objectID", objectInfo.Id.Uint64(), "error", err)
 		return nil, err
 	}
+	spc := e.baseApp.PieceOp().SegmentPieceCount(objectInfo.GetPayloadSize(), params.VersionedParams.GetMaxSegmentSize())
+	if stored := len(integrityMeta.PieceChecksumList); stored != int(spc) {
+		return nil, fmt.Errorf("the upload has the checksums of %d segments, the object has %d segments", stored, spc)
+	}
 	expectChecksums := make([][]byte, 0)
 	expectChecksums = append(expectChecksums, hash.GenerateIntegrityHash(integrityMeta.PieceChecksumList))
-	spc := e.baseApp.PieceOp().SegmentPieceCount(objectInfo.GetPayloadSize(), params.VersionedParams.GetMaxSegmentSize())
 	for redundancyIdx := 0; redundancyIdx < redundancyCount; redundancyIdx++ {
 		var ecHash [][]byte
 		ecHash, err = e.baseApp.GfSpDB().GetAllReplicatePieceChecksum(objectInfo.Id.Uint64(), int32(redundancyIdx), spc)

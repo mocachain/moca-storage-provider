@@ -323,6 +323,8 @@ type ParallelConfig struct {
 	GlobalCreateObjectApprovalParallel int `comment:"optional"`
 	// upload + replicate + seal
 	GlobalMaxUploadingParallel int `comment:"optional"`
+	// upload + replicate + seal of the objects of one bucket owner
+	MaxUploadingParallelPerAccount int `comment:"optional"`
 	// only upload
 	GlobalUploadObjectParallel        int    `comment:"optional"`
 	GlobalReplicatePieceParallel      int    `comment:"optional"`
@@ -330,7 +332,6 @@ type ParallelConfig struct {
 	GlobalReceiveObjectParallel       int    `comment:"optional"`
 	GlobalRecoveryPieceParallel       int    `comment:"optional"`
 	GlobalMigrateGVGParallel          int    `comment:"optional"`
-	GlobalBackupTaskParallel          int    `comment:"optional"`
 	GlobalDownloadObjectTaskCacheSize int    `comment:"optional"`
 	GlobalChallengePieceTaskCacheSize int    `comment:"optional"`
 	GlobalSyncConsensusInfoInterval   uint64 `comment:"optional"`

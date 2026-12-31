@@ -540,13 +540,12 @@ func TestReleaseGVGRecovery_LeavesNothingBehind(t *testing.T) {
 
 // A task that waits for an executor during the release of its recovery reaches none, also if the same piece is recovered
 // anew by then.
-func TestReleaseGVGRecovery_DropsTheTaskThatWaitsForAnExecutor(t *testing.T) {
+func TestReleaseGVGRecovery_DropsTheTaskOfAnExecutor(t *testing.T) {
 	for name, resumed := range map[string]bool{"released": false, "released and started again": true} {
 		t.Run(name, func(t *testing.T) {
 			m := setup(t)
 			newSwapInRun(t, m, 4, 0)
 			m.recoveryTaskMap = make(map[string]string)
-			m.taskCh = make(chan coretask.Task, 4)
 			m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 100)
 			m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
 			m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
@@ -559,35 +558,26 @@ func TestReleaseGVGRecovery_DropsTheTaskThatWaitsForAnExecutor(t *testing.T) {
 				return task
 			}
 			handOut := func(task *gfsptask.GfSpRecoverPieceTask) {
-				require.NoError(t, m.recoveryQueuePush(task))
-				m.backUpTask()
+				require.NoError(t, m.recoveryQueue.Push(task))
+				require.Same(t, task, m.nextTask(&rcmgr.Unlimited{}, "executor"))
 			}
 			released, download, other := newTask(51, 5, true), newTask(53, 5, false), newTask(61, 6, true)
 			handOut(released)
 			handOut(download)
 			handOut(other)
-			require.Len(t, m.taskCh, 3)
 
 			require.NoError(t, m.releaseGVGRecovery(5))
 
-			require.False(t, m.recoveryQueueHas(released.Key()))
-			require.Equal(t, 2, m.recoveryQueueLen())
-			want := []coretask.Task{download, other}
+			require.False(t, m.recoveryQueue.Has(released.Key()))
+			require.True(t, m.recoveryQueue.Has(download.Key()))
+			require.True(t, m.recoveryQueue.Has(other.Key()))
 			if resumed {
-				again := newTask(51, 5, true)
-				handOut(again)
-				want = append(want, again)
+				handOut(newTask(51, 5, true))
+				return
 			}
-			for _, task := range want {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				got, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
-				cancel()
-				require.NoError(t, err)
-				require.Same(t, task, got)
-			}
-			require.Empty(t, m.taskCh)
-			require.Empty(t, m.recoveryDropped)
-			require.Equal(t, len(want), m.recoveryQueue.Len())
+			require.Nil(t, m.nextTask(&rcmgr.Unlimited{}, "executor"))
+			released.SetError(mockErr)
+			require.Equal(t, ErrCanceledTask, m.HandleRecoverPieceTask(context.Background(), released))
 		})
 	}
 }
@@ -626,13 +616,13 @@ func TestRecoverGVGScheduler_DropsTheBatchQueuedDuringARelease(t *testing.T) {
 		queued := make(chan int, 1)
 		go func() {
 			time.Sleep(recoverInterval + time.Second)
-			queued <- m.recoveryQueueLen()
+			queued <- m.recoveryQueue.Len()
 		}()
 
 		NewRecoverGVGScheduler(m, 9, 1).Start()
 
 		require.Equal(t, 3, <-queued)
-		require.Zero(t, m.recoveryQueueLen())
+		require.Zero(t, m.recoveryQueue.Len())
 	})
 }
 

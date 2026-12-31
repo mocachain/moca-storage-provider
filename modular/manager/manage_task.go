@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/gfspvgmgr"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
@@ -39,12 +40,13 @@ var (
 	ErrCanceledTask         = gfsperrors.Register(module.ManageModularName, http.StatusBadRequest, 60004, "task canceled")
 	ErrFutureSupport        = gfsperrors.Register(module.ManageModularName, http.StatusNotFound, 60005, "future support")
 	ErrNotifyMigrateSwapOut = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60006, "failed to notify swap out start")
+	ErrExceedAccountTask    = gfsperrors.Register(module.ManageModularName, http.StatusNotAcceptable, 60007, "the account has too many unfinished uploads, try again later")
 )
 
 const (
 	bucketMigrationGCWaitTime = 10 * time.Second
-	// refusedTaskWaitTime is the time until a task that did not fit an executor is offered again.
-	refusedTaskWaitTime = time.Second
+	// dispatchInterval is the time after which a waiting DispatchTask looks at all tasks again.
+	dispatchInterval = time.Second
 )
 
 func ErrGfSpDBWithDetail(detail string) *gfsperrors.GfSpError {
@@ -55,33 +57,65 @@ func ErrConsensusWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.ManageModularName, http.StatusInternalServerError, 65202, detail)
 }
 
+// DispatchTask hands out a task that fits the limit. It waits for one until the context ends.
 func (m *ManageModular) DispatchTask(ctx context.Context, limit rcmgr.Limit) (task.Task, error) {
-	for {
+	ticker := time.NewTicker(dispatchInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if next := m.nextTask(limit, util.GetRPCRemoteAddress(ctx)); next != nil {
+			m.notifyTaskAdded() // for the next one that waits, there can be more tasks
+			log.CtxDebugw(ctx, "dispatch task to executor", "key_info", next.Info())
+			return next, nil
+		}
 		select {
 		case <-ctx.Done():
-			log.CtxErrorw(ctx, "dispatch task context is canceled")
-			return nil, nil
-		case dispatchTask := <-m.taskCh:
-			atomic.AddInt64(&m.backupTaskNum, -1)
-			if !limit.NotLess(dispatchTask.EstimateLimit()) {
-				log.CtxErrorw(ctx, "resource exceed", "executor_limit", limit.String(), "task_limit", dispatchTask.EstimateLimit().String(), "task_info", dispatchTask.Info())
-				time.AfterFunc(refusedTaskWaitTime, func() {
-					m.taskCh <- dispatchTask
-					atomic.AddInt64(&m.backupTaskNum, 1)
-				})
-				continue
-			}
-			dispatchTask.IncRetry()
-			dispatchTask.SetError(nil)
-			dispatchTask.SetUpdateTime(time.Now().Unix())
-			dispatchTask.SetAddress(util.GetRPCRemoteAddress(ctx))
-			if !m.repushTask(dispatchTask) {
-				log.CtxInfow(ctx, "skip a task that was dropped", "key_info", dispatchTask.Info())
-				continue
-			}
-			log.CtxDebugw(ctx, "dispatch task to executor", "key_info", dispatchTask.Info())
-			return dispatchTask, nil
+		case <-m.taskAdded:
+		case <-ticker.C:
 		}
+	}
+	log.CtxErrorw(ctx, "dispatch task context is canceled")
+	return nil, nil
+}
+
+// nextTask picks one of the queues that have a task for the limit, at random and weighted with the priorities of these
+// tasks, and hands out its task. The task stays in the queue until it is reported, or until its timeout.
+func (m *ManageModular) nextTask(limit rcmgr.Limit, executor string) task.Task {
+	m.dispatchMux.Lock()
+	defer m.dispatchMux.Unlock()
+	var (
+		picked        taskqueue.TQueueOnStrategyWithLimit
+		totalPriority int
+	)
+	for _, queue := range []taskqueue.TQueueOnStrategyWithLimit{
+		m.replicateQueue, m.sealQueue, m.receiveQueue, m.gcObjectQueue, m.gcZombieQueue, m.gcMetaQueue,
+		m.recoveryQueue, m.migrateGVGQueue, m.gcBucketMigrationQueue, m.gcStaleVersionObjectQueue,
+	} {
+		top := queue.TopByLimit(limit)
+		if top == nil || top.GetPriority() == task.UnSchedulingPriority {
+			continue
+		}
+		priority := int(top.GetPriority())
+		totalPriority += priority
+		if rand.Intn(totalPriority) < priority {
+			picked = queue
+		}
+	}
+	if picked == nil {
+		return nil
+	}
+	return picked.MarkByLimit(limit, func(t task.Task) {
+		t.IncRetry()
+		t.SetError(nil)
+		t.SetUpdateTime(time.Now().Unix())
+		t.SetAddress(executor)
+	})
+}
+
+// notifyTaskAdded lets one waiting DispatchTask look for a task without waiting for its next interval.
+func (m *ManageModular) notifyTaskAdded() {
+	select {
+	case m.taskAdded <- struct{}{}:
+	default:
 	}
 }
 
@@ -128,18 +162,47 @@ func (m *ManageModular) reserveObject(ctx context.Context, queue taskqueue.TQueu
 		}
 		return queue.Push(task)
 	}
-	if m.UploadingObjectNumber() >= m.maxUploadObjectNumber {
-		return ErrExceedTask
+	return m.takeObject(ctx, queue, task, m.maxUploadObjectNumberPerAccount)
+}
+
+// pushRetriedReplicate puts the replicate task of an earlier upload in the queue, unless another task has the object or
+// there are too many unfinished uploads.
+func (m *ManageModular) pushRetriedReplicate(ctx context.Context, task task.ReplicatePieceTask) error {
+	m.uploadMux.Lock()
+	defer m.uploadMux.Unlock()
+	return m.takeObject(ctx, m.replicateQueue, task, m.maxUploadObjectNumber)
+}
+
+// takeObject puts the task in the queue if no other task has the object, also not one that is between two queues, and if
+// the SP and the account have room for another unfinished upload. An upload of the object whose timeout is over loses the
+// object to the task. The caller holds uploadMux.
+func (m *ManageModular) takeObject(ctx context.Context, queue interface{ Push(task.Task) error }, task task.ObjectTask, accountLimit int) (err error) {
+	if _, moving := m.movingUploads[task.Key()]; moving {
+		return ErrRepeatedTask
 	}
 	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
-		if earlier := queuedTask(uploads, task.Key()); earlier != nil && earlier.Expired() {
-			uploads.PopTask(earlier)
+		if earlier := queuedTask(uploads, task.Key()); earlier != nil && earlier.Expired() && uploads.PopTask(earlier) {
+			defer func() {
+				if err != nil {
+					_ = uploads.Push(earlier) // it had this place before
+				}
+			}()
 		}
 	}
 	if m.TaskUploading(ctx, task) {
 		return ErrRepeatedTask
 	}
-	return queue.Push(task)
+	if !m.hasUploadRoom(m.maxUploadObjectNumber, func(string) bool { return true }) {
+		return ErrExceedTask
+	}
+	if !m.hasUploadRoom(accountLimit, func(account string) bool { return account == uploadAccount(task) }) {
+		return ErrExceedAccountTask
+	}
+	err = queue.Push(task)
+	if errors.Is(err, gfsptqueue.ErrTaskQueueExceed) {
+		return ErrExceedTask
+	}
+	return err
 }
 
 // endUpload takes the task out of the queue. A failed task gets its error recorded, unless it has lost its object: it keeps
@@ -228,6 +291,7 @@ func (m *ManageModular) HandleDoneUploadObjectTask(ctx context.Context, task tas
 		log.CtxErrorw(ctx, "failed to handle done upload object due to pointer dangling")
 		return ErrDanglingTask
 	}
+	defer m.moveUpload(task)()
 	if err := m.endUpload(ctx, m.uploadQueue, task); err != nil || task.Error() != nil {
 		return err
 	}
@@ -261,13 +325,11 @@ func (m *ManageModular) pickGVGAndReplicate(ctx context.Context, vgfID uint32, t
 		log.CtxErrorw(ctx, "failed to push replicate piece task to queue", "error", err)
 		return err
 	}
-	go m.backUpTask()
+	m.notifyTaskAdded()
 	go func() {
 		err = m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
-			ObjectID:             task.GetObjectInfo().Id.Uint64(),
-			TaskState:            types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
-			GlobalVirtualGroupID: gvgMeta.ID,
-			SecondaryEndpoints:   gvgMeta.SecondarySPEndpoints,
+			ObjectID:  task.GetObjectInfo().Id.Uint64(),
+			TaskState: types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
 		})
 		if err != nil {
 			log.Errorw("failed to update object task state", "task_info", task.Info(), "error", err)
@@ -291,6 +353,7 @@ func (m *ManageModular) HandleDoneResumableUploadObjectTask(ctx context.Context,
 		log.CtxErrorw(ctx, "failed to handle done upload object, pointer dangling")
 		return ErrDanglingTask
 	}
+	defer m.moveUpload(task)()
 	if err := m.endUpload(ctx, m.resumableUploadQueue, task); err != nil || task.Error() != nil {
 		return err
 	}
@@ -322,13 +385,11 @@ func (m *ManageModular) HandleDoneResumableUploadObjectTask(ctx context.Context,
 		log.CtxErrorw(ctx, "failed to push replicate piece task to queue", "error", err)
 		return err
 	}
-	go m.backUpTask()
+	m.notifyTaskAdded()
 	go func() error {
 		err = m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
-			ObjectID:             task.GetObjectInfo().Id.Uint64(),
-			TaskState:            types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
-			GlobalVirtualGroupID: gvgMeta.ID,
-			SecondaryEndpoints:   gvgMeta.SecondarySPEndpoints,
+			ObjectID:  task.GetObjectInfo().Id.Uint64(),
+			TaskState: types.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
 		})
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to update object task state", "error", err)
@@ -345,6 +406,7 @@ func (m *ManageModular) HandleReplicatePieceTask(ctx context.Context, task task.
 		log.CtxErrorw(ctx, "failed to handle replicate piece due to pointer dangling")
 		return ErrDanglingTask
 	}
+	defer m.moveUpload(task)()
 	if task.Error() != nil {
 		log.CtxErrorw(ctx, "failed to replicate piece task", "task_info", task.Info(), "error", task.Error())
 		_ = m.handleFailedReplicatePieceTask(ctx, task)
@@ -406,7 +468,7 @@ func (m *ManageModular) HandleReplicatePieceTask(ctx context.Context, task task.
 		log.CtxErrorw(ctx, "failed to push seal object task to queue", "task_info", task.Info(), "error", err)
 		return err
 	}
-	go m.backUpTask()
+	m.notifyTaskAdded()
 	go func() {
 		if err = m.baseApp.GfSpDB().UpdateUploadProgress(&spdb.UploadObjectMeta{
 			ObjectID:             task.GetObjectInfo().Id.Uint64(),
@@ -441,61 +503,15 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 		handleTask.AppendLog(shadowTask.GetLogs())
 		handleTask.SetUpdateTime(time.Now().Unix())
 		if shadowTask.GetNotAvailableSpIdx() != -1 {
-			objectInfo, queryErr := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(handleTask.GetObjectInfo().Id.Uint64()))
-			if queryErr != nil {
-				log.Errorw("failed to query object info", "object", handleTask.GetObjectInfo(), "error", queryErr)
-				return queryErr
-			}
-			if objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_SEALED && !objectInfo.GetIsUpdating() {
-				log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
-				m.replicateQueue.PopByKey(handleTask.Key())
+			done, err := m.replicateWithoutSP(ctx, handleTask, int(shadowTask.GetNotAvailableSpIdx()))
+			if done {
 				return nil
 			}
-
-			gvgID := handleTask.GetGlobalVirtualGroupId()
-			gvg, queryErr := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
-			if queryErr != nil {
-				log.Errorw("failed to query global virtual group from chain", "gvgID", gvgID, "error", queryErr)
-				return queryErr
-			}
-			// gvg is freshly re-queried and may have drifted since shadowTask's index was
-			// recorded (e.g. a secondary SP swap-out changed the membership), so the index
-			// is not guaranteed to still be in range.
-			if int(shadowTask.GetNotAvailableSpIdx()) >= len(gvg.GetSecondarySpIds()) {
-				log.CtxWarnw(ctx, "not available sp idx is out of range for the current gvg, falling back to a plain retry",
-					"not_available_sp_idx", shadowTask.GetNotAvailableSpIdx(), "gvg_id", gvgID,
-					"secondary_sp_count", len(gvg.GetSecondarySpIds()), "task_info", handleTask.Info())
-				pushErr := m.replicateQueue.Push(handleTask)
-				return pushErr
-			}
-			sspID := gvg.GetSecondarySpIds()[shadowTask.GetNotAvailableSpIdx()]
-			sspJoinGVGs, queryErr := m.baseApp.GfSpClient().ListGlobalVirtualGroupsBySecondarySP(ctx, sspID)
-			if queryErr != nil {
-				log.Errorw("failed to list GVGs by secondary sp", "spID", sspID, "error", queryErr)
-				return queryErr
-			}
-			shouldFreezeGVGs := make([]*virtualgrouptypes.GlobalVirtualGroup, 0)
-			selfSPID, queryErr := m.getSPID()
-			if queryErr != nil {
-				log.CtxErrorw(ctx, "failed to get self sp id", "error", queryErr)
-				return queryErr
-			}
-			for _, g := range sspJoinGVGs {
-				if g.GetPrimarySpId() == selfSPID {
-					shouldFreezeGVGs = append(shouldFreezeGVGs, g)
-				}
-			}
-			m.virtualGroupManager.FreezeSPAndGVGs(sspID, shouldFreezeGVGs)
-			rePickAndReplicateErr := m.pickGVGAndReplicate(ctx, gvg.FamilyId, handleTask, handleTask.GetIsAgentUpload())
-			log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again",
-				"failed_sp_id", sspID, "task_info", handleTask.Info(),
-				"excludedGVGs", shouldFreezeGVGs, "error", rePickAndReplicateErr)
-			return rePickAndReplicateErr
-		} else {
-			pushErr := m.replicateQueue.Push(handleTask)
-			log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", pushErr)
-			return pushErr
+			log.CtxErrorw(ctx, "failed to pick another gvg, falling back to a plain retry", "task_info", handleTask.Info(), "error", err)
 		}
+		pushErr := m.replicateQueue.Push(handleTask)
+		log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", pushErr)
+		return pushErr
 	} else {
 		shadowTask.AppendLog(fmt.Sprintf("manager-handle-failed-replicate-task-error:%s-retry:%d", shadowTask.Error().Error(), shadowTask.GetRetry()))
 		metrics.ManagerCounter.WithLabelValues(ManagerCancelReplicate).Inc()
@@ -518,11 +534,55 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 	return nil
 }
 
+// replicateWithoutSP freezes the secondary SP that did not take the pieces of the task and replicates them to another gvg.
+// It returns true if the task needs no retry.
+func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.ReplicatePieceTask, spIdx int) (bool, error) {
+	objectInfo, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(failed.GetObjectInfo().Id.Uint64()))
+	if err != nil {
+		return false, fmt.Errorf("query object info: %w", err)
+	}
+	if objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_SEALED && !objectInfo.GetIsUpdating() {
+		log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
+		return true, nil
+	}
+	gvgID := failed.GetGlobalVirtualGroupId()
+	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
+	if err != nil {
+		return false, fmt.Errorf("query gvg %d: %w", gvgID, err)
+	}
+	// gvg is freshly re-queried and may have drifted since the index was recorded (e.g. a secondary SP swap-out
+	// changed the membership), so the index is not guaranteed to still be in range.
+	if spIdx >= len(gvg.GetSecondarySpIds()) {
+		return false, fmt.Errorf("gvg %d has %d secondary sps, none with index %d", gvgID, len(gvg.GetSecondarySpIds()), spIdx)
+	}
+	sspID := gvg.GetSecondarySpIds()[spIdx]
+	sspJoinGVGs, err := m.baseApp.GfSpClient().ListGlobalVirtualGroupsBySecondarySP(ctx, sspID)
+	if err != nil {
+		return false, fmt.Errorf("list the gvgs of secondary sp %d: %w", sspID, err)
+	}
+	selfSPID, err := m.getSPID()
+	if err != nil {
+		return false, fmt.Errorf("get self sp id: %w", err)
+	}
+	shouldFreezeGVGs := make([]*virtualgrouptypes.GlobalVirtualGroup, 0)
+	for _, g := range sspJoinGVGs {
+		if g.GetPrimarySpId() == selfSPID {
+			shouldFreezeGVGs = append(shouldFreezeGVGs, g)
+		}
+	}
+	m.virtualGroupManager.FreezeSPAndGVGs(sspID, shouldFreezeGVGs)
+	err = m.pickGVGAndReplicate(ctx, gvg.FamilyId, failed, failed.GetIsAgentUpload())
+	log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again", "failed_sp_id", sspID,
+		"task_info", failed.Info(), "excludedGVGs", shouldFreezeGVGs, "error", err)
+	return err == nil, err
+}
+
 func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.SealObjectTask) error {
 	if task == nil {
 		log.CtxErrorw(ctx, "failed to handle seal object due to task pointer dangling")
 		return ErrDanglingTask
 	}
+	defer m.moveUpload(task)()
 	if task.Error() != nil {
 		log.CtxErrorw(ctx, "handler error seal object task", "task_info", task.Info(), "error", task.Error())
 		_ = m.handleFailedSealObjectTask(ctx, task)
@@ -663,7 +723,7 @@ func (m *ManageModular) HandleReceivePieceTask(ctx context.Context, task task.Re
 			err := m.receiveQueue.Push(task)
 			log.CtxErrorw(ctx, "push receive task to queue", "error", err)
 			if err == nil {
-				go m.backUpTask()
+				m.notifyTaskAdded()
 			}
 		}()
 	}
@@ -976,7 +1036,7 @@ func (m *ManageModular) HandleRecoverPieceTask(ctx context.Context, task task.Re
 	}
 
 	task.SetUpdateTime(time.Now().Unix())
-	if err := m.recoveryQueuePush(task); err != nil {
+	if err := m.recoveryQueue.Push(task); err != nil {
 		log.CtxErrorw(ctx, "failed to push recovery object task to queue", "task_info", task.Info(), "error", err)
 		return err
 	}
@@ -987,14 +1047,14 @@ func (m *ManageModular) HandleRecoverPieceTask(ctx context.Context, task task.Re
 }
 
 func (m *ManageModular) handleFailedRecoverPieceTask(ctx context.Context, handleTask task.RecoveryPieceTask) error {
-	oldTask, err := m.recoveryQueueRetry(handleTask.Key())
+	oldTask := m.recoveryQueueRetry(handleTask.Key())
 	if oldTask == nil {
 		log.CtxErrorw(ctx, "task has been canceled", "task_info", handleTask.Info())
 		return ErrCanceledTask
 	}
 	handleTask = oldTask.(task.RecoveryPieceTask)
 	if !handleTask.ExceedRetry() {
-		log.CtxDebugw(ctx, "push task again to retry", "task_info", handleTask.Info(), "error", err)
+		log.CtxDebugw(ctx, "the task waits for its next run", "task_info", handleTask.Info())
 	} else {
 		m.endFailedRecovery(handleTask)
 

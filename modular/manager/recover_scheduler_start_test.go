@@ -295,7 +295,7 @@ func TestRecoverFailedObjectSchedulerStart_DoesNotBurnRetryOnEnqueueFailure(t *t
 }
 
 // No segment of the three objects can be recovered, and no task gets an answer. The first object does not fit into the
-// queue. The manager hands out one task a second and an executor asks for one every ask seconds.
+// queue. An executor asks for a task every ask seconds.
 func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.T) {
 	const allRuns = maxRecoveryRetry * maxRecoveryRetry
 	cases := []struct {
@@ -317,7 +317,6 @@ func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.
 				m.baseApp.SetGfSpDB(db)
 				m.baseApp.SetConsensus(con)
 				m.recoverObjectStats = NewObjectsSegmentsStats()
-				m.taskCh = make(chan coretask.Task, 100)
 				m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", 30)
 				m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
 				m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
@@ -356,13 +355,16 @@ func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.
 				go func() { NewRecoverFailedObjectScheduler(m, 0, 1, new(atomic.Uint64)).Start(); close(done) }()
 				for second := 1; second <= 6*3600; second++ {
 					time.Sleep(time.Second)
-					m.backUpTask()
-					assert.LessOrEqual(t, m.recoveryQueueLen(), m.recoveryQueue.Cap())
-					if tt.ask == 0 || second%tt.ask != 0 || len(m.taskCh) == 0 {
+					if tt.ask == 0 || second%tt.ask != 0 {
 						continue
 					}
-					task, err := m.DispatchTask(context.Background(), &rcmgr.Unlimited{})
+					ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+					task, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
+					cancel()
 					assert.NoError(t, err)
+					if task == nil {
+						continue
+					}
 					mu.Lock()
 					runs[task.Key().String()]++
 					mu.Unlock()
@@ -372,7 +374,7 @@ func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.
 
 				if tt.ask == 0 {
 					assert.Empty(t, retries, "nothing was tried")
-					assert.Equal(t, 26, m.recoveryQueueLen(), "one task for each segment")
+					assert.Equal(t, 26, m.recoveryQueue.Len(), "one task for each segment")
 					return
 				}
 				for id := range tt.sizes {
@@ -390,30 +392,24 @@ func firstSegmentKey(objectID uint64) string {
 	return gfsptask.GfSpRecoverPieceTaskKey("", "", sdkmath.NewUint(objectID).String(), 0, 0).String()
 }
 
-// A task that is handed out keeps its key and its place in the recovery queue until it is back.
+// A task that is handed out keeps its key and its place in the recovery queue until its last run has ended.
 func TestManageModular_RecoveryTaskKeepsItsPlace(t *testing.T) {
 	newTask := newRecoveryTask
 	m := setup(t)
-	m.taskCh = make(chan coretask.Task, 2)
 	m.recoveryQueue = gfsptqueue.NewGfSpTQueueWithLimit("recovery", 2)
 	m.recoveryQueue.SetRetireTaskStrategy(m.GCRecoverQueue)
 	m.recoveryQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
 	ctx, first, second := context.Background(), newTask(1), newTask(2)
-	assert.NoError(t, m.recoveryQueuePush(first))
-	m.backUpTask()
-
-	assert.Len(t, m.taskCh, 1)
-	assert.True(t, m.TaskRecovering(ctx, first))
-	assert.Equal(t, 1, m.recoveryQueueLen())
-	assert.Equal(t, gfsptqueue.ErrTaskRepeated, m.recoveryQueuePush(newTask(1)))
-	assert.NoError(t, m.recoveryQueuePush(second))
-	assert.Equal(t, gfsptqueue.ErrTaskQueueExceed, m.recoveryQueuePush(newTask(3)))
-
+	assert.NoError(t, m.recoveryQueue.Push(first))
 	got, err := m.DispatchTask(ctx, &rcmgr.Unlimited{})
 	assert.NoError(t, err)
 	assert.Equal(t, coretask.Task(first), got)
-	assert.True(t, m.recoveryQueue.Has(first.Key()), "back in the queue while it runs")
-	assert.Equal(t, 2, m.recoveryQueueLen())
+
+	assert.True(t, m.TaskRecovering(ctx, first))
+	assert.Equal(t, 1, m.recoveryQueue.Len())
+	assert.Equal(t, gfsptqueue.ErrTaskRepeated, m.recoveryQueue.Push(newTask(1)))
+	assert.NoError(t, m.recoveryQueue.Push(second))
+	assert.Equal(t, gfsptqueue.ErrTaskQueueExceed, m.recoveryQueue.Push(newTask(3)))
 
 	failed := newTask(1)
 	failed.SetError(mockErr)
@@ -464,7 +460,7 @@ func TestManageModular_NotesEveryFailedRecovery(t *testing.T) {
 			defer wg.Done()
 			<-start
 			if id%2 == 1 {
-				assert.False(t, m.recoveryQueueHas(newRecoveryTask(id).Key()))
+				assert.False(t, m.recoveryQueue.Has(newRecoveryTask(id).Key()))
 				return
 			}
 			failed := newRecoveryTask(id)

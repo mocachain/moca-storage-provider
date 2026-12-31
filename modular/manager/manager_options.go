@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"fmt"
+
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
@@ -24,9 +26,6 @@ const (
 	// DefaultGlobalReceiveObjectParallel defines the default max parallel confirming
 	// receive pieces on moca in SP system.
 	DefaultGlobalReceiveObjectParallel int = 10240 * 10
-	// DefaultGlobalBackupTaskParallel defines the default parallel backup tasks for
-	// dispatching to task executor
-	DefaultGlobalBackupTaskParallel int = 10240 * 100
 	// DefaultGlobalGCObjectParallel defines the default max parallel gc objects in SP
 	// system.
 	DefaultGlobalGCObjectParallel int = 4
@@ -139,8 +138,20 @@ func NewManageModular(app *gfspapp.GfSpBaseApp, cfg *gfspconfig.GfSpConfig) (cor
 }
 
 func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (err error) {
+	for name, limit := range map[string]int{
+		"GlobalMaxUploadingParallel":     cfg.Parallel.GlobalMaxUploadingParallel,
+		"MaxUploadingParallelPerAccount": cfg.Parallel.MaxUploadingParallelPerAccount,
+		"GlobalUploadObjectParallel":     cfg.Parallel.GlobalUploadObjectParallel,
+	} {
+		if limit < 0 {
+			return fmt.Errorf("invalid %s %d, it is 0 or more", name, limit)
+		}
+	}
 	if cfg.Parallel.GlobalMaxUploadingParallel == 0 {
 		cfg.Parallel.GlobalMaxUploadingParallel = DefaultGlobalMaxUploadingNumber
+	}
+	if cfg.Parallel.MaxUploadingParallelPerAccount == 0 {
+		cfg.Parallel.MaxUploadingParallelPerAccount = max(1, cfg.Parallel.GlobalMaxUploadingParallel/2)
 	}
 	if cfg.Parallel.GlobalUploadObjectParallel == 0 {
 		cfg.Parallel.GlobalUploadObjectParallel = DefaultGlobalUploadObjectParallel
@@ -174,9 +185,6 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 	}
 	if cfg.Parallel.GlobalMigrateGVGParallel == 0 {
 		cfg.Parallel.GlobalMigrateGVGParallel = DefaultGlobalMigrateGVGParallel
-	}
-	if cfg.Parallel.GlobalBackupTaskParallel == 0 {
-		cfg.Parallel.GlobalBackupTaskParallel = DefaultGlobalBackupTaskParallel
 	}
 
 	if cfg.Parallel.GlobalDownloadObjectTaskCacheSize == 0 {
@@ -244,7 +252,9 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 
 	manager.statisticsOutputInterval = DefaultStatisticsOutputInterval
 	manager.syncAvailableVGFInterval = DefaultSyncAvailableVGFInterval
+	manager.movingUploads = make(map[task.TKey]movingUpload)
 	manager.maxUploadObjectNumber = cfg.Parallel.GlobalMaxUploadingParallel
+	manager.maxUploadObjectNumberPerAccount = cfg.Parallel.MaxUploadingParallelPerAccount
 	manager.gcObjectTimeInterval = cfg.GC.GCObjectTimeInterval
 	manager.gcObjectBlockInterval = cfg.GC.GCObjectBlockInterval
 	manager.gcSafeBlockDistance = cfg.GC.GCObjectSafeBlockDistance
@@ -265,17 +275,18 @@ func DefaultManagerOptions(manager *ManageModular, cfg *gfspconfig.GfSpConfig) (
 	manager.discontinueBucketKeepAliveDays = cfg.Parallel.DiscontinueBucketKeepAliveDays
 	manager.loadReplicateTimeout = cfg.Parallel.LoadReplicateTimeout
 	manager.loadSealTimeout = cfg.Parallel.LoadSealTimeout
-	manager.taskCh = make(chan task.Task, cfg.Parallel.GlobalBackupTaskParallel)
+	manager.taskAdded = make(chan struct{}, 1)
 	manager.uploadQueue = cfg.Customize.NewStrategyTQueueFunc(
 		manager.Name()+"-upload-object", cfg.Parallel.GlobalUploadObjectParallel)
 	manager.resumableUploadQueue = cfg.Customize.NewStrategyTQueueFunc(
 		manager.Name()+"-resumable-upload-object", cfg.Parallel.GlobalUploadObjectParallel)
+	// every unfinished upload has a place in the queues that it moves to
 	manager.replicateQueue = cfg.Customize.NewStrategyTQueueWithLimitFunc(
-		manager.Name()+"-replicate-piece", cfg.Parallel.GlobalReplicatePieceParallel)
+		manager.Name()+"-replicate-piece", max(cfg.Parallel.GlobalReplicatePieceParallel, cfg.Parallel.GlobalMaxUploadingParallel))
 	manager.recoveryQueue = cfg.Customize.NewStrategyTQueueWithLimitFunc(
 		manager.Name()+"-recovery-piece", cfg.Parallel.GlobalRecoveryPieceParallel)
 	manager.sealQueue = cfg.Customize.NewStrategyTQueueWithLimitFunc(
-		manager.Name()+"-seal-object", cfg.Parallel.GlobalSealObjectParallel)
+		manager.Name()+"-seal-object", max(cfg.Parallel.GlobalSealObjectParallel, cfg.Parallel.GlobalMaxUploadingParallel))
 	manager.receiveQueue = cfg.Customize.NewStrategyTQueueWithLimitFunc(
 		manager.Name()+"-confirm-receive-piece", cfg.Parallel.GlobalReceiveObjectParallel)
 	manager.gcObjectQueue = cfg.Customize.NewStrategyTQueueWithLimitFunc(

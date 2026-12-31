@@ -1978,7 +1978,7 @@ func TestExecuteModular_makeCheckSumsForAgentUpload_UsesTheChecksumsOfTheUpload(
 	uploaded, replicated := [][]byte{hash.GenerateChecksum([]byte("new"))}, [][]byte{hash.GenerateChecksum([]byte("new piece"))}
 	db := corespdb.NewMockSPDB(ctrl)
 	e.baseApp.SetGfSpDB(db)
-	db.EXPECT().GetPendingIntegrity(object, int32(piecestore.PrimarySPRedundancyIndex)).Return(&corespdb.IntegrityMeta{PieceChecksumList: uploaded}, nil)
+	db.EXPECT().GetPendingIntegrity(object, int32(piecestore.PrimarySPRedundancyIndex)).Return(&corespdb.IntegrityMeta{PieceChecksumList: uploaded}, nil).Times(2)
 	db.EXPECT().GetAllReplicatePieceChecksum(uint64(1), int32(0), uint32(1)).Return(replicated, nil)
 	pieceOp := piecestore.NewMockPieceOp(ctrl)
 	e.baseApp.SetPieceOp(pieceOp)
@@ -1988,4 +1988,9 @@ func TestExecuteModular_makeCheckSumsForAgentUpload_UsesTheChecksumsOfTheUpload(
 	checksums, err := e.makeCheckSumsForAgentUpload(context.Background(), object, 1, params)
 	assert.NoError(t, err)
 	assert.Equal(t, [][]byte{hash.GenerateIntegrityHash(uploaded), hash.GenerateIntegrityHash(replicated)}, checksums)
+
+	object.PayloadSize = 40
+	pieceOp.EXPECT().SegmentPieceCount(uint64(40), uint64(16)).Return(uint32(3))
+	_, err = e.makeCheckSumsForAgentUpload(context.Background(), object, 1, params)
+	assert.ErrorContains(t, err, "the checksums of 1 segments, the object has 3 segments")
 }

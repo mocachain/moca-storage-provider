@@ -110,7 +110,6 @@ func newUploadBench(t *testing.T) *uploadBench {
 	b.manager.baseApp.SetConsensus(con)
 	b.manager.baseApp.SetGfSpDB(benchDB{uploadBench: b})
 	b.manager.virtualGroupManager = vgm
-	b.manager.taskCh = make(chan coretask.Task, 8)
 	b.manager.maxUploadObjectNumber = 8
 	b.manager.uploadQueue = gfsptqueue.NewGfSpTQueue("upload", 8)
 	b.manager.resumableUploadQueue = gfsptqueue.NewGfSpTQueue("resumable", 8)
