@@ -486,9 +486,30 @@ func (m *ManageModular) HandleReplicatePieceTask(ctx context.Context, task task.
 	return nil
 }
 
+// takeFailedRun takes the task of a failed run out of the queue and returns it, or nil if the queue doesn't have it. Only
+// the run that was handed out last decides with an error about the task: the task stays in the queue if it was handed out
+// again since.
+func (m *ManageModular) takeFailedRun(queue taskqueue.TQueueOnStrategyWithLimit, run task.Task) (queued task.Task, older bool) {
+	m.dispatchMux.Lock() // no task is handed out in the meantime
+	defer m.dispatchMux.Unlock()
+	queue.ScanTask(func(t task.Task) {
+		if t.Key() == run.Key() {
+			older = run.GetRetry() < t.GetRetry()
+		}
+	})
+	if older {
+		return nil, true
+	}
+	return queue.PopByKey(run.Key()), false
+}
+
 func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, handleTask task.ReplicatePieceTask) error {
 	shadowTask := handleTask
-	oldTask := m.replicateQueue.PopByKey(handleTask.Key())
+	oldTask, older := m.takeFailedRun(m.replicateQueue, handleTask)
+	if older {
+		log.CtxErrorw(ctx, "an older run of the replicate piece task failed", "report_info", handleTask.Info())
+		return ErrCanceledTask
+	}
 	if m.TaskUploading(ctx, handleTask) {
 		log.CtxErrorw(ctx, "replicate piece task repeated", "task_info", handleTask.Info())
 		return ErrRepeatedTask
@@ -535,6 +556,7 @@ func (m *ManageModular) handleFailedReplicatePieceTask(ctx context.Context, hand
 }
 
 // replicateWithoutSP freezes the secondary SP that did not take the pieces of the task and replicates them to another gvg.
+// The SP stays available if the object does not wait for these pieces.
 // It returns true if the task needs no retry.
 func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.ReplicatePieceTask, spIdx int) (bool, error) {
 	objectInfo, err := m.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(failed.GetObjectInfo().Id.Uint64()))
@@ -545,10 +567,24 @@ func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.Repl
 		log.CtxInfow(ctx, "object already sealed, abort replicate task", "object_info", objectInfo)
 		return true, nil
 	}
+	waits, err := m.waitsForPieces(ctx, objectInfo, failed.GetObjectInfo().GetVersion())
+	if err != nil {
+		return false, fmt.Errorf("query shadow object info: %w", err)
+	}
+	if !waits {
+		return false, fmt.Errorf("the object does not wait for the pieces of version %d", failed.GetObjectInfo().GetVersion())
+	}
 	gvgID := failed.GetGlobalVirtualGroupId()
 	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), gvgID)
 	if err != nil {
 		return false, fmt.Errorf("query gvg %d: %w", gvgID, err)
+	}
+	bucketInfo, err := m.baseApp.Consensus().QueryBucketInfo(ctx, objectInfo.GetBucketName())
+	if err != nil {
+		return false, fmt.Errorf("query bucket info: %w", err)
+	}
+	if bucketInfo.GetGlobalVirtualGroupFamilyId() != gvg.GetFamilyId() {
+		return false, fmt.Errorf("the bucket has moved from family %d to %d", gvg.GetFamilyId(), bucketInfo.GetGlobalVirtualGroupFamilyId())
 	}
 	// gvg is freshly re-queried and may have drifted since the index was recorded (e.g. a secondary SP swap-out
 	// changed the membership), so the index is not guaranteed to still be in range.
@@ -575,6 +611,18 @@ func (m *ManageModular) replicateWithoutSP(ctx context.Context, failed task.Repl
 	log.CtxDebugw(ctx, "add failed sp to freeze pool, re-pick and push task again", "failed_sp_id", sspID,
 		"task_info", failed.Info(), "excludedGVGs", shouldFreezeGVGs, "error", err)
 	return err == nil, err
+}
+
+// waitsForPieces reports whether the object waits for the pieces of the version, for its first seal or for an update.
+func (m *ManageModular) waitsForPieces(ctx context.Context, objectInfo *storagetypes.ObjectInfo, version int64) (bool, error) {
+	if objectInfo.GetIsUpdating() {
+		shadowObject, err := m.baseApp.Consensus().QueryShadowObjectInfo(ctx, objectInfo.GetBucketName(), objectInfo.GetObjectName())
+		if err != nil {
+			return false, err
+		}
+		return shadowObject.GetVersion() == version, nil
+	}
+	return objectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_CREATED && objectInfo.GetVersion() == version, nil
 }
 
 func (m *ManageModular) HandleSealObjectTask(ctx context.Context, task task.SealObjectTask) error {
@@ -960,20 +1008,13 @@ func (m *ManageModular) HandleGCBucketMigrationTask(ctx context.Context, gcBucke
 		})
 		return nil
 	}
-	// only the run that was handed out last can end or repeat the task with an error
-	olderRun := false
-	m.gcBucketMigrationQueue.ScanTask(func(qTask task.Task) {
-		if qTask.Key() == gcBucketMigrationTask.Key() {
-			olderRun = gcBucketMigrationTask.GetRetry() < qTask.GetRetry()
-		}
-	})
-	if olderRun {
+	oldTask, older := m.takeFailedRun(m.gcBucketMigrationQueue, gcBucketMigrationTask)
+	if older {
 		log.CtxErrorw(ctx, "an older run of the gc bucket migration task failed", "report_info", gcBucketMigrationTask.Info())
 		return ErrCanceledTask
 	}
 	gcBucketMigrationTask.SetUpdateTime(time.Now().Unix())
 	gcBucketMigrationTask.SetError(nil)
-	oldTask := m.gcBucketMigrationQueue.PopByKey(gcBucketMigrationTask.Key())
 	if oldTask != nil {
 		if oldTask.ExceedRetry() {
 			log.CtxErrorw(ctx, "the reported gc object gc bucket migration task is expired", "report_info", gcBucketMigrationTask.Info(),

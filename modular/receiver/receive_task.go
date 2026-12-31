@@ -235,13 +235,15 @@ func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task ta
 
 // expectedSealChecksums returns the checksum list the received pieces are verified against and
 // that the secondary seal signature attests to. The chain record is authoritative whenever it
-// carries checksums: the shadow object for an object under update, the object itself otherwise.
+// carries checksums: the shadow object for an object under update, the object itself otherwise. The
+// pieces of a bucket migration belong to the sealed object, also while an update is pending.
 // A delegated (agent upload) object is created on chain without checksums and only gets them at
 // SealObjectV2, so while it is still unsealed the checksums the primary SP computed and put on
 // the task are used instead; the integrity hash of the pieces actually received must still match.
 func (r *ReceiveModular) expectedSealChecksums(ctx context.Context, task task.ReceivePieceTask, chainObjectInfo *storagetypes.ObjectInfo) ([][]byte, error) {
 	chainChecksums := chainObjectInfo.GetChecksums()
-	if chainObjectInfo.GetIsUpdating() {
+	isUpdating := chainObjectInfo.GetIsUpdating() && !task.GetBucketMigration()
+	if isUpdating {
 		shadowObjectInfo, err := r.baseApp.Consensus().QueryShadowObjectInfo(ctx, chainObjectInfo.GetBucketName(), chainObjectInfo.GetObjectName())
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to query shadow object info from chain", "task", task, "error", err)
@@ -254,13 +256,13 @@ func (r *ReceiveModular) expectedSealChecksums(ctx context.Context, task task.Re
 		chainChecksums = shadowObjectInfo.GetChecksums()
 	}
 	if len(chainChecksums) > 0 {
-		log.CtxDebugw(ctx, "verify received pieces against chain checksums", "task", task, "is_updating", chainObjectInfo.GetIsUpdating())
+		log.CtxDebugw(ctx, "verify received pieces against chain checksums", "task", task, "is_updating", isUpdating)
 		return chainChecksums, nil
 	}
-	unsealed := chainObjectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_CREATED || chainObjectInfo.GetIsUpdating()
+	unsealed := chainObjectInfo.GetObjectStatus() == storagetypes.OBJECT_STATUS_CREATED || isUpdating
 	if !task.GetIsAgentUploadTask() || !unsealed {
 		log.CtxErrorw(ctx, "no checksums on chain for object", "task", task, "is_agent_upload", task.GetIsAgentUploadTask(),
-			"object_status", chainObjectInfo.GetObjectStatus(), "is_updating", chainObjectInfo.GetIsUpdating())
+			"object_status", chainObjectInfo.GetObjectStatus(), "is_updating", isUpdating)
 		return nil, ErrInvalidDataChecksum
 	}
 	log.CtxInfow(ctx, "no checksums on chain for delegated object yet, verify received pieces against task checksums", "task", task)

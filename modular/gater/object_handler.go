@@ -1,6 +1,7 @@
 package gater
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -100,7 +101,7 @@ func (g *GateModular) putObjectHandler(w http.ResponseWriter, r *http.Request) {
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
 		return
 	}
-	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
+	err = g.checkAndAssignShadowObjectInfo(reqCtx.Context(), objectInfo)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ",  error: " + err.Error())
@@ -142,11 +143,11 @@ func (g *GateModular) putObjectHandler(w http.ResponseWriter, r *http.Request) {
 	log.CtxDebug(ctx, "succeed to upload payload data")
 }
 
-func (g *GateModular) checkAndAssignShadowObjectInfo(reqCtx *RequestContext, objectInfo *storagetypes.ObjectInfo) error {
+func (g *GateModular) checkAndAssignShadowObjectInfo(ctx context.Context, objectInfo *storagetypes.ObjectInfo) error {
 	if !objectInfo.IsUpdating {
 		return nil
 	}
-	shadowObject, err := g.baseApp.Consensus().QueryShadowObjectInfo(reqCtx.Context(), reqCtx.bucketName, reqCtx.objectName)
+	shadowObject, err := g.baseApp.Consensus().QueryShadowObjectInfo(ctx, objectInfo.GetBucketName(), objectInfo.GetObjectName())
 	if err != nil {
 		return err
 	}
@@ -251,7 +252,7 @@ func (g *GateModular) resumablePutObjectHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
+	err = g.checkAndAssignShadowObjectInfo(reqCtx.Context(), objectInfo)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ",error: " + err.Error())
@@ -1299,7 +1300,7 @@ func (g *GateModular) delegatePutObjectHandler(w http.ResponseWriter, r *http.Re
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
 		return
 	}
-	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
+	err = g.checkAndAssignShadowObjectInfo(reqCtx.Context(), objectInfo)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())
@@ -1544,7 +1545,7 @@ func (g *GateModular) delegateResumablePutObjectHandler(w http.ResponseWriter, r
 		return
 	}
 
-	err = g.checkAndAssignShadowObjectInfo(reqCtx, objectInfo)
+	err = g.checkAndAssignShadowObjectInfo(reqCtx.Context(), objectInfo)
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to get object info from consensus", "error", err)
 		err = ErrConsensusWithDetail("failed to get object info from consensus, object_name: " + reqCtx.objectName + ", bucket_name: " + reqCtx.bucketName + ", error: " + err.Error())

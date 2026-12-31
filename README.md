@@ -464,6 +464,8 @@ SealObjectTaskRetry = 0
 ReplicateTaskRetry = 0
 # optional
 ReceiveConfirmTaskRetry = 0
+# optional, default: 60
+PeerRequestTimeout = 0
 # optional
 GcObjectTaskRetry = 0
 # optional

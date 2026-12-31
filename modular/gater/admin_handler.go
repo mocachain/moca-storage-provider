@@ -7,7 +7,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -22,6 +21,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/util"
+	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -616,6 +616,11 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		err = ErrDecodeMsg
 		return
 	}
+	if receiveTask.GetObjectInfo() == nil {
+		log.CtxErrorw(reqCtx.Context(), "receive task params error")
+		err = ErrInvalidHeader
+		return
+	}
 
 	// verify receive task signature
 	signatureAddr, err := reqCtx.verifyTaskSignature(receiveTask.GetSignBytes(), receiveTask.GetSignature())
@@ -634,19 +639,18 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = g.checkReplicatePermission(reqCtx.Context(), receiveTask, signatureAddr.String())
+	err = g.useChainObject(reqCtx.Context(), &receiveTask)
+	if err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to use the object on chain", "object name", receiveTask.ObjectInfo.ObjectName, "error", err)
+		return
+	}
+	err = g.checkReplicatePermission(reqCtx.Context(), &receiveTask, signatureAddr.String())
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to check the replicate permission", "object name", receiveTask.ObjectInfo.ObjectName, "error", err)
 		return
 	}
 
 	log.CtxInfow(reqCtx.Context(), "debugInfo", "receiveTask", receiveTask)
-
-	if receiveTask.GetObjectInfo() == nil {
-		log.CtxErrorw(reqCtx.Context(), "receive task params error")
-		err = ErrInvalidHeader
-		return
-	}
 
 	if !receiveTask.GetIsAgentUploadTask() && int(receiveTask.GetRedundancyIdx()) >= len(receiveTask.GetObjectInfo().GetChecksums()) {
 		log.CtxErrorw(reqCtx.Context(), "receive task params error", "object_id", receiveTask.GetObjectInfo().Id, "object_name", receiveTask.GetObjectInfo().GetObjectName())
@@ -655,7 +659,7 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	readDataTime := time.Now()
-	data, err = readReplicateBody(r.Body, g.maxPayloadSize)
+	data, err = readReplicateBody(r.Body, g.replicatePieceSize(&receiveTask))
 	metrics.PerfReceivePieceTimeHistogram.WithLabelValues("receive_piece_read_piece_time").Observe(time.Since(readDataTime).Seconds())
 	if err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to read replicate piece data", "error", err)
@@ -685,21 +689,33 @@ func (g *GateModular) replicateHandler(w http.ResponseWriter, r *http.Request) {
 	log.CtxDebug(reqCtx.Context(), "succeed to replicate piece")
 }
 
-func readReplicateBody(body io.Reader, maxSize uint64) ([]byte, error) {
-	if maxSize > math.MaxInt64 {
-		maxSize = math.MaxInt64
+// replicatePieceSize returns the size of the piece of the task, which is 0 after the last piece.
+func (g *GateModular) replicatePieceSize(receiveTask *gfsptask.GfSpReceivePieceTask) int64 {
+	if receiveTask.GetFinished() {
+		return 0
 	}
-	data, err := io.ReadAll(io.LimitReader(body, int64(maxSize)+1))
+	objectInfo, params := receiveTask.GetObjectInfo(), receiveTask.GetStorageParams()
+	if objectInfo.GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
+		return g.baseApp.PieceOp().ECPieceSize(objectInfo.GetPayloadSize(), receiveTask.GetSegmentIdx(),
+			params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
+	}
+	return g.baseApp.PieceOp().SegmentPieceSize(objectInfo.GetPayloadSize(), receiveTask.GetSegmentIdx(), params.GetMaxSegmentSize())
+}
+
+func readReplicateBody(body io.Reader, maxSize int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if uint64(len(data)) > maxSize {
+	if int64(len(data)) > maxSize {
 		return nil, ErrInvalidPayloadSize
 	}
 	return data, nil
 }
 
-func (g *GateModular) checkReplicatePermission(ctx context.Context, receiveTask gfsptask.GfSpReceivePieceTask, signatureAddr string) error {
+// useChainObject replaces the object and the storage params of the task with the ones on chain, and checks that the
+// object waits for the piece.
+func (g *GateModular) useChainObject(ctx context.Context, receiveTask *gfsptask.GfSpReceivePieceTask) error {
 	var (
 		objectInfo *storagetypes.ObjectInfo
 		err        error
@@ -724,21 +740,65 @@ func (g *GateModular) checkReplicatePermission(ctx context.Context, receiveTask 
 		if objectInfo.ObjectStatus != storagetypes.OBJECT_STATUS_SEALED {
 			return ErrNotSealedState
 		}
+		// the pieces belong to the sealed object, also while an update is pending
+		objectInfo.IsUpdating = false
 	} else {
 		// if it is replicate when uploading, the status should be created
 		if objectInfo.ObjectStatus != storagetypes.OBJECT_STATUS_CREATED && !objectInfo.IsUpdating {
 			return ErrNotCreatedState
 		}
+		if err = g.checkAndAssignShadowObjectInfo(ctx, objectInfo); err != nil {
+			return ErrConsensusWithDetail("failed to get shadow object info from consensus, object_name: " + objectInfo.ObjectName + ", error: " + err.Error())
+		}
+	}
+	if receiveTask.ObjectInfo.Id.String() != objectInfo.Id.String() || receiveTask.ObjectInfo.Version != objectInfo.Version {
+		return ErrObjectChanged
+	}
+	// an unsealed delegated object has no checksums on chain yet
+	if len(objectInfo.Checksums) == 0 {
+		objectInfo.Checksums = receiveTask.ObjectInfo.Checksums
 	}
 
-	// check if the request account is the primary SP of the object of the receiving task
-	gvg, err := g.baseApp.GfSpClient().GetGlobalVirtualGroupByGvgID(ctx, receiveTask.GetGlobalVirtualGroupID())
+	params, err := g.baseApp.Consensus().QueryStorageParamsByTimestamp(ctx, objectInfo.GetLatestUpdatedTime())
+	if err != nil {
+		return ErrConsensusWithDetail("failed to get storage params, object_name: " + objectInfo.ObjectName + ", error: " + err.Error())
+	}
+	segmentCount := g.baseApp.PieceOp().SegmentPieceCount(objectInfo.PayloadSize, params.GetMaxSegmentSize())
+	if !receiveTask.GetFinished() && receiveTask.GetSegmentIdx() >= segmentCount {
+		log.CtxErrorw(ctx, "segment index is out of range", "segment_idx", receiveTask.GetSegmentIdx(), "segment_count", segmentCount)
+		return ErrInvalidHeader
+	}
+	receiveTask.SetObjectInfo(objectInfo)
+	receiveTask.SetStorageParams(params)
+	return nil
+}
+
+// checkReplicatePermission checks that the sender is the primary SP of the object, or the destination SP of its
+// migrating bucket with a piece of its own slot, and that the piece is for this SP.
+func (g *GateModular) checkReplicatePermission(ctx context.Context, receiveTask *gfsptask.GfSpReceivePieceTask, signatureAddr string) error {
+	bucketInfo, err := g.baseApp.Consensus().QueryBucketInfo(ctx, receiveTask.GetObjectInfo().GetBucketName())
+	if err != nil {
+		return ErrConsensusWithDetail("failed to get bucket info from consensus, bucket_name: " + receiveTask.GetObjectInfo().GetBucketName() + ", error: " + err.Error())
+	}
+	gvg, err := g.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, receiveTask.GetGlobalVirtualGroupID())
 	if err != nil {
 		return ErrConsensusWithDetail("failed to get queryGVGInfo, gvg id: " + fmt.Sprint(receiveTask.GetGlobalVirtualGroupID()) + ", error: " + err.Error())
 	}
 
 	if gvg == nil {
 		return ErrConsensusWithDetail("QueryGVGInfo nil, with gvg id: " + fmt.Sprint(receiveTask.GetGlobalVirtualGroupID()))
+	}
+	if receiveTask.GetBucketMigration() {
+		err = g.checkMigrationDestination(ctx, bucketInfo, gvg.GetPrimarySpId())
+		if err != nil {
+			return err
+		}
+		if err = g.checkSenderHoldsSlot(ctx, receiveTask, gvg.GetPrimarySpId()); err != nil {
+			return err
+		}
+	} else if gvg.GetFamilyId() != bucketInfo.GetGlobalVirtualGroupFamilyId() {
+		log.CtxErrorw(ctx, "gvg is not in the family of the bucket", "gvg_info", gvg, "bucket_info", bucketInfo)
+		return ErrPrimaryMismatch
 	}
 
 	// judge if sender is the primary sp of the gvg
@@ -768,6 +828,42 @@ func (g *GateModular) checkReplicatePermission(ctx context.Context, receiveTask 
 		return ErrSecondaryMismatch
 	}
 
+	return nil
+}
+
+// checkMigrationDestination checks that the bucket is migrating to the given SP.
+func (g *GateModular) checkMigrationDestination(ctx context.Context, bucketInfo *storagetypes.BucketInfo, spID uint32) error {
+	if bucketInfo.GetBucketStatus() != storagetypes.BUCKET_STATUS_MIGRATING {
+		log.CtxErrorw(ctx, "bucket is not migrating", "bucket_info", bucketInfo)
+		return ErrPrimaryMismatch
+	}
+	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketInfo.Id.Uint64(), 0 /*not used*/, spID, false)
+	if err != nil {
+		return err
+	}
+	if *effect != permissiontypes.EFFECT_ALLOW {
+		log.CtxErrorw(ctx, "bucket is migrating to another sp", "bucket_info", bucketInfo, "sp_id", spID)
+		return ErrPrimaryMismatch
+	}
+	return nil
+}
+
+// checkSenderHoldsSlot checks that the sender holds the slot of the piece in the gvg that the object has now. The
+// destination SP of a migrating bucket passes on the pieces of the slot that it leaves to become the primary SP.
+func (g *GateModular) checkSenderHoldsSlot(ctx context.Context, receiveTask *gfsptask.GfSpReceivePieceTask, senderID uint32) error {
+	named := receiveTask.GetObjectInfo()
+	objectInfo, gvg, err := g.baseApp.Consensus().QueryObjectInfoAndGVG(ctx, named.GetBucketName(), named.GetObjectName())
+	if err != nil {
+		return ErrConsensusWithDetail("failed to get the gvg of the object, object_name: " + named.GetObjectName() + ", error: " + err.Error())
+	}
+	if !objectInfo.Id.Equal(named.Id) || objectInfo.GetVersion() != named.GetVersion() {
+		return ErrObjectChanged
+	}
+	if !holdsSlot(gvg, senderID, receiveTask.GetRedundancyIdx()) {
+		log.CtxErrorw(ctx, "the sender does not hold the slot of the piece", "gvg", gvg, "sp_id", senderID,
+			"redundancy_idx", receiveTask.GetRedundancyIdx())
+		return ErrInvalidRedundancyIndex
+	}
 	return nil
 }
 

@@ -20,7 +20,9 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
+	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 )
@@ -254,6 +256,7 @@ func TestManageModular_HandleFailedReplicatePieceTask(t *testing.T) {
 	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&types1.GlobalVirtualGroup{
 		SecondarySpIds: []uint32{1},
 	}, nil).AnyTimes()
+	con.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&types0.BucketInfo{}, nil).AnyTimes()
 
 	spClient := gfspclient.NewMockGfSpClientAPI(ctrl)
 	m.baseApp.SetGfSpClient(spClient)
@@ -315,9 +318,143 @@ func TestManageModular_HandleFailedReplicatePieceTask_NotAvailableSpIdxOutOfRang
 	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gomock.Any()).Return(&types1.GlobalVirtualGroup{
 		SecondarySpIds: []uint32{1},
 	}, nil).AnyTimes()
+	con.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&types0.BucketInfo{}, nil).AnyTimes()
 
 	err := m.handleFailedReplicatePieceTask(context.TODO(), replicatePieceTask)
 	assert.Equal(t, nil, err)
+}
+
+// TestManageModular_FailedReplicateKeepsTheSPOfAnotherObjectVersion covers a secondary SP that refuses the pieces of a
+// version that the object does not wait for, or the pieces of an object whose bucket has moved to another SP. No call of
+// the virtual group manager is expected: the SP stays available.
+func TestManageModular_FailedReplicateKeepsTheSPOfAnotherObjectVersion(t *testing.T) {
+	cases := map[string]struct {
+		object types0.ObjectInfo
+		shadow *types0.ShadowObjectInfo
+		err    error
+
+		family    uint32 // of the bucket, the gvg of the task has family 5
+		bucketErr error
+	}{
+		"moved bucket":          {object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_CREATED, Version: 2}, family: 6},
+		"unknown bucket":        {object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_CREATED, Version: 2}, bucketErr: mockErr},
+		"another version waits": {object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_CREATED, Version: 3}},
+		"discontinued":          {object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_DISCONTINUED, Version: 2}},
+		"another update waits": {
+			object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 2},
+			shadow: &types0.ShadowObjectInfo{Version: 3},
+		},
+		"unknown update": {
+			object: types0.ObjectInfo{ObjectStatus: types0.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 1}, err: errors.New("no shadow object"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := setup(t)
+			ctrl := gomock.NewController(t)
+			failed := &gfsptask.GfSpReplicatePieceTask{
+				ObjectInfo:    &types0.ObjectInfo{Id: sdkmath.NewUint(1), BucketName: "test", ObjectName: "test", Version: 2},
+				Task:          &gfsptask.GfSpTask{TaskPriority: 1, Retry: 2, MaxRetry: 3},
+				StorageParams: &types0.Params{}, GlobalVirtualGroupId: 1,
+			}
+			m.replicateQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+			require.NoError(t, m.replicateQueue.Push(failed))
+			m.virtualGroupManager = vgmgr.NewMockVirtualGroupManager(ctrl)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			m.baseApp.SetGfSpClient(client)
+			client.EXPECT().ListGlobalVirtualGroupsBySecondarySP(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+			con := consensus.NewMockConsensus(ctrl)
+			m.baseApp.SetConsensus(con)
+			con.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(&tc.object, nil)
+			con.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.shadow, tc.err).AnyTimes()
+			con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(1)).Return(&types1.GlobalVirtualGroup{Id: 1, FamilyId: 5, SecondarySpIds: []uint32{2}}, nil).AnyTimes()
+			con.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&types0.BucketInfo{GlobalVirtualGroupFamilyId: tc.family}, tc.bucketErr).AnyTimes()
+
+			assert.NoError(t, m.handleFailedReplicatePieceTask(t.Context(), failed))
+			assert.True(t, m.replicateQueue.Has(failed.Key()))
+		})
+	}
+}
+
+// askingQueue is a queue whose task another executor asks for as soon as the queue has been scanned.
+type askingQueue struct {
+	taskqueue.TQueueOnStrategyWithLimit
+	ask func()
+}
+
+func (q askingQueue) ScanTask(scan func(coretask.Task)) {
+	q.TQueueOnStrategyWithLimit.ScanTask(scan)
+	q.ask()
+}
+
+// A run fails while its task is due again: the task is not handed out before it is back in the queue.
+func TestManageModular_HandsOutNoTaskOfAFailedRunMeanwhile(t *testing.T) {
+	m := setup(t)
+	next := make(chan coretask.Task, 1)
+	queue := gfsptqueue.NewGfSpTQueueWithLimit("test", 1)
+	m.replicateQueue = askingQueue{TQueueOnStrategyWithLimit: queue, ask: func() {
+		asked := make(chan struct{})
+		go func() {
+			next <- m.nextTask(&rcmgr.Unlimited{}, "executor")
+			close(asked)
+		}()
+		select {
+		case <-asked:
+		case <-time.After(50 * time.Millisecond): // it waits for the end of the report
+		}
+	}}
+	m.replicateQueue.SetFilterTaskStrategy(m.FilterUploadingTask)
+	failed := &gfsptask.GfSpReplicatePieceTask{
+		ObjectInfo:    &types0.ObjectInfo{Id: sdkmath.NewUint(1), BucketName: "test", ObjectName: "test"},
+		Task:          &gfsptask.GfSpTask{TaskPriority: 1, Timeout: 600, Retry: 1, MaxRetry: 9},
+		StorageParams: &types0.Params{}, NotAvailableSpIdx: -1,
+	}
+	require.NoError(t, queue.Push(failed))
+	assert.NoError(t, m.handleFailedReplicatePieceTask(t.Context(), failed))
+	assert.Nil(t, <-next)
+	assert.NotNil(t, queue.PopByKey(failed.Key()))
+}
+
+// A run of a replicate task that reports its error after the task was handed out again decides nothing: the task of the
+// run that was handed out last keeps its place, and the secondary SPs of its gvg stay available.
+func TestManageModular_IgnoresTheErrorOfAnOlderReplicateRun(t *testing.T) {
+	run := func(gvgID uint32, retry int64) *gfsptask.GfSpReplicatePieceTask {
+		return &gfsptask.GfSpReplicatePieceTask{
+			ObjectInfo:    &types0.ObjectInfo{Id: sdkmath.NewUint(1), BucketName: "test", ObjectName: "test"},
+			Task:          &gfsptask.GfSpTask{TaskPriority: 1, Retry: retry, MaxRetry: 3},
+			StorageParams: &types0.Params{}, GlobalVirtualGroupId: gvgID, NotAvailableSpIdx: 1,
+		}
+	}
+	for _, retry := range []int64{2, 4} { // the last one is beyond the retries
+		m := setup(t)
+		ctrl := gomock.NewController(t)
+		m.replicateQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 2)
+		m.virtualGroupManager = vgmgr.NewMockVirtualGroupManager(ctrl)
+		m.baseApp.SetConsensus(consensus.NewMockConsensus(ctrl))
+		m.baseApp.SetGfSpDB(spdb.NewMockSPDB(ctrl))
+		last := run(8, retry)
+		require.NoError(t, m.replicateQueue.Push(last))
+
+		older := run(7, retry-1)
+		older.SetError(mockErr)
+		assert.Equal(t, ErrCanceledTask, m.handleFailedReplicatePieceTask(t.Context(), older))
+		assert.Same(t, last, m.replicateQueue.PopByKey(older.Key()))
+	}
+}
+
+func TestManageModular_WaitsForThePiecesOfAnUpdate(t *testing.T) {
+	m := setup(t)
+	ctrl := gomock.NewController(t)
+	con := consensus.NewMockConsensus(ctrl)
+	m.baseApp.SetConsensus(con)
+	con.EXPECT().QueryShadowObjectInfo(gomock.Any(), "b", "o").Return(&types0.ShadowObjectInfo{Version: 2}, nil)
+
+	waits, err := m.waitsForPieces(t.Context(), &types0.ObjectInfo{
+		BucketName: "b", ObjectName: "o", ObjectStatus: types0.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 1,
+	}, 2)
+
+	assert.NoError(t, err)
+	assert.True(t, waits)
 }
 
 func TestManageModular_HandleSealObjectTask(t *testing.T) {

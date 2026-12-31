@@ -655,7 +655,10 @@ func (e *ExecuteModular) doRecoveryPiece(ctx context.Context, rTask coretask.Rec
 	}
 
 	defer respBody.Close()
-	pieceData, err = io.ReadAll(respBody)
+	params := rTask.GetStorageParams()
+	pieceSize := e.baseApp.PieceOp().ECPieceSize(rTask.GetObjectInfo().GetPayloadSize(), rTask.GetSegmentIdx(),
+		params.GetMaxSegmentSize(), params.GetRedundantDataChunkNum())
+	pieceData, err = io.ReadAll(http.MaxBytesReader(nil, respBody, pieceSize))
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to read recovery piece data from sp", "objectID", rTask.GetObjectInfo().Id,
 			"segment idx", rTask.GetSegmentIdx(), "secondary endpoint", endpoint, "error", err)

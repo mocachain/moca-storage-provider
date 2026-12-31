@@ -4,11 +4,13 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsplimit"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
@@ -85,6 +87,11 @@ func TestDefaultGfSpClientOption(t *testing.T) {
 	cfg := &gfspconfig.GfSpConfig{}
 	err := DefaultGfSpClientOption(g, cfg)
 	assert.Nil(t, err)
+	assert.Equal(t, time.Minute, g.client.(*gfspclient.GfSpClient).HTTPClient(t.Context()).Timeout)
+
+	cfg.Task.PeerRequestTimeout = 90
+	assert.Nil(t, DefaultGfSpClientOption(g, cfg))
+	assert.Equal(t, 90*time.Second, g.client.(*gfspclient.GfSpClient).HTTPClient(t.Context()).Timeout)
 }
 
 func TestDefaultGfSpDBOptionSuccess1(t *testing.T) {

@@ -367,6 +367,9 @@ type TaskConfig struct {
 	SealObjectTaskRetry     int64 `comment:"optional"`
 	ReplicateTaskRetry      int64 `comment:"optional"`
 	ReceiveConfirmTaskRetry int64 `comment:"optional"`
+	// PeerRequestTimeout is the max number of seconds of an HTTP request to another SP, including its body.
+	// The read of a piece for a recovery ends after 10 seconds.
+	PeerRequestTimeout int64 `comment:"optional, default: 60"`
 
 	// gc
 	GcObjectTaskTimeout int64 `comment:"optional"`
