@@ -218,6 +218,7 @@ func (g *GfSpBaseApp) Start(ctx context.Context) error {
 		g.httpProbe.Unhealthy(err)
 		return err
 	}
+	g.appCtx, g.appCancel = context.WithCancel(ctx)
 	lifecycle := g.Signals(syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP).StartServices(ctx)
 	<-g.Done()
 	// Stopping the services and the gRPC server is bounded; the watchdog makes
