@@ -1,10 +1,14 @@
 package manager
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +19,8 @@ import (
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/gfspvgmgr"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
@@ -24,6 +30,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	"github.com/mocachain/moca-storage-provider/util"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -38,6 +45,20 @@ const (
 	SigExpireTimeSecond    = 60 * 60
 	migrateGVGTaskMaxRetry = int(5)
 	blockInterval          = 4 * time.Second
+
+	// settleMaxRounds bounds the wait for a source sp that cannot be told how a cancelled or rejected migration
+	// ended: it is told in the 1st, 2nd, 4th, 8th round of the subscribe loop and so on, for the last time in this one.
+	settleMaxRounds = 1 << 12
+
+	// maxGCWait is the longest wait of the gc of a migrated bucket after a failed run
+	maxGCWait = 24 * time.Hour
+
+	// before it ends a migration on the chain, a plan asks up to indexWaitNumber times more for the block that the chain has
+	indexWaitNumber   = 10
+	indexWaitInterval = time.Second
+
+	// createdGVGMaxWait is how long a gvg that was created and cannot be picked is waited for before another is created
+	createdGVGMaxWait = time.Hour
 )
 
 var _ vgmgr.GVGPickFilter = &PickDestGVGFilter{}
@@ -106,29 +127,63 @@ func CheckGVGMetaConsistent(chainMetaList []*virtualgrouptypes.GlobalVirtualGrou
 	return false
 }
 
+// savedUnitsUsable reports whether a plan can continue from the units saved for a bucket: they cover the gvgs of the
+// bucket on chain, and none carries the dest sp id as its dest gvg id. A dest gvg whose id is the same number belongs to
+// the dest sp.
+func (s *BucketMigrateScheduler) savedUnitsUsable(chainMetaList []*virtualgrouptypes.GlobalVirtualGroup, dbMetaList []*spdb.MigrateGVGUnitMeta) (bool, error) {
+	for _, dbGVG := range dbMetaList {
+		if dbGVG.DestGlobalVirtualGroupID != dbGVG.DestSPID {
+			continue
+		}
+		destGVG, err := s.manager.baseApp.Consensus().QueryGlobalVirtualGroup(context.Background(), dbGVG.DestGlobalVirtualGroupID)
+		if err != nil {
+			return false, err
+		}
+		if destGVG.GetPrimarySpId() != dbGVG.DestSPID {
+			return false, nil
+		}
+	}
+	return CheckGVGMetaConsistent(chainMetaList, dbMetaList), nil
+}
+
 // BucketMigrateExecutePlan is used to manage bucket migrate process.
 type BucketMigrateExecutePlan struct {
-	manager          *ManageModular
-	scheduler        *BucketMigrateScheduler
-	bucketID         uint64
-	gvgUnitMap       map[uint32]*BucketMigrateGVGExecuteUnit // gvgID -> BucketMigrateGVGExecuteUnit
-	stopSignal       chan struct{}                           // stop schedule
-	finishedGvgUnits map[uint32]struct{}                     // used to count the number of successful migrate units
-	srcSP            *sptypes.StorageProvider
+	manager        *ManageModular
+	scheduler      *BucketMigrateScheduler
+	bucketID       uint64
+	taskCreateTime int64                                   // the create time of its migrate gvg tasks, 0 before the first one is pushed
+	startBlock     uint64                                  // the block of the event that started the migration, 0 if it is not known
+	gvgUnitMap     map[uint32]*BucketMigrateGVGExecuteUnit // gvgID -> BucketMigrateGVGExecuteUnit
+	ctx            context.Context                         // done once the plan is stopped
+	cancel         context.CancelFunc
+	srcSP          *sptypes.StorageProvider
+	mux            sync.Mutex // held while the plan schedules, takes a report or completes; protects the units' progress
 }
 
 func newBucketMigrateExecutePlan(manager *ManageModular, bucketID uint64, scheduler *BucketMigrateScheduler, srcSp *sptypes.StorageProvider) *BucketMigrateExecutePlan {
+	ctx, cancel := context.WithCancel(context.Background())
 	executePlan := &BucketMigrateExecutePlan{
-		manager:          manager,
-		scheduler:        scheduler,
-		bucketID:         bucketID,
-		gvgUnitMap:       make(map[uint32]*BucketMigrateGVGExecuteUnit),
-		stopSignal:       make(chan struct{}),
-		finishedGvgUnits: make(map[uint32]struct{}),
-		srcSP:            srcSp,
+		manager:    manager,
+		scheduler:  scheduler,
+		bucketID:   bucketID,
+		gvgUnitMap: make(map[uint32]*BucketMigrateGVGExecuteUnit),
+		ctx:        ctx,
+		cancel:     cancel,
+		srcSP:      srcSp,
 	}
 
 	return executePlan
+}
+
+// migratedUnits returns the number of units that are migrated.
+func (plan *BucketMigrateExecutePlan) migratedUnits() int {
+	migrated := 0
+	for _, unit := range plan.gvgUnitMap {
+		if unit.MigrateStatus == Migrated {
+			migrated++
+		}
+	}
+	return migrated
 }
 
 // storeToDB persist the BucketMigrateExecutePlan to the database
@@ -138,7 +193,7 @@ func (plan *BucketMigrateExecutePlan) storeToDB() error {
 		if err = plan.manager.baseApp.GfSpDB().InsertMigrateGVGUnit(&spdb.MigrateGVGUnitMeta{
 			MigrateGVGKey:            migrateGVGUnit.Key(),
 			GlobalVirtualGroupID:     migrateGVGUnit.SrcGVG.GetId(),
-			DestGlobalVirtualGroupID: migrateGVGUnit.DestGVGID,
+			DestGlobalVirtualGroupID: migrateGVGUnit.DestGVG.GetId(),
 			VirtualGroupFamilyID:     migrateGVGUnit.SrcGVG.GetFamilyId(),
 			RedundancyIndex:          piecestore.PrimarySPRedundancyIndex,
 			BucketID:                 migrateGVGUnit.BucketID,
@@ -150,16 +205,6 @@ func (plan *BucketMigrateExecutePlan) storeToDB() error {
 			log.Errorw("failed to store to db", "error", err)
 			return err
 		}
-	}
-	return nil
-}
-
-// UpdateMigrateGVGLastMigratedObjectID persistent user updates and periodic progress reporting by Executor
-func (plan *BucketMigrateExecutePlan) UpdateMigrateGVGLastMigratedObjectID(migrateKey string, lastMigratedObjectID uint64) error {
-	err := plan.manager.baseApp.GfSpDB().UpdateMigrateGVGUnitLastMigrateObjectID(migrateKey, lastMigratedObjectID)
-	if err != nil {
-		log.Errorw("failed to update migrate gvg progress", "migrate_key", migrateKey, "error", err)
-		return err
 	}
 	return nil
 }
@@ -183,37 +228,33 @@ func (plan *BucketMigrateExecutePlan) QueryMigrateGVG(migrateKey string) (*spdb.
 	return gvgMeta, nil
 }
 
-// send CompleteMigrateBucket to chain 1) empty bucket: gvgUnitMap is nil; 2) normal bucket
-func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx(migrateExecuteUnit *BucketMigrateGVGExecuteUnit) error {
+// errMigratingBucketDeleted says that the index has no bucket for a plan. The event of the canceled migration ends the plan.
+var errMigratingBucketDeleted = errors.New("the bucket of the migration has been deleted")
+
+// send CompleteMigrateBucket to chain 1) empty bucket: gvgUnitMap is empty; 2) normal bucket
+func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx() error {
 	var (
 		vgfID uint32
 		err   error
 	)
-	if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DONE); err != nil {
-		return err
-	}
 	// empty bucket, need to pick a vgf
-	if migrateExecuteUnit == nil {
-		if vgfID, err = plan.manager.PickVirtualGroupFamily(context.Background(), &task.NullTask{}); err != nil {
+	if len(plan.gvgUnitMap) == 0 {
+		if vgfID, err = plan.manager.PickVirtualGroupFamily(plan.ctx, &task.NullTask{}); err != nil {
 			log.Errorw("failed to pick vgf for migrate bucket", "error", err)
 			return err
 		}
 	}
 
-	bucket, err := plan.manager.baseApp.GfSpClient().GetBucketByBucketID(context.Background(), int64(plan.bucketID), true)
+	bucket, err := plan.manager.baseApp.GfSpClient().GetBucketByBucketID(plan.ctx, int64(plan.bucketID), true)
 	if err != nil {
 		return err
 	}
 	if bucket == nil {
-		log.Debugw("send complete migrate bucket has been deleted", "bucket_id", plan.bucketID)
-		if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return err
-		}
-		return nil
+		return errMigratingBucketDeleted
 	}
 	var gvgMappings []*storagetypes.GVGMapping
 	for _, migrateGVGUnit := range plan.gvgUnitMap {
-		aggBlsSig, getBlsError := plan.getBlsAggregateSigForBucketMigration(context.Background(), migrateGVGUnit)
+		aggBlsSig, getBlsError := plan.getBlsAggregateSigForBucketMigration(plan.ctx, migrateGVGUnit)
 		if getBlsError != nil {
 			log.Errorw("failed to get bls aggregate signature", "error", getBlsError)
 			return getBlsError
@@ -222,7 +263,7 @@ func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx(migrateExecute
 		log.Infow("get bls aggregate signature", "bucket_id", bucket.BucketInfo.Id, "migrateGVGUnit", migrateGVGUnit)
 		gvgMappings = append(gvgMappings, &storagetypes.GVGMapping{
 			SrcGlobalVirtualGroupId: migrateGVGUnit.SrcGVG.GetId(),
-			DstGlobalVirtualGroupId: migrateGVGUnit.DestGVGID, SecondarySpBlsSignature: aggBlsSig,
+			DstGlobalVirtualGroupId: migrateGVGUnit.DestGVG.GetId(), SecondarySpBlsSignature: aggBlsSig,
 		})
 	}
 
@@ -230,8 +271,11 @@ func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx(migrateExecute
 		Operator:   plan.manager.baseApp.OperatorAddress(),
 		BucketName: bucket.BucketInfo.GetBucketName(), GvgMappings: gvgMappings, GlobalVirtualGroupFamilyId: vgfID,
 	}
+	if err = plan.checkListed(); err != nil {
+		return err
+	}
 	log.Infow("before sent complete migrate bucket msg to chain", "bucket_name", migrateBucket.GetBucketName(), "bucket_id", bucket.BucketInfo.Id, "vgf_id", vgfID)
-	txHash, txErr := plan.manager.baseApp.GfSpClient().CompleteMigrateBucket(context.Background(), migrateBucket)
+	txHash, txErr := plan.manager.baseApp.GfSpClient().CompleteMigrateBucket(plan.ctx, migrateBucket)
 	if txErr != nil {
 		log.Errorw("failed to send complete migrate bucket msg to chain", "bucket_name", migrateBucket.GetBucketName(), "bucket_id", bucket.BucketInfo.Id, "vgf_id", vgfID, "tx_hash", txHash, "err", txErr)
 		return txErr
@@ -243,19 +287,48 @@ func (plan *BucketMigrateExecutePlan) sendCompleteMigrateBucketTx(migrateExecute
 	return nil
 }
 
+// checkListed returns an error unless the index lists the migration of this plan as the open one of the bucket, up to the
+// block that the chain has now.
+func (plan *BucketMigrateExecutePlan) checkListed() error {
+	height, err := plan.manager.baseApp.Consensus().CurrentHeight(plan.ctx)
+	if err != nil {
+		return err
+	}
+	var events []*types.ListMigrateBucketEvents
+	for i := 0; ; i++ {
+		if events, _, err = plan.manager.baseApp.GfSpClient().ListMigrateBucketEventsUntilLatest(plan.ctx, height, plan.scheduler.selfSP.GetId()); err == nil {
+			break
+		}
+		if i == indexWaitNumber {
+			return fmt.Errorf("failed to list the bucket migrations up to block %d: %w", height, err)
+		}
+		select {
+		case <-plan.ctx.Done():
+			return plan.ctx.Err()
+		case <-time.After(indexWaitInterval):
+		}
+	}
+	for _, event := range events {
+		if event.Event != nil && event.Event.BucketId.Uint64() == plan.bucketID && event.CancelEvent == nil && event.RejectEvent == nil &&
+			sameMigration(plan.startBlock, event.BlockId) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the migration of bucket %d that started in block %d is not open any more", plan.bucketID, plan.startBlock)
+}
+
 func (plan *BucketMigrateExecutePlan) rejectBucketMigration() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := plan.checkListed(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(plan.ctx, 3*time.Second)
 	defer cancel()
 	bucket, err := plan.manager.baseApp.GfSpClient().GetBucketByBucketID(ctx, int64(plan.bucketID), true)
 	if err != nil {
 		return err
 	}
 	if bucket == nil {
-		log.Debugw("reject bucket migration has been deleted", "bucket_id", plan.bucketID)
-		if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return err
-		}
-		return nil
+		return errMigratingBucketDeleted
 	}
 	rejectMigrateBucket := &storagetypes.MsgRejectMigrateBucket{
 		Operator:   plan.manager.baseApp.OperatorAddress(),
@@ -286,24 +359,40 @@ func (plan *BucketMigrateExecutePlan) syncBucketQuotaFromSrcSP(bucketID uint64, 
 	// query src sp, bucket migrate quota
 	queryMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID}
 	queryMsg.ExpireTime = time.Now().Unix() + SigExpireTimeSecond
-	if signature, err = plan.manager.baseApp.GfSpClient().SignBucketMigrationInfo(context.Background(), queryMsg); err != nil {
+	if signature, err = plan.manager.baseApp.GfSpClient().SignBucketMigrationInfo(plan.ctx, queryMsg); err != nil {
 		log.Errorw("failed to sign migrate bucket", "bucket_migration_info", queryMsg, "error", err)
 		return err
 	}
 	queryMsg.SetSignature(signature)
-	if quota, err = plan.manager.baseApp.GfSpClient().QueryLatestBucketQuota(context.Background(), srcSPInfo.GetEndpoint(), queryMsg); err != nil {
+	if quota, err = plan.manager.baseApp.GfSpClient().QueryLatestBucketQuota(plan.ctx, srcSPInfo.GetEndpoint(), queryMsg); err != nil {
 		log.Debugw("failed to query bucket quota from src sp", "src_sp", srcSPInfo, "error", err)
 		return err
 	}
 
+	if quota.GetBucketId() != bucketID {
+		return fmt.Errorf("src sp %d returned the quota of bucket %d instead of bucket %d", srcSPInfo.GetId(), quota.GetBucketId(), bucketID)
+	}
+
+	bucketInfo, err := plan.manager.baseApp.Consensus().QueryBucketInfoById(plan.ctx, bucketID)
+	if err != nil {
+		log.Errorw("failed to query bucket from chain", "bucket_id", bucketID, "error", err)
+		return err
+	}
+	srcSPFreeQuota, err := plan.manager.baseApp.Consensus().QuerySPFreeQuota(plan.ctx, srcSPInfo.GetOperatorAddress())
+	if err != nil {
+		log.Errorw("failed to query free quota of src sp from chain", "src_sp", srcSPInfo, "error", err)
+		return err
+	}
+
+	// the month is the last one in which the src sp counted a read, it can be a past one
 	update := &spdb.BucketTraffic{
-		BucketID:              quota.GetBucketId(),
-		YearMonth:             quota.GetMonth(),
-		BucketName:            quota.GetBucketName(),
+		BucketID:              bucketID,
+		YearMonth:             min(quota.GetMonth(), sqldb.GetCurrentYearMonth()),
+		BucketName:            bucketInfo.GetBucketName(),
 		ReadConsumedSize:      quota.GetReadConsumedSize(),
 		FreeQuotaConsumedSize: quota.GetFreeQuotaConsumedSize(),
-		FreeQuotaSize:         quota.GetFreeQuotaSize(),
-		ChargedQuotaSize:      quota.GetChargedQuotaSize(),
+		FreeQuotaSize:         min(quota.GetFreeQuotaSize(), srcSPFreeQuota),
+		ChargedQuotaSize:      bucketInfo.GetChargedReadQuota(),
 	}
 
 	// set dest sp bucket quota info
@@ -331,35 +420,60 @@ func (plan *BucketMigrateExecutePlan) updateMigrateGVGStatus(migrateKey string, 
 	}
 
 	migrateExecuteUnit.MigrateStatus = migrateStatus
-	plan.finishedGvgUnits[migrateExecuteUnit.SrcGVG.GetId()] = struct{}{}
 
-	gvgUnitsFinished := uint32(len(plan.finishedGvgUnits))
+	gvgUnitsFinished := uint32(plan.migratedUnits())
 	if err = plan.manager.baseApp.GfSpDB().UpdateBucketMigrationMigratingProgress(bucketID, gvgUnitsTotal, gvgUnitsFinished); err != nil {
 		log.Errorw("failed to update bucket migration migrating progress", "migrate_key", migrateKey, "total", gvgUnitsTotal, "finished", gvgUnitsFinished, "error", err)
 		return err
 	}
 
-	// all migrate units success, send tx to chain
-	if len(plan.finishedGvgUnits) == len(plan.gvgUnitMap) {
-		// set bucket quota
-		if err = plan.syncBucketQuotaFromSrcSP(migrateExecuteUnit.BucketID, migrateExecuteUnit.SrcSP); err != nil {
-			log.Errorw("failed to update bucket quota", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
-			return err
-		}
-
-		if err = plan.sendCompleteMigrateBucketTx(migrateExecuteUnit); err != nil {
-			log.Errorw("failed to send complete migrate bucket msg to chain", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
-			return err
-		}
-
+	if gvgUnitsFinished == gvgUnitsTotal {
+		return plan.complete()
 	}
 	return nil
+}
+
+// complete sends the transaction that completes the migration, after the quota of the bucket is synced from the source
+// sp. Once the transaction is saved as sent, it is sent again only while the chain still has the bucket in migration.
+// The caller holds plan.mux, or has the plan for itself, and has seen that all units are migrated.
+func (plan *BucketMigrateExecutePlan) complete() error {
+	state, err := plan.manager.baseApp.GfSpDB().QueryMigrateBucketState(plan.bucketID)
+	if err != nil {
+		log.Errorw("failed to query bucket migration state", "bucket_id", plan.bucketID, "error", err)
+		return err
+	}
+	sent := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE)
+	switch {
+	case state > sent:
+		return nil
+	case state == sent:
+		bucketInfo, queryErr := plan.manager.baseApp.Consensus().QueryBucketInfoById(plan.ctx, plan.bucketID)
+		if queryErr != nil || bucketInfo.GetBucketStatus() != storagetypes.BUCKET_STATUS_MIGRATING {
+			return queryErr
+		}
+		log.Infow("the chain has not completed the bucket migration, send the transaction again", "bucket_id", plan.bucketID)
+		return plan.sendCompleteMigrateBucketTx()
+	}
+	return plan.syncQuotaAndComplete()
+}
+
+// syncQuotaAndComplete syncs the quota of the bucket from the source sp and sends the transaction that completes the
+// migration.
+func (plan *BucketMigrateExecutePlan) syncQuotaAndComplete() error {
+	if err := plan.syncBucketQuotaFromSrcSP(plan.bucketID, plan.srcSP); err != nil {
+		log.Errorw("failed to update bucket quota", "bucket_id", plan.bucketID, "error", err)
+		return err
+	}
+	if err := UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DONE); err != nil {
+		return err
+	}
+	return plan.sendCompleteMigrateBucketTx()
 }
 
 // getBlsAggregateSigForBucketMigration get bls sign from secondary sp which is used for bucket migration
 func (plan *BucketMigrateExecutePlan) getBlsAggregateSigForBucketMigration(ctx context.Context, migrateExecuteUnit *BucketMigrateGVGExecuteUnit) ([]byte, error) {
 	signDoc := storagetypes.NewSecondarySpMigrationBucketSignDoc(plan.manager.baseApp.ChainID(),
-		sdkmath.NewUint(plan.bucketID), migrateExecuteUnit.DestSP.GetId(), migrateExecuteUnit.SrcGVG.GetId(), migrateExecuteUnit.DestGVGID)
+		sdkmath.NewUint(plan.bucketID), migrateExecuteUnit.DestSP.GetId(), migrateExecuteUnit.SrcGVG.GetId(), migrateExecuteUnit.DestGVG.GetId())
 	secondarySigs := make([][]byte, 0)
 	log.Infow("get secondary sp migration bucket approval", "migrateExecuteUnit", migrateExecuteUnit)
 	for _, spID := range migrateExecuteUnit.DestGVG.GetSecondarySpIds() {
@@ -391,60 +505,86 @@ func (plan *BucketMigrateExecutePlan) getBlsAggregateSigForBucketMigration(ctx c
 	return aggBlsSig, nil
 }
 
+// schedule pushes a task for each unit that waits for one, and completes the migration once all units are migrated.
+func (plan *BucketMigrateExecutePlan) schedule() {
+	plan.mux.Lock()
+	defer plan.mux.Unlock()
+	if plan.ctx.Err() != nil {
+		return
+	}
+	log.Debugw("start to push migrate gvg task to queue", "plan", plan, "gvg_unit_map", plan.gvgUnitMap)
+	if plan.taskCreateTime == 0 {
+		plan.taskCreateTime = plan.scheduler.nextTaskCreateTime(plan.bucketID)
+	}
+
+	for _, migrateGVGUnit := range plan.gvgUnitMap {
+		// Skipping units that have already been scheduled
+		if migrateGVGUnit.MigrateStatus != WaitForMigrate {
+			continue
+		}
+
+		migrateGVGTask := &gfsptask.GfSpMigrateGVGTask{}
+		migrateGVGTask.InitMigrateGVGTask(plan.manager.baseApp.TaskPriority(migrateGVGTask),
+			plan.bucketID, migrateGVGUnit.SrcGVG, piecestore.PrimarySPRedundancyIndex,
+			migrateGVGUnit.SrcSP,
+			plan.manager.baseApp.TaskTimeout(migrateGVGTask, 0),
+			plan.manager.baseApp.TaskMaxRetry(migrateGVGTask))
+		migrateGVGTask.SetDestGvg(migrateGVGUnit.DestGVG)
+		migrateGVGTask.SetLastMigratedObjectID(migrateGVGUnit.LastMigratedObjectID)
+		migrateGVGTask.SetMigratedBytesSize(migrateGVGUnit.MigratedBytesSize)
+		migrateGVGTask.SetCreateTime(plan.taskCreateTime)
+		log.Debugw("push migrate gvg task to queue", "migrateGVGUnit", migrateGVGUnit, "migrateGVGTask", migrateGVGTask)
+		// a task that is left in the queue under the same key is not the task of this plan
+		plan.manager.migrateGVGQueuePopByKey(migrateGVGTask.Key())
+		if err := plan.manager.migrateGVGQueuePush(migrateGVGTask); err != nil {
+			log.Errorw("failed to push migrate gvg task to queue", "error", err)
+			continue
+		}
+		migrateGVGUnit.MigrateStatus = Migrating
+		migrateGVGUnit.TaskCreateTime = plan.taskCreateTime
+
+		// Update database: migrateStatus to migrating
+		if err := plan.manager.baseApp.GfSpDB().UpdateMigrateGVGUnitStatus(migrateGVGUnit.Key(), int(Migrating)); err != nil {
+			log.Errorw("failed to update migrate gvg status", "gvg_unit", migrateGVGUnit, "error", err)
+		}
+		_ = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING)
+	}
+
+	if len(plan.gvgUnitMap) > 0 && plan.migratedUnits() == len(plan.gvgUnitMap) {
+		_ = plan.complete()
+	}
+}
+
 func (plan *BucketMigrateExecutePlan) startMigrateSchedule() {
-	// dispatch to task-dispatcher
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 	for {
+		plan.schedule()
 		select {
-		case <-plan.stopSignal:
-			return // Terminate the scheduling
-		default:
-			log.Debugw("start to push migrate gvg task to queue", "plan", plan, "gvg_unit_map", plan.gvgUnitMap)
-
-			for _, migrateGVGUnit := range plan.gvgUnitMap {
-				// Skipping units that have already been scheduled
-				if migrateGVGUnit.MigrateStatus != WaitForMigrate {
-					continue
-				}
-
-				migrateGVGTask := &gfsptask.GfSpMigrateGVGTask{}
-				migrateGVGTask.InitMigrateGVGTask(plan.manager.baseApp.TaskPriority(migrateGVGTask),
-					plan.bucketID, migrateGVGUnit.SrcGVG, piecestore.PrimarySPRedundancyIndex,
-					migrateGVGUnit.SrcSP,
-					plan.manager.baseApp.TaskTimeout(migrateGVGTask, 0),
-					plan.manager.baseApp.TaskMaxRetry(migrateGVGTask))
-				migrateGVGTask.SetDestGvg(migrateGVGUnit.DestGVG)
-				err := plan.manager.migrateGVGQueuePush(migrateGVGTask)
-				if err != nil {
-					log.Errorw("failed to push migrate gvg task to queue", "error", err)
-					time.Sleep(5 * time.Second) // Sleep for 5 seconds before retrying
-					continue
-				}
-				log.Debugw("success to push migrate gvg task to queue", "migrateGVGUnit", migrateGVGUnit, "migrateGVGTask", migrateGVGTask)
-
-				// Update database: migrateStatus to migrating
-				if err = plan.manager.baseApp.GfSpDB().UpdateMigrateGVGUnitStatus(migrateGVGUnit.Key(), int(Migrating)); err != nil {
-					log.Errorw("failed to update migrate gvg status", "gvg_unit", migrateGVGUnit, "error", err)
-					return
-				}
-				if err = UpdateBucketMigrationProgress(plan.manager.baseApp, plan.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING); err != nil {
-					return
-				}
-				migrateGVGUnit.MigrateStatus = Migrating
-			}
-
-			time.Sleep(1 * time.Minute) // Sleep for 1 minute before next iteration
+		case <-plan.ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }
 
+// stopSPSchedule stops the plan: what it is doing is given up, and it does nothing after stopSPSchedule has returned.
 func (plan *BucketMigrateExecutePlan) stopSPSchedule() {
-	plan.stopSignal <- struct{}{}
+	plan.cancel()
+	plan.mux.Lock()
+	defer plan.mux.Unlock()
 }
 
 func (plan *BucketMigrateExecutePlan) Start() error {
-	log.Debugf("succeed to start bucket migrate plan", "plan", *plan)
+	log.Debugw("succeed to start bucket migrate plan", "bucket_id", plan.bucketID)
 	go plan.startMigrateSchedule()
 	return nil
+}
+
+// postponedGC is the wait of the gc of a bucket after a failed run.
+type postponedGC struct {
+	until time.Time
+	wait  time.Duration
 }
 
 // BucketMigrateScheduler subscribes bucket migrate events and produces a gvg migrate plan.
@@ -455,7 +595,13 @@ type BucketMigrateScheduler struct {
 	lastSubscribedBlockHeightGC uint64                               // src sp subscribe gc progress
 	executePlanIDMap            map[uint64]*BucketMigrateExecutePlan // bucketID -> BucketMigrateExecutePlan
 	bucketCache                 *BucketCache
-	mutex                       sync.RWMutex // Protects the executePlanIDMap fields
+	mutex                       sync.RWMutex           // Protects the executePlanIDMap, taskCreateTimes and gcPostponed fields
+	startTime                   int64                  // the time in seconds at which this scheduler was made
+	taskCreateTimes             map[uint64]int64       // bucketID -> create time of the tasks of its last plan
+	settleRounds                map[uint64]int         // bucketID -> rounds of the subscribe loop in which settle has not told the source sp
+	createdGVGs                 map[string]createdGVG  // the filters for which a gvg was created and has not been picked yet
+	lastGCBucketID              uint64                 // the bucket whose gc task was pushed last
+	gcPostponed                 map[uint64]postponedGC // bucketID -> how its gc waits after a failed run
 }
 
 // NewBucketMigrateScheduler returns a bucket migrate scheduler instance.
@@ -473,6 +619,7 @@ func NewBucketMigrateScheduler(manager *ManageModular) (*BucketMigrateScheduler,
 
 func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 	s.manager = m
+	s.startTime = time.Now().Unix()
 	spInfo, err := s.manager.baseApp.Consensus().QuerySP(context.Background(), s.manager.baseApp.OperatorAddress())
 	if err != nil {
 		return err
@@ -482,21 +629,23 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 		log.Errorw("failed to init bucket migrate Scheduler due to init subscribe migrate bucket progress", "error", err)
 		return err
 	}
+	if s.lastSubscribedBlockHeightGC, err = s.manager.baseApp.GfSpDB().QueryBucketMigrateGCSubscribeProgress(); err != nil {
+		log.Errorw("failed to init bucket migrate scheduler due to the saved progress of the gc", "error", err)
+		return err
+	}
 	s.executePlanIDMap = make(map[uint64]*BucketMigrateExecutePlan)
+	s.settleRounds = make(map[uint64]int)
+	s.createdGVGs = make(map[string]createdGVG)
+	s.manager.virtualGroupManager.KeepEmptyGVGs(s.isDestGVG)
 
 	s.bucketCache = NewBucketCache(bucketCacheSize, bucketCacheExpire)
 	if err != nil {
 		return err
 	}
 
-	// plan load from db
-	s.loadBucketMigrateExecutePlansFromDB()
-
-	// gc task load from db
-	s.loadBucketMigrateGCTaskFromDB()
-
 	log.Infow("succeed to init bucket migrate scheduler", "self_sp", s.selfSP,
 		"last_subscribed_block_height", s.lastSubscribedBlockHeight,
+		"last_subscribed_block_height_gc", s.lastSubscribedBlockHeightGC,
 		"execute_plans", s.executePlanIDMap)
 
 	return nil
@@ -504,7 +653,6 @@ func (s *BucketMigrateScheduler) Init(m *ManageModular) error {
 
 func (s *BucketMigrateScheduler) Start() error {
 	go s.subscribeEvents()
-	go s.confirmEvents()
 	return nil
 }
 
@@ -582,91 +730,132 @@ func (s *BucketMigrateScheduler) getMigratedBytesSize(bucketID uint64) (uint64, 
 	return migratedBytes, nil
 }
 
-func (s *BucketMigrateScheduler) doneMigrateBucket(bucketID uint64) error {
-	executePlan, err := s.getExecutePlanByBucketID(bucketID)
-	// 1) Received the CompleteEvents event for the first time.
-	// 2) Subsequently received the CompleteEvents event.
-	if err != nil {
-		log.Errorw("bucket migrate schedule received EventCompleteMigrationBucket, the event may already finished", "bucket_id", bucketID)
-		return err
-	}
+// runningMigrationStates are the states of a bucket migration to this sp that has started and has not ended.
+var runningMigrationStates = []int{
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DOING),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_GVG_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATE_QUOTA_INFO_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE),
+	int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_REJECT_TX_DONE),
+}
 
-	// notify src sp to gc
-	postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID, Finished: true}
-	if err = executePlan.manager.bucketMigrateScheduler.PostMigrateBucket(postMsg, executePlan.srcSP); err != nil {
-		log.Errorw("failed to post migrate bucket", "msg", postMsg, "error", err)
-	}
+// migrationRunning reports whether state is one of a bucket migration to this sp that has started and has not ended.
+func migrationRunning(state int) bool {
+	return slices.Contains(runningMigrationStates, state)
+}
 
-	for _, unit := range executePlan.gvgUnitMap {
-		if unit.MigrateStatus != Migrated {
-			log.Errorw("report task may error, unit should be migrated", "unit", unit)
+// errSourceSPNotTold is returned while the source sp of a cancelled or rejected migration is still to be told.
+var errSourceSPNotTold = errors.New("the source sp is not told yet how the bucket migration ended")
+
+// settle tells the source sp how the migration of a bucket ended: that it is complete, or how much was copied before
+// it was cancelled or rejected, for which the source sp gives back the quota of the rest. A complete migration is
+// told once. A cancelled or rejected one is told again in later rounds of the subscribe loop while the source sp
+// cannot be reached, up to settleMaxRounds; until then settle returns errSourceSPNotTold. A source sp that refuses the
+// notice, because the bucket migrates to another sp since, has answered. Without units, the source sp is the one that
+// has the bucket.
+func (s *BucketMigrateScheduler) settle(bucketID uint64, ended storetypes.BucketMigrationState, units []*spdb.MigrateGVGUnitMeta) error {
+	completed := ended == storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE
+	postMsg := &gfsptask.GfSpBucketMigrationInfo{BucketId: bucketID, Finished: completed}
+	round := 1
+	if !completed {
+		for _, unit := range units {
+			postMsg.MigratedBytesSize += unit.MigratedBytesSize
+		}
+		round = s.settleRounds[bucketID] + 1
+		delete(s.settleRounds, bucketID)
+	}
+	told := false
+	if round&(round-1) == 0 {
+		var srcSP *sptypes.StorageProvider
+		var err error
+		if len(units) > 0 {
+			srcSP, err = s.manager.virtualGroupManager.QuerySPByID(units[0].SrcSPID)
+		} else {
+			srcSP, err = s.getSPInfoByBucketID(bucketID)
+		}
+		if err == nil {
+			err = s.PostMigrateBucket(postMsg, srcSP)
+		}
+		if told = err == nil || errors.Is(err, gfspclient.ErrNoPermission); err != nil {
+			log.Errorw("failed to post migrate bucket", "msg", postMsg, "round", round, "error", err)
 		}
 	}
-	s.deleteExecutePlanByBucketID(bucketID)
-	executePlan.stopSPSchedule()
-	err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID)
-	log.Infow("succeed to done migrate bucket", "bucket_id", bucketID, "error", err)
-
-	return err
+	if told || completed || round >= settleMaxRounds {
+		return nil
+	}
+	s.settleRounds[bucketID] = round
+	return errSourceSPNotTold
 }
 
-func (s *BucketMigrateScheduler) deleteMigrateBucket(bucketID uint64) error {
-	executePlan, err := s.getExecutePlanByBucketID(bucketID)
-	// 1) Received the CompleteEvents event for the first time.
-	// 2) Subsequently received the CompleteEvents event.
+// endAttempt ends the migration of a bucket to this sp from what is saved of it; a plan in memory is dropped.
+// ended is the state that says how it ended:
+//   - WAIT_COMPLETE_TX_EVENT_DONE: the chain completed it,
+//   - WAIT_REJECT_TX_EVENT_DONE or WAIT_CANCEL_TX_EVENT_DONE: it was rejected or cancelled, and the copied pieces are
+//     cleaned up,
+//   - MIGRATION_FINISHED: the bucket was deleted.
+//
+// The source sp is told unless the bucket was deleted. See settle for when that returns an error.
+// Only the subscribe loop calls endAttempt, so the ends of a bucket follow each other.
+func (s *BucketMigrateScheduler) endAttempt(bucketID uint64, ended storetypes.BucketMigrationState) error {
+	baseApp := s.manager.baseApp
+	if executePlan := s.takeExecutePlan(bucketID); executePlan != nil {
+		executePlan.stopSPSchedule()
+	}
+	units, err := baseApp.GfSpDB().ListMigrateGVGUnitsByBucketID(bucketID)
 	if err != nil {
-		log.Errorw("bucket migrate schedule received EventCompleteMigrationBucket, the event may already finished", "bucket_id", bucketID)
+		return err
+	}
+	finished := storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED
+	if ended != finished {
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, ended); err != nil {
+			return err
+		}
+	}
+	for _, unit := range units {
+		s.manager.migrateGVGQueuePopByKey(gfsptask.GfSpMigrateGVGTaskKey(unit.GlobalVirtualGroupID, bucketID, piecestore.PrimarySPRedundancyIndex))
+	}
+
+	completed := ended == storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE
+	if ended != finished && (len(units) > 0 || !completed) {
+		if err = s.settle(bucketID, ended, units); err != nil {
+			return err
+		}
+	}
+	if err = baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID); err != nil {
 		return err
 	}
 
-	s.deleteExecutePlanByBucketID(bucketID)
-	executePlan.stopSPSchedule()
-	err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID)
-	log.Infow("succeed to delete migrate bucket", "bucket_id", bucketID, "error", err)
-
-	return err
+	switch ended {
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE,
+		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE:
+		// this sp deletes what it copied
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING); err != nil {
+			return err
+		}
+	default:
+		if err = UpdateBucketMigrationProgress(baseApp, bucketID, finished); err != nil {
+			return err
+		}
+	}
+	log.Infow("succeed to end the bucket migration", "bucket_id", bucketID, "ended", ended)
+	return nil
 }
 
-func (s *BucketMigrateScheduler) cancelMigrateBucket(bucketID uint64, reject bool) error {
-	var (
-		executePlan *BucketMigrateExecutePlan
-		err         error
-		state       storetypes.BucketMigrationState
-	)
-	ctx := context.Background()
-	if executePlan, err = s.getExecutePlanByBucketID(bucketID); err != nil {
-		log.Errorw("bucket migrate schedule received EventCancelMigrationBucket", "bucket_id", bucketID, "error", err)
-		return err
+// endStopped ends the migration of a bucket that the chain reports as cancelled or rejected, with ended as the state
+// for that. It does nothing for a migration that this sp has not started or has ended already.
+func (s *BucketMigrateScheduler) endStopped(bucketID uint64, ended storetypes.BucketMigrationState) {
+	state, err := s.manager.baseApp.GfSpDB().QueryMigrateBucketState(bucketID)
+	// an end that was begun and not done goes on
+	begun := state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE) ||
+		state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
+	if err == nil && (migrationRunning(state) || begun) {
+		log.Infow("begin to end a cancelled or rejected bucket migration", "bucket_id", bucketID, "ended", ended)
+		err = s.endAttempt(bucketID, ended)
 	}
-	if reject {
-		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE
-	} else {
-		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE
+	if err != nil && !errors.Is(err, errSourceSPNotTold) {
+		log.Errorw("failed to end a cancelled or rejected bucket migration", "bucket_id", bucketID, "ended", ended, "error", err)
 	}
-	if err = UpdateBucketMigrationProgress(executePlan.manager.baseApp, bucketID, state); err != nil {
-		return err
-	}
-
-	for _, migrateGVGUnit := range executePlan.gvgUnitMap {
-		key := gfsptask.GfSpMigrateGVGTaskKey(migrateGVGUnit.SrcGVG.GetId(), migrateGVGUnit.BucketID, piecestore.PrimarySPRedundancyIndex)
-		s.manager.migrateGVGQueuePopByKey(key)
-	}
-	s.deleteExecutePlanByBucketID(bucketID)
-
-	executePlan.stopSPSchedule()
-	if err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID); err != nil {
-		return err
-	}
-
-	// if bucket migration failed, gc for dest sp
-	// generate a gc bucket migration task(list objects and delete)
-	if err = UpdateBucketMigrationProgress(executePlan.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING); err != nil {
-		return err
-	}
-	go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
-
-	log.CtxInfow(ctx, "succeed to cancel migration event from memory, the bucket migration will generate a gc task", "bucket_id", bucketID)
-	return err
 }
 
 func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMigrateBucketEvents) error {
@@ -676,203 +865,252 @@ func (s *BucketMigrateScheduler) processEvents(migrateBucketEvents *types.ListMi
 	)
 	// 1. process EventCancelMigrationBucket
 	if migrateBucketEvents.CancelEvent != nil {
-		// no need to process cancel migration event, maybe already canceled
-		if _, err = s.getExecutePlanByBucketID(migrateBucketEvents.CancelEvent.BucketId.Uint64()); err != nil {
-			log.Infow("bucket migrate schedule received EventCancelMigrationBucket", "bucket_id", migrateBucketEvents.CancelEvent.BucketId.Uint64(), "error", err)
-			return nil
-		}
-		log.Infow("begin to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent)
-		if err = s.cancelMigrateBucket(migrateBucketEvents.CancelEvent.BucketId.Uint64(), false); err != nil {
-			log.Errorw("failed to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent, "error", err)
-		}
+		s.endStopped(migrateBucketEvents.CancelEvent.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
 		return nil
 	}
 
 	// 2. process RejectEvents
 	if migrateBucketEvents.RejectEvent != nil {
-		log.Infow("begin to process reject events", "reject_event", migrateBucketEvents.RejectEvent)
-
-		if err = s.cancelMigrateBucket(migrateBucketEvents.RejectEvent.BucketId.Uint64(), true); err != nil {
-			log.Errorw("failed to process cancel events", "cancel_event", migrateBucketEvents.CancelEvent, "error", err)
-		}
+		s.endStopped(migrateBucketEvents.RejectEvent.BucketId.Uint64(), storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE)
 		return nil
 	}
 
-	// 3. process EventCompleteMigrationBucket
-	if migrateBucketEvents.CompleteEvent != nil {
-		return nil
-	}
-	// 4. process EventMigrationBucket
+	// 3. process EventMigrationBucket
 	if migrateBucketEvents.Event != nil {
-		if executePlan, err = s.produceBucketMigrateExecutePlan(migrateBucketEvents.Event, false); err != nil || executePlan == nil {
+		if executePlan, err = s.produceBucketMigrateExecutePlan(migrateBucketEvents.Event, migrateBucketEvents.BlockId); err != nil {
 			log.Errorw("failed to produce bucket migrate execute plan", "Events", migrateBucketEvents.Event, "error", err)
 			return err
 		}
+		if executePlan == nil {
+			return nil
+		}
+		s.mutex.Lock()
+		s.executePlanIDMap[executePlan.bucketID] = executePlan
+		s.mutex.Unlock()
 		if err = executePlan.Start(); err != nil {
 			log.Errorw("failed to start bucket migrate execute plan", "Events", migrateBucketEvents.Event, "executePlan", executePlan, "error", err)
 			return err
 		}
-		s.executePlanIDMap[executePlan.bucketID] = executePlan
 	}
 	return nil
 }
 
-func (s *BucketMigrateScheduler) confirmCompleteTxEvents(ctx context.Context, event *spdb.MigrateBucketProgressMeta) {
-	var (
-		bucket *types.Bucket
-		err    error
-	)
-	bucketID := event.BucketID
-
-	if event.MigrateState != int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE) {
-		return
+// confirmCompleted ends the migrations to this sp that the chain has completed. listed is what the index reports for
+// the block that the subscribe loop is at: a bucket stays in it while it migrates to this sp, and after a cancel or a
+// reject, with that event; it leaves it with the block that completes the migration. So a running migration is complete
+// once its bucket is not listed, also when the completing transaction is not saved as sent. An end that has begun goes on.
+func (s *BucketMigrateScheduler) confirmCompleted(listed []*types.ListMigrateBucketEvents) error {
+	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(append(slices.Clone(runningMigrationStates),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE)))
+	if err != nil {
+		return err
 	}
-	// confirm
-	if bucket, err = s.manager.baseApp.GfSpClient().GetBucketByBucketID(ctx, int64(bucketID), true); err != nil {
-		log.Errorw("failed to get bucket by bucket id", "bucket_id", bucketID, "error", err)
-		return
+	migrating := make(map[uint64]bool, len(listed))
+	for _, events := range listed {
+		if events.Event != nil {
+			migrating[events.Event.BucketId.Uint64()] = true
+		}
 	}
-	if bucket == nil {
-		if err = s.deleteMigrateBucket(bucketID); err != nil {
-			log.Errorw("failed to done migrate bucket", "EventMigrationBucket", event, "error", err)
-			return
-		}
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return
-		}
-		log.CtxInfow(ctx, "succeed to remove deleted bucket migrate event", "EventMigrationBucket", event)
-		return
-	}
-	if bucket.BucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_CREATED {
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE); err != nil {
-			return
-		}
-		if err = s.doneMigrateBucket(bucketID); err != nil {
-			log.Errorw("failed to done migrate bucket", "EventMigrationBucket", event, "error", err)
-			return
-		}
-		if err = UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED); err != nil {
-			return
-		}
-		log.CtxInfow(ctx, "succeed to confirm complete events", "EventMigrationBucket", event)
-	}
-}
-
-// After the dest sp completes the migration, it needs to send the CompleteMigrateBucketTx to the chain.
-// The dest sp waits for the successful execution of the transaction and then proceeds to 1) notify the source SP and 2) clean up its own state.
-func (s *BucketMigrateScheduler) confirmEvents() {
-	subscribeBucketMigrateEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeBucketMigrateEventInterval) * time.Millisecond)
-	defer subscribeBucketMigrateEventsTicker.Stop()
-	ctx := context.Background()
-	logNumber := uint64(0)
-
-	for range subscribeBucketMigrateEventsTicker.C {
-		migrationStates := []int{int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_COMPLETE_TX_DONE), int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SEND_REJECT_TX_DONE)}
-		confirmEvents, listError := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(migrationStates)
-		if listError != nil {
-			logNumber++
-			if (logNumber % printLogPerN) == 0 {
-				log.Errorw("failed to list migrate bucket events to confirm", "block_id", s.lastSubscribedBlockHeight+1,
-					"error", listError)
-			}
+	for _, record := range records {
+		if migrationRunning(record.MigrateState) && migrating[record.BucketID] {
 			continue
 		}
-		for _, event := range confirmEvents {
-			s.confirmCompleteTxEvents(ctx, event)
+		ended := storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE
+		bucket, queryErr := s.manager.baseApp.GfSpClient().GetBucketByBucketID(context.Background(), int64(record.BucketID), true)
+		if queryErr != nil {
+			log.Errorw("failed to get bucket by bucket id", "bucket_id", record.BucketID, "error", queryErr)
+			continue
+		}
+		if bucket == nil {
+			ended = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED
+		}
+		if err = s.endAttempt(record.BucketID, ended); err != nil {
+			log.Errorw("failed to done migrate bucket", "EventMigrationBucket", record, "error", err)
 		}
 	}
+	return nil
 }
 
 func (s *BucketMigrateScheduler) subscribeEvents() {
-	go func() {
+	follow := func(name string, handle func(context.Context) error, block *uint64) {
 		logNumber := uint64(0)
-
-		UpdateBucketMigrateSubscribeProgressFunc := func(num uint64) {
-			updateErr := s.manager.baseApp.GfSpDB().UpdateBucketMigrateSubscribeProgress(s.lastSubscribedBlockHeight + 1)
-			if updateErr != nil {
-				log.Errorw("failed to update bucket migrate progress", "error", updateErr)
-			}
-			s.lastSubscribedBlockHeight++
-			if (num % printLogPerN) == 0 {
-				log.Infow("bucket migrate subscribe progress", "last_subscribed_block_height", s.lastSubscribedBlockHeight)
-			}
-		}
 		subscribeBucketMigrateEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeBucketMigrateEventInterval) * time.Millisecond)
 		defer subscribeBucketMigrateEventsTicker.Stop()
 
 		for range subscribeBucketMigrateEventsTicker.C {
-			// 1. subscribe migrate bucket events
-			migrationBucketEvents, subscribeError := s.manager.baseApp.GfSpClient().ListMigrateBucketEvents(context.Background(), s.lastSubscribedBlockHeight+1, s.selfSP.GetId())
-			if subscribeError != nil {
+			err := handle(context.Background())
+			if err != nil {
 				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to list migrate bucket events", "block_id", s.lastSubscribedBlockHeight+1,
-						"error", subscribeError)
-				}
+			}
+			if (logNumber % printLogPerN) != 0 {
 				continue
 			}
-
-			// 2. make plan, start plan
-			for _, migrateBucketEvents := range migrationBucketEvents {
-				log.Infow("loop subscribe bucket migrate event", "migration_bucket_events", migrationBucketEvents, "block_id", s.lastSubscribedBlockHeight+1, "sp_address", s.manager.baseApp.OperatorAddress())
-				if err := s.processEvents(migrateBucketEvents); err != nil {
-					log.Errorw("bucket migrate process error", "migration_bucket_events", migrateBucketEvents, "error", err)
-				}
+			if err != nil {
+				log.Errorw("failed to handle bucket migrate events", "subscriber", name, "last_subscribed_block_height", *block, "error", err)
+			} else {
+				log.Infow("bucket migrate subscribe progress", "subscriber", name, "last_subscribed_block_height", *block)
 			}
-
-			// 3.update subscribe progress to db
-			UpdateBucketMigrateSubscribeProgressFunc(logNumber)
 		}
-	}()
-	// src sp subscribe complete migrationBucketEvents for gc
+	}
+	go follow("dest sp", s.followMigrations, &s.lastSubscribedBlockHeight)
+	go follow("src sp gc", s.gcCompletedMigrations, &s.lastSubscribedBlockHeightGC)
 	go func() {
-		logNumber := uint64(0)
-
-		UpdateBucketMigrateGCSubscribeProgressFunc := func(num uint64) {
-			if updateErr := s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(s.lastSubscribedBlockHeightGC + 1); updateErr != nil {
-				log.Errorw("failed to update bucket migrate src sp gc progress", "error", updateErr)
+		ticker := time.NewTicker(bucketMigrationGCInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := s.pushGCTasks(context.Background()); err != nil {
+				log.Errorw("failed to push the gc tasks of migrated buckets", "error", err)
 			}
-			s.lastSubscribedBlockHeightGC++
-			if (num % printLogPerN) == 0 {
-				log.Infow("src sp gc bucket migrate subscribe progress", "last_subscribed_block_height", s.lastSubscribedBlockHeightGC)
-			}
-		}
-		subscribeBucketMigrateEventsTicker := time.NewTicker(time.Duration(s.manager.subscribeBucketMigrateEventInterval) * time.Millisecond)
-		defer subscribeBucketMigrateEventsTicker.Stop()
-		var (
-			completeMigrationBucketEvents []*storagetypes.EventCompleteMigrationBucket
-			subscribeError                error
-		)
-
-		for range subscribeBucketMigrateEventsTicker.C {
-			// 1. subscribe migrate bucket events
-			if completeMigrationBucketEvents, subscribeError = s.manager.baseApp.GfSpClient().ListCompleteMigrationBucketEvents(
-				context.Background(), s.lastSubscribedBlockHeightGC+1, s.selfSP.GetId()); subscribeError != nil {
-				logNumber++
-				if (logNumber % printLogPerN) == 0 {
-					log.Errorw("failed to list migrate completed bucket events", "block_id", s.lastSubscribedBlockHeightGC+1,
-						"error", subscribeError)
-				}
-				continue
-			}
-
-			// 2. src confirm complete migration bucket event and update progress
-			for _, migrateBucketEvents := range completeMigrationBucketEvents {
-				log.Infow("loop subscribe completed bucket migrate event", "complete_migration_bucket_events", completeMigrationBucketEvents, "block_id", s.lastSubscribedBlockHeight+1, "sp_address", s.manager.baseApp.OperatorAddress())
-				bucketID := migrateBucketEvents.BucketId.Uint64()
-				ctx := context.Background()
-
-				if err := UpdateBucketMigrationProgress(s.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING); err != nil {
-					return
-				}
-
-				go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
-			}
-
-			// 3.update subscribe progress to db
-			UpdateBucketMigrateGCSubscribeProgressFunc(logNumber)
 		}
 	}()
+}
+
+// postponeGC makes the gc of a bucket wait after a failed run: for the duration after the first one, and twice as long
+// after each further one, up to maxGCWait.
+func (s *BucketMigrateScheduler) postponeGC(bucketID uint64, wait time.Duration) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.gcPostponed == nil {
+		s.gcPostponed = make(map[uint64]postponedGC)
+	}
+	wait = min(max(wait, 2*s.gcPostponed[bucketID].wait), maxGCWait)
+	s.gcPostponed[bucketID] = postponedGC{until: time.Now().Add(wait), wait: wait}
+}
+
+// endGC forgets the failed runs of the gc of a bucket.
+func (s *BucketMigrateScheduler) endGC(bucketID uint64) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.gcPostponed, bucketID)
+}
+
+// gcWaits reports whether the gc of a bucket is postponed.
+func (s *BucketMigrateScheduler) gcWaits(bucketID uint64) bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return time.Now().Before(s.gcPostponed[bucketID].until)
+}
+
+// pushGCTasks pushes the gc task of each bucket whose gc has started and is not finished, as far as the queue has room.
+// The buckets take turns. The gc of a bucket that is migrating waits until that migration has ended; a bucket that the
+// chain does not have needs none.
+func (s *BucketMigrateScheduler) pushGCTasks(ctx context.Context) error {
+	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm([]int{
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING),
+	})
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(records, func(a, b *spdb.MigrateBucketProgressMeta) int { return cmp.Compare(a.BucketID, b.BucketID) })
+	if next := slices.IndexFunc(records, func(r *spdb.MigrateBucketProgressMeta) bool { return r.BucketID > s.lastGCBucketID }); next > 0 {
+		records = slices.Concat(records[next:], records[:next])
+	}
+	for _, record := range records {
+		if s.manager.gcBucketMigrationQueue.Has(gfsptask.GfSpGCBucketMigrationTaskKey(record.BucketID)) || s.gcWaits(record.BucketID) {
+			continue
+		}
+		bucketInfo, bucketErr := s.manager.baseApp.Consensus().QueryBucketInfoById(ctx, record.BucketID)
+		switch {
+		case bucketErr != nil && strings.Contains(bucketErr.Error(), "No such bucket"):
+			s.endGC(record.BucketID)
+			err = errors.Join(err, s.manager.baseApp.GfSpDB().UpdateBucketMigrationGCProgress(spdb.MigrateBucketProgressMeta{
+				BucketID: record.BucketID, MigrateState: int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED),
+			}))
+		case bucketErr != nil:
+			err = errors.Join(err, bucketErr)
+		case bucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING:
+		default:
+			pushErr := s.manager.pushGCBucketMigrationTask(ctx, record.BucketID)
+			if errors.Is(pushErr, gfsptqueue.ErrTaskQueueExceed) {
+				return err
+			}
+			if pushErr == nil {
+				s.lastGCBucketID = record.BucketID
+			}
+			err = errors.Join(err, pushErr)
+		}
+	}
+	return err
+}
+
+// followMigrations handles the events of the migrations to this SP, up to the latest block in the index.
+func (s *BucketMigrateScheduler) followMigrations(ctx context.Context) error {
+	events, lastBlock, err := s.manager.baseApp.GfSpClient().ListMigrateBucketEventsUntilLatest(ctx, s.lastSubscribedBlockHeight+1, s.selfSP.GetId())
+	if err != nil {
+		return err
+	}
+	// the migrations of this SP that a cancel or a reject can end; the others with such an event are done
+	records, err := s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(append(slices.Clone(runningMigrationStates),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE),
+		int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)))
+	if err != nil {
+		return err
+	}
+	open := make(map[uint64]bool, len(records))
+	for _, record := range records {
+		open[record.BucketID] = true
+	}
+	// make plan, start plan
+	for _, event := range events {
+		stopped := event.CancelEvent != nil || event.RejectEvent != nil
+		if stopped && event.Event != nil && !open[event.Event.BucketId.Uint64()] {
+			continue
+		}
+		log.CtxInfow(ctx, "loop subscribe bucket migrate event", "migration_bucket_event", event, "last_block", lastBlock, "sp_address", s.manager.baseApp.OperatorAddress())
+		if err = s.processEvents(event); err != nil {
+			log.CtxErrorw(ctx, "bucket migrate process error", "migration_bucket_event", event, "error", err)
+		}
+	}
+	// end what the chain has completed
+	confirmErr := s.confirmCompleted(events)
+	s.lastSubscribedBlockHeight = lastBlock
+	return errors.Join(confirmErr, s.manager.baseApp.GfSpDB().UpdateBucketMigrateSubscribeProgress(lastBlock))
+}
+
+// gcCompletedMigrations starts the gc of the buckets that have moved away from this SP since the last call. After an
+// error the next call starts at the same block.
+func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) error {
+	events, lastBlock, err := s.manager.baseApp.GfSpClient().ListCompleteMigrationBucketEvents(ctx, s.lastSubscribedBlockHeightGC+1, s.selfSP.GetId())
+	if err != nil {
+		return err
+	}
+	for _, event := range events {
+		bucketID := event.BucketId.Uint64()
+		started, startErr := s.manager.baseApp.GfSpDB().StartBucketMigrationGC(bucketID)
+		if startErr != nil {
+			return startErr
+		}
+		if started {
+			log.CtxInfow(ctx, "gc the bucket that has moved away", "bucket_id", bucketID, "last_block", lastBlock)
+			continue
+		}
+		// the bucket has a migration back to this SP; its end decides about the pieces that are here
+		migrating, checkErr := s.checkBucketFromChain(bucketID, storagetypes.BUCKET_STATUS_MIGRATING)
+		if checkErr != nil {
+			return checkErr
+		}
+		if !migrating {
+			return fmt.Errorf("the migration of bucket %d to this sp has not ended here yet", bucketID)
+		}
+		log.CtxInfow(ctx, "no gc for a bucket that migrates back", "complete_migration_bucket_event", event)
+	}
+	if err = s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(lastBlock); err != nil {
+		return err
+	}
+	s.lastSubscribedBlockHeightGC = lastBlock
+	return nil
+}
+
+// createdGVG is a gvg that was created for a pick and has not been picked yet.
+type createdGVG struct {
+	freeSize  uint64 // the free size that the pick asked for
+	createdAt time.Time
+}
+
+// covers reports whether a pick for the free size waits for this gvg. After createdGVGMaxWait it doesn't any more.
+func (g createdGVG) covers(freeSize uint64) bool {
+	return freeSize <= g.freeSize && time.Since(g.createdAt) < createdGVGMaxWait
 }
 
 // pickGlobalVirtualGroupForBucketMigrate is used to pick a suitable gvg for replicating object.
@@ -885,19 +1123,26 @@ func (s *BucketMigrateScheduler) pickGlobalVirtualGroupForBucketMigrate(filter *
 	// TODO: The logic of GVGPickFilter is modified to ignore the StakingStorageSize when checking for a valid GVG.
 	// If a GVG is considered suitable but its StakingStorageSize is insufficient, it will directly send a request to the blockchain
 	// to add additional staking funds.
+	// a gvg is created once for the same secondary sps, until one is picked for them, needs more room, or waited too long
+	key := fmt.Sprint(filter.expectedFamilyID, filter.expectedSecondarySPIDs)
 	if gvg, err = s.manager.virtualGroupManager.PickGlobalVirtualGroupForBucketMigrate(filter); err != nil {
+		if created, found := s.createdGVGs[key]; found && created.covers(filter.expectedMinFreeSize) {
+			log.Errorw("failed to pick the gvg that was created for bucket migrate", "filter", key, "error", err)
+			return gvg, err
+		}
 		// create a new gvg, and retry pick.
 		if err = s.createGlobalVirtualGroupForBucketMigrate(filter.expectedFamilyID, filter.expectedSecondarySPIDs, 3*filter.expectedMinFreeSize); err != nil {
 			log.Errorw("failed to create global virtual group for bucket migrate", "vgf_id", filter.expectedFamilyID, "error", err)
 			return gvg, err
 		}
+		s.createdGVGs[key] = createdGVG{freeSize: filter.expectedMinFreeSize, createdAt: time.Now()}
 		s.manager.virtualGroupManager.ForceRefreshMeta()
 		if gvg, err = s.manager.virtualGroupManager.PickGlobalVirtualGroupForBucketMigrate(filter); err != nil {
 			log.Errorw("failed to pick gvg", "vgf_id", filter.expectedFamilyID, "error", err)
 			return gvg, err
 		}
-		return gvg, nil
 	}
+	delete(s.createdGVGs, key)
 	log.Debugw("succeed to pick gvg for bucket migrate", "gvg", gvg)
 	return gvg, nil
 }
@@ -908,10 +1153,6 @@ func (s *BucketMigrateScheduler) PostMigrateBucket(postMsg *gfsptask.GfSpBucketM
 		signature []byte
 		err       error
 	)
-
-	if srcSPInfo == nil {
-		srcSPInfo = s.getSPInfoByBucketID(postMsg.GetBucketId())
-	}
 
 	postMsg.ExpireTime = time.Now().Unix() + SigExpireTimeSecond
 	if signature, err = s.manager.baseApp.GfSpClient().SignBucketMigrationInfo(context.Background(), postMsg); err != nil {
@@ -953,8 +1194,8 @@ func (s *BucketMigrateScheduler) PreMigrateBucket(bucketID uint64, srcSPInfo *sp
 	return nil
 }
 
-// Calculate the staking size strategy for the target GVG
-func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount sdkmath.Int, err error) {
+// Calculate the staking size strategy for the target GVG, for at least minSize bytes
+func calculateStakingSizeStrategy(manager *ManageModular, minSize uint64) (denom string, amount sdkmath.Int, err error) {
 	var (
 		params             *storagetypes.Params
 		stakingStorageSize uint64
@@ -979,6 +1220,7 @@ func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount 
 	} else {
 		stakingStorageSize = gvgMeta.StakingStorageSize
 	}
+	stakingStorageSize = max(stakingStorageSize, minSize)
 	amount = virtualGroupParams.GvgStakingPerBytes.Mul(math.NewIntFromUint64(stakingStorageSize))
 	log.Infow("begin to create a gvg for bucket migrate", "gvg_meta", gvgMeta, "amount", amount)
 
@@ -986,7 +1228,7 @@ func calculateStakingSizeStrategy(manager *ManageModular) (denom string, amount 
 }
 
 func (s *BucketMigrateScheduler) createGlobalVirtualGroupForBucketMigrate(vgfID uint32, secondarySPIDs []uint32, stakingSize uint64) error {
-	denom, amount, err := calculateStakingSizeStrategy(s.manager)
+	denom, amount, err := calculateStakingSizeStrategy(s.manager, stakingSize)
 	if err != nil {
 		return err
 	}
@@ -1001,27 +1243,22 @@ func (s *BucketMigrateScheduler) createGlobalVirtualGroupForBucketMigrate(vgfID 
 	})
 }
 
-func (s *BucketMigrateScheduler) getSPInfoByBucketID(bucketID uint64) *sptypes.StorageProvider {
+func (s *BucketMigrateScheduler) getSPInfoByBucketID(bucketID uint64) (*sptypes.StorageProvider, error) {
 	bucketInfo, err := s.manager.baseApp.Consensus().QueryBucketInfoById(context.Background(), bucketID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	bucketSPID, err := util.GetBucketPrimarySPID(context.Background(), s.manager.baseApp.Consensus(), bucketInfo)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-
-	spInfo, err := s.manager.virtualGroupManager.QuerySPByID(bucketSPID)
-	if err != nil {
-		log.Errorw("failed to query sp", "error", err, "sp_id", bucketSPID)
-		return nil
-	}
-	return spInfo
+	return s.manager.virtualGroupManager.QuerySPByID(bucketSPID)
 }
 
 func (s *BucketMigrateScheduler) getSrcSPAndDestSPFromMigrateEvent(event *storagetypes.EventMigrationBucket) (srcSP, destSP *sptypes.StorageProvider, err error) {
-	srcSP = s.getSPInfoByBucketID(event.BucketId.Uint64())
-	if srcSP == nil {
+	srcSP, err = s.getSPInfoByBucketID(event.BucketId.Uint64())
+	if err != nil {
+		log.Errorw("failed to query the source sp of a bucket migration", "error", err, "migration_bucket_events", event)
 		return nil, nil, err
 	}
 
@@ -1033,7 +1270,16 @@ func (s *BucketMigrateScheduler) getSrcSPAndDestSPFromMigrateEvent(event *storag
 	return srcSP, destSP, nil
 }
 
-func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storagetypes.EventMigrationBucket, buildMetaByDB bool) (*BucketMigrateExecutePlan, error) {
+// sameMigration reports whether two blocks in which a migration of a bucket started belong to the same migration. A
+// block that is not known, 0, can be the one of any migration.
+func sameMigration(startBlock, block uint64) bool {
+	return startBlock == 0 || block == 0 || startBlock == block
+}
+
+// produceBucketMigrateExecutePlan returns the plan for a bucket that migrates to this sp since the block. A migration
+// that this sp has started before continues from its saved units; a new one picks its dest gvgs and has the source sp
+// deduct quota. If this sp still has another migration of the bucket, that one ends as cancelled first.
+func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storagetypes.EventMigrationBucket, block uint64) (*BucketMigrateExecutePlan, error) {
 	var (
 		primarySPGVGList   []*virtualgrouptypes.GlobalVirtualGroup
 		plan               *BucketMigrateExecutePlan
@@ -1042,6 +1288,14 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 		migrateGVGUnitMeta []*spdb.MigrateGVGUnitMeta
 	)
 
+	if running, planErr := s.getExecutePlanByBucketID(event.BucketId.Uint64()); planErr == nil {
+		if sameMigration(running.startBlock, block) {
+			return nil, nil // it goes on
+		}
+		log.Infow("another migration of the bucket has started since", "bucket_id", running.bucketID, "start_block", running.startBlock, "block", block)
+		return nil, s.endAttempt(running.bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
+	}
+
 	// 1) check chain's bucket status
 	expected, err := s.checkBucketFromChain(event.BucketId.Uint64(), storagetypes.BUCKET_STATUS_MIGRATING)
 	if err != nil {
@@ -1049,10 +1303,6 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 	}
 	if !expected {
 		return nil, nil
-	}
-	if _, err = s.getExecutePlanByBucketID(event.BucketId.Uint64()); err == nil {
-		log.Debugw("the bucket is already in migrating", "migration_bucket_events", event)
-		return nil, errors.New("bucket already in migrating")
 	}
 
 	// 2) new bucket migrate execute plan
@@ -1072,16 +1322,52 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 	}
 
 	plan = newBucketMigrateExecutePlan(s.manager, event.BucketId.Uint64(), s, srcSP)
+	plan.startBlock = block
 	conflictChecker := NewSPConflictChecker(plan, srcSP, destSP, bucketID)
 
-	if buildMetaByDB {
+	state, err := s.manager.baseApp.GfSpDB().QueryMigrateBucketState(bucketID)
+	if err != nil {
+		return nil, err
+	}
+	started := migrationRunning(state)
+	switch storetypes.BucketMigrationState(state) {
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_REJECT_TX_EVENT_DONE,
+		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE:
+		// the end of the migration before this one was cut short, or waits for its source sp: that is told a last time
+		s.settleRounds[bucketID] = settleMaxRounds - 1
+		return nil, s.endAttempt(bucketID, storetypes.BucketMigrationState(state))
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE:
+		log.Debugw("the bucket migration waits for the end of the migration before it", "bucket_id", bucketID, "state", state)
+		return nil, nil
+	case storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING,
+		storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING:
+		// the end of this migration decides about the pieces that are left here
+		if !s.manager.dropGCBucketMigrationTask(bucketID) {
+			log.Debugw("the bucket migration waits for the executor that cleans up the bucket", "bucket_id", bucketID)
+			return nil, nil
+		}
+		s.endGC(bucketID)
+	}
+	if started {
+		record, recordErr := s.manager.baseApp.GfSpDB().QueryMigrateBucketProgress(bucketID)
+		if recordErr != nil {
+			return nil, recordErr
+		}
+		if !sameMigration(record.SubscribedBlockHeight, block) {
+			log.Infow("another migration of the bucket has started since", "bucket_id", bucketID, "start_block", record.SubscribedBlockHeight, "block", block)
+			return nil, s.endAttempt(bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_CANCEL_TX_EVENT_DONE)
+		}
 		migrateGVGUnitMeta, err = s.manager.baseApp.GfSpDB().ListMigrateGVGUnitsByBucketID(bucketID)
 		if err != nil {
 			return nil, err
 		}
 
+		usable, checkErr := s.savedUnitsUsable(primarySPGVGList, migrateGVGUnitMeta)
+		if checkErr != nil {
+			return nil, checkErr
+		}
 		// 2) not match, generate migrate gvg again
-		if !CheckGVGMetaConsistent(primarySPGVGList, migrateGVGUnitMeta) {
+		if !usable {
 			// delete db & gerenate again
 			err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID)
 			if err != nil {
@@ -1092,6 +1378,9 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 			migrateBucketUnits, err = conflictChecker.GenerateMigrateBucketUnits(true)
 		}
 	} else {
+		if err = s.manager.baseApp.GfSpDB().DeleteMigrateGVGUnitsByBucketID(bucketID); err != nil {
+			return nil, err
+		}
 		migrateBucketUnits, err = conflictChecker.GenerateMigrateBucketUnits(false)
 	}
 
@@ -1106,16 +1395,14 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 
 	log.Debugw("produce bucket migrate execute plan list", "primarySPGVGList", primarySPGVGList, "bucket_gvg_list_len", len(primarySPGVGList), "EventMigrationBucket", event)
 	if len(plan.gvgUnitMap) == 0 {
-		// set bucket quota
-		if err = plan.syncBucketQuotaFromSrcSP(bucketID, srcSP); err != nil {
-			log.Errorw("failed to update bucket quota", "bucket_id", bucketID, "error", err)
-			return nil, err
-		}
-
 		// an empty bucket ends here, and it will not return a plan. The execution will not continue.
-		err = plan.sendCompleteMigrateBucketTx(nil)
+		if started {
+			err = plan.complete()
+		} else if err = s.manager.baseApp.GfSpDB().StartBucketMigration(bucketID, block, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_INIT_UNSPECIFIED)); err == nil {
+			err = plan.syncQuotaAndComplete()
+		}
 		if err != nil {
-			log.Errorw("failed to send complete migrate bucket msg to chain", "error", err, "EventMigrationBucket", event)
+			log.Errorw("failed to complete the migration of an empty bucket", "error", err, "EventMigrationBucket", event)
 			return nil, err
 		}
 
@@ -1124,12 +1411,13 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 	}
 
 	// lock quota
-	if !buildMetaByDB {
+	if !started {
 		if err = plan.manager.bucketMigrateScheduler.PreMigrateBucket(bucketID, plan.srcSP); err != nil {
 			log.Errorw("failed to pre migrate bucket(lock src sp quota)", "bucket_id", bucketID, "error", err)
 			return nil, err
 		}
-		if err = UpdateBucketMigrationProgress(plan.manager.baseApp, bucketID, storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE); err != nil {
+		// the record of the migration before this one stays until this one has started
+		if err = s.manager.baseApp.GfSpDB().StartBucketMigration(bucketID, block, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_PRE_DEDUCT_QUOTA_DONE)); err != nil {
 			return nil, err
 		}
 	}
@@ -1153,121 +1441,158 @@ func (s *BucketMigrateScheduler) getExecutePlanByBucketID(bucketID uint64) (*Buc
 	}
 }
 
-func (s *BucketMigrateScheduler) deleteExecutePlanByBucketID(bucketID uint64) {
+// nextTaskCreateTime returns the create time for the migrate gvg tasks of a new plan of the bucket. It is later than the
+// start of this scheduler and than the tasks of the plans before, so that a report is only taken for the plan whose task
+// it is about.
+func (s *BucketMigrateScheduler) nextTaskCreateTime(bucketID uint64) int64 {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	_, ok := s.executePlanIDMap[bucketID]
-	if ok {
-		delete(s.executePlanIDMap, bucketID)
-	} else {
-		log.Debugw("failed to the delete execute plan from the map due to delete an nonexistent bucket", "bucket_id", bucketID)
+	if s.taskCreateTimes == nil {
+		s.taskCreateTimes = make(map[uint64]int64)
 	}
+	s.taskCreateTimes[bucketID] = max(time.Now().Unix(), s.startTime+1, s.taskCreateTimes[bucketID]+1)
+	return s.taskCreateTimes[bucketID]
 }
 
-func (s *BucketMigrateScheduler) listExecutePlan() (*gfspserver.GfSpQueryBucketMigrateResponse, error) {
-	var res gfspserver.GfSpQueryBucketMigrateResponse
-	var plans []*gfspserver.GfSpBucketMigrate
-	for _, executePlan := range s.executePlanIDMap {
-		var (
-			plan              gfspserver.GfSpBucketMigrate
-			migratedBytesSize uint64
-			err               error
-		)
-
-		plan.BucketId = executePlan.bucketID
-		plan.Finished = uint32(len(executePlan.finishedGvgUnits))
-		if migratedBytesSize, err = s.getMigratedBytesSize(executePlan.bucketID); err != nil {
-			// if something error, set migratedBytesSize to zero
-			log.Errorw("failed to get migrated bytes size", "execute_plan", executePlan, "error", err)
-			migratedBytesSize = 0
+// isDestGVG reports whether a running migration copies a bucket into the gvg.
+func (s *BucketMigrateScheduler) isDestGVG(gvgID uint32) bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	for _, plan := range s.executePlanIDMap {
+		for _, unit := range plan.gvgUnitMap {
+			if unit.DestGVG.GetId() == gvgID {
+				return true
+			}
 		}
-		plan.MigratedBytesSize = migratedBytesSize
-		for _, unit := range executePlan.gvgUnitMap {
+	}
+	return false
+}
+
+// takeExecutePlan removes the plan of a bucket and returns it, or nil if there is none.
+func (s *BucketMigrateScheduler) takeExecutePlan(bucketID uint64) *BucketMigrateExecutePlan {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	executePlan := s.executePlanIDMap[bucketID]
+	delete(s.executePlanIDMap, bucketID)
+	return executePlan
+}
+
+// listExecutePlan lists the running migrations to this sp by the saved state of their units.
+func (s *BucketMigrateScheduler) listExecutePlan() (*gfspserver.GfSpQueryBucketMigrateResponse, error) {
+	s.mutex.RLock()
+	bucketIDs := slices.Sorted(maps.Keys(s.executePlanIDMap))
+	s.mutex.RUnlock()
+
+	res := &gfspserver.GfSpQueryBucketMigrateResponse{SelfSpId: s.selfSP.GetId()}
+	for _, bucketID := range bucketIDs {
+		units, err := s.manager.baseApp.GfSpDB().ListMigrateGVGUnitsByBucketID(bucketID)
+		if err != nil {
+			log.Errorw("failed to list the units of a bucket migration", "bucket_id", bucketID, "error", err)
+			return nil, err
+		}
+		plan := &gfspserver.GfSpBucketMigrate{BucketId: bucketID}
+		for _, unit := range units {
+			if MigrateStatus(unit.MigrateStatus) == Migrated {
+				plan.Finished++
+			}
+			plan.MigratedBytesSize += unit.MigratedBytesSize
 			plan.GvgTask = append(plan.GvgTask, &gfspserver.GfSpMigrateGVG{
-				SrcGvgId:             unit.SrcGVG.GetId(),
-				DestGvgId:            unit.DestGVG.GetId(),
+				SrcGvgId:             unit.GlobalVirtualGroupID,
+				DestGvgId:            unit.DestGlobalVirtualGroupID,
 				LastMigratedObjectId: unit.LastMigratedObjectID,
 				Status:               int32(unit.MigrateStatus),
 			})
 		}
-		plans = append(plans, &plan)
+		res.BucketMigrate = append(res.BucketMigrate, plan)
 	}
-	res.BucketMigrate = plans
-	res.SelfSpId = s.selfSP.GetId()
 	log.Debugw("succeed to query bucket migrate", "response", res)
-	return &res, nil
+	return res, nil
 }
 
+// UpdateMigrateProgress saves what a migrate gvg task reports and puts the task back into the queue. A report counts
+// only for the task that the running plan of the bucket has pushed for the gvg and has not seen finished; for any other
+// task it returns ErrCanceledTask.
 func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask) error {
 	log.Infow("start to update migrate progress", "task", task)
 
 	executePlan, err := s.getExecutePlanByBucketID(task.GetBucketID())
 	if err != nil {
-		return fmt.Errorf("bucket execute plan is not found")
+		s.manager.migrateGVGQueuePopReported(task)
+		return ErrCanceledTask
 	}
+	executePlan.mux.Lock()
+	defer executePlan.mux.Unlock()
 	gvgID := task.GetSrcGvg().GetId()
 
 	migrateExecuteUnit, ok := executePlan.gvgUnitMap[gvgID]
-	if !ok {
-		// maybe bucket migrate canceled
-		log.Debugw("failed to update migrate progress", "task", task)
-		return fmt.Errorf("gvg unit is not found")
+	if executePlan.ctx.Err() != nil || !ok || migrateExecuteUnit.MigrateStatus != Migrating ||
+		migrateExecuteUnit.TaskCreateTime != task.GetCreateTime() {
+		return ErrCanceledTask
+	}
+	runErr := task.Error() // an executor that gets the queued task again clears it
+	if err = s.manager.migrateGVGQueuePopByLimitAndPushAgain(task, true); err != nil {
+		log.Errorw("failed to push task to migrate gvg queue", "task", task, "error", err)
+		return err
+	}
+	if task.GetFinished() {
+		// its task has left the queue: a unit that can't be saved as migrated gets another one
+		defer func() {
+			if migrateExecuteUnit.MigrateStatus == Migrating {
+				migrateExecuteUnit.MigrateStatus = WaitForMigrate
+			}
+		}()
 	}
 	migrateKey := MakeBucketMigrateKey(migrateExecuteUnit.BucketID, migrateExecuteUnit.SrcGVG.GetId())
 
-	if err = executePlan.manager.baseApp.GfSpDB().UpdateMigrateGVGMigratedBytesSize(migrateKey, task.GetMigratedBytesSize()); err != nil {
-		log.Errorw("update migrate gvg migrated bytes size", "migrate_key", migrateKey, "migrated_bytes", task.GetMigratedBytesSize(), "error", err)
+	// The report task from executor keeps track of the err when acquiring data from the src SP, if a gvg's migration
+	// continuously fails(The LastMigratedObjectID stays still); it will send a tx to reject the migration
+	if !task.GetFinished() && runErr != nil {
+		log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", runErr)
+		migrateGVGUnit, queryErr := executePlan.QueryMigrateGVG(migrateKey)
+		if queryErr != nil {
+			log.Errorw("failed to query migrate gvg unit", "error", queryErr)
+			return queryErr
+		}
+		log.Debugw("migrateGVGUnit", "migrate_key", migrateKey, "migrateGVGUnit", migrateGVGUnit)
+		if task.GetLastMigratedObjectID() == migrateGVGUnit.LastMigratedObjectID {
+			if migrateGVGUnit.RetryTime+1 >= migrateGVGTaskMaxRetry {
+				if err = executePlan.rejectBucketMigration(); err != nil {
+					log.Errorw("failed to send reject bucket migration tx to chain", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
+					return err
+				}
+				return nil
+			}
+			if err = executePlan.UpdateMigrateGVGRetryCount(migrateKey, migrateGVGUnit.RetryTime+1); err != nil {
+				log.Errorw("failed to update migrate gvg retry count", "migrate_key", migrateKey, "error", err)
+				return err
+			}
+			return nil
+		}
+	}
+
+	// a task that goes on from the last migrated object counts on from the size up to it
+	if err = executePlan.manager.baseApp.GfSpDB().UpdateMigrateGVGProgress(migrateKey, task.GetLastMigratedObjectID(), task.GetMigratedBytesSize()); err != nil {
+		log.Errorw("failed to update migrate gvg progress", "migrate_key", migrateKey, "last_migrated_object_id", task.GetLastMigratedObjectID(),
+			"migrated_bytes", task.GetMigratedBytesSize(), "error", err)
 		return err
 	}
+	migrateExecuteUnit.LastMigratedObjectID = task.GetLastMigratedObjectID()
+	migrateExecuteUnit.MigratedBytesSize = task.GetMigratedBytesSize()
 
 	if task.GetFinished() {
 		if err = executePlan.updateMigrateGVGStatus(migrateKey, task, migrateExecuteUnit, Migrated); err != nil {
 			log.Errorw("failed to update migrate gvg status", "migrate_key", migrateKey, "error", err)
 			return err
 		}
-	} else {
-		// The report task from executor keeps track of the err when acquiring data from the src SP, if a gvg's migration
-		// continuously fails(The LastMigratedObjectID stays still); it will send a tx to reject the migration
-		if task.Error() != nil {
-			log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", task.Error())
-			migrateGVGUnit, queryErr := executePlan.QueryMigrateGVG(migrateKey)
-			if queryErr != nil {
-				log.Errorw("failed to query migrate gvg unit", "error", queryErr)
-				return queryErr
-			}
-			log.Debugw("migrateGVGUnit", "migrate_key", migrateKey, "migrateGVGUnit", migrateGVGUnit)
-			if task.GetLastMigratedObjectID() == migrateGVGUnit.LastMigratedObjectID {
-				if migrateGVGUnit.RetryTime+1 >= migrateGVGTaskMaxRetry {
-					if err = executePlan.rejectBucketMigration(); err != nil {
-						log.Errorw("failed to send reject bucket migration tx to chain", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
-						return err
-					}
-					return nil
-				}
-				if err = executePlan.UpdateMigrateGVGRetryCount(migrateKey, migrateGVGUnit.RetryTime+1); err != nil {
-					log.Errorw("failed to update migrate gvg retry count", "migrate_key", migrateKey, "error", err)
-					return err
-				}
-				return nil
-			}
-		}
-		err = executePlan.UpdateMigrateGVGLastMigratedObjectID(migrateKey, task.GetLastMigratedObjectID())
-		if err != nil {
-			log.Errorw("failed to update migrate gvg last migrate object id", "migrate_key", migrateKey, "error", err)
-			return err
-		}
-		migrateExecuteUnit.LastMigratedObjectID = task.GetLastMigratedObjectID()
 	}
 	return nil
 }
 
 func (s *BucketMigrateScheduler) UpdateBucketMigrationGCProgress(ctx context.Context, gcBucketMigrationTask task.GCBucketMigrationTask) error {
-	// update gc progress
+	// the state of a gc that goes on is left as it is
 	var state storetypes.BucketMigrationState
 	if gcBucketMigrationTask.GetFinished() {
 		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED
-	} else {
-		state = storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING
 	}
 
 	meta := spdb.MigrateBucketProgressMeta{
@@ -1283,80 +1608,6 @@ func (s *BucketMigrateScheduler) UpdateBucketMigrationGCProgress(ctx context.Con
 		return err
 	}
 	return nil
-}
-
-// loadBucketMigrateExecutePlansFromDB 1) subscribe progress 2) plan progress 3) task progress
-func (s *BucketMigrateScheduler) loadBucketMigrateExecutePlansFromDB() error {
-	var (
-		migrationBucketEvents []*types.ListMigrateBucketEvents
-		err                   error
-		migratingBucketIDs    []uint64
-	)
-	migrationBucketEventsMap := make(map[uint64]*types.ListMigrateBucketEvents)
-
-	// get bucket id from metadata (migrate bucket events)
-	migrationBucketEvents, err = s.manager.baseApp.GfSpClient().ListMigrateBucketEvents(context.Background(), s.lastSubscribedBlockHeight+1, s.selfSP.GetId())
-	if err != nil {
-		log.Errorw("failed to list migrate bucket events", "error", err)
-		return errors.New("failed to list migrate bucket events")
-	}
-
-	for _, migrateBucketEvents := range migrationBucketEvents {
-		// if it has CompleteEvents & CancelEvents, skip it
-		if migrateBucketEvents.CompleteEvent != nil || migrateBucketEvents.CancelEvent != nil || migrateBucketEvents.RejectEvent != nil {
-			continue
-		}
-		if migrateBucketEvents.Event != nil {
-			migratingBucketIDs = append(migratingBucketIDs, migrateBucketEvents.Event.BucketId.Uint64())
-			migrationBucketEventsMap[migrateBucketEvents.Event.BucketId.Uint64()] = migrateBucketEvents
-		}
-	}
-	log.Infow("load bucket migrate execute plans from db", "bucket_ids", migratingBucketIDs)
-	// load from db by BucketID & construct plan
-	for _, bucketID := range migratingBucketIDs {
-		bucketMigrateEvent := migrationBucketEventsMap[bucketID]
-
-		plan, err := s.produceBucketMigrateExecutePlan(bucketMigrateEvent.Event, true)
-		if err != nil {
-			return err
-		}
-		if plan != nil {
-			log.Debugw("bucket migrate scheduler load from db", "execute_plan", plan, "bucket_id", bucketID)
-			if err = plan.Start(); err != nil {
-				log.Errorw("failed to start bucket migrate execute plan", "events", bucketMigrateEvent.Event, "execute_plan", plan, "error", err)
-				return err
-			}
-			s.executePlanIDMap[plan.bucketID] = plan
-		}
-	}
-
-	log.Debugw("bucket migrate scheduler load from db success", "bucket_ids", migratingBucketIDs)
-	return err
-}
-
-// loadBucketMigrateGCTaskFromDB 1) load gc state from db and generate bucket migration task
-func (s *BucketMigrateScheduler) loadBucketMigrateGCTaskFromDB() error {
-	var (
-		migrationBucketEvents []*spdb.MigrateBucketProgressMeta
-		err                   error
-		ctx                   = context.Background()
-	)
-
-	migrationStates := []int{int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING), int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_DEST_SP_GC_DOING)}
-	if migrationBucketEvents, err = s.manager.baseApp.GfSpDB().ListBucketMigrationToConfirm(migrationStates); err != nil {
-		log.Errorw("failed to list migrate bucket progress meta", "error", err)
-		return errors.New("failed to list migrate bucket events")
-	}
-
-	for _, migrateBucketEvents := range migrationBucketEvents {
-		// if it has CompleteEvents & CancelEvents, skip it
-		bucketID := migrateBucketEvents.BucketID
-		go s.manager.GenerateGCBucketMigrationTask(ctx, bucketID)
-		log.CtxInfow(ctx, "succeed to generate a bucket migration gc task", "bucket_id", bucketID)
-	}
-
-	log.CtxInfow(ctx, "bucket migrate scheduler load bucket migration progress meta from db and generate gc task success", "bucket_migration_meta", migrationBucketEvents)
-	return err
 }
 
 func bucketCacheKey(bucketId uint64) string {
@@ -1607,7 +1858,13 @@ func (checker *SPConflictChecker) generateMigrateBucketUnitsFromDB(primarySPGVGL
 			if err != nil {
 				return nil, err
 			}
-			bucketUnit := newBucketMigrateGVGExecuteUnit(bucketID, srcGvg, srcSP, destSP, MigrateStatus(migrateGVG.MigrateStatus), migrateGVG.DestSPID, migrateGVG.LastMigratedObjectID, destGvg)
+			migrateStatus := MigrateStatus(migrateGVG.MigrateStatus)
+			if migrateStatus == Migrating {
+				// the task of the unit is not in the queue of this process
+				migrateStatus = WaitForMigrate
+			}
+			bucketUnit := newBucketMigrateGVGExecuteUnit(bucketID, srcGvg, srcSP, destSP, migrateStatus, migrateGVG.LastMigratedObjectID, destGvg)
+			bucketUnit.MigratedBytesSize = migrateGVG.MigratedBytesSize
 			bucketMigrateUnits = append(bucketMigrateUnits, bucketUnit)
 			log.Debugw("succeeded to generate a new bucket migrate uint", "migrate_execute_unit", bucketUnit, "bucket_id", bucketID)
 		} else {
@@ -1661,7 +1918,7 @@ func (checker *SPConflictChecker) generateMigrateBucketUnitsFromMemory(primarySP
 			SecondarySpIds: destGVG.SecondarySPIDs, StoredSize: destGVG.StakingStorageSize,
 		}
 
-		bucketUnit := newBucketMigrateGVGExecuteUnit(checker.bucketID, srcGVG, checker.srcSP, checker.selfSP, WaitForMigrate, destGVG.ID, 0, destGlobalVirtualGroup)
+		bucketUnit := newBucketMigrateGVGExecuteUnit(checker.bucketID, srcGVG, checker.srcSP, checker.selfSP, WaitForMigrate, 0, destGlobalVirtualGroup)
 		bucketMigrateUnits = append(bucketMigrateUnits, bucketUnit)
 		log.Infow("succeeded to generate a new bucket migrate unit", "migrate_execute_unit", bucketUnit, "bucket_id", checker.bucketID)
 	}

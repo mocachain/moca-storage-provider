@@ -1321,7 +1321,7 @@ func (mr *MockGfSpClientAPIMockRecorder) ListBucketsByIDs(ctx, bucketIDs, includ
 }
 
 // ListCompleteMigrationBucketEvents mocks base method.
-func (m *MockGfSpClientAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, error) {
+func (m *MockGfSpClientAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, uint64, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, blockID, srcSpID}
 	for _, a := range opts {
@@ -1329,8 +1329,9 @@ func (m *MockGfSpClientAPI) ListCompleteMigrationBucketEvents(ctx context.Contex
 	}
 	ret := m.ctrl.Call(m, "ListCompleteMigrationBucketEvents", varargs...)
 	ret0, _ := ret[0].([]*types3.EventCompleteMigrationBucket)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // ListCompleteMigrationBucketEvents indicates an expected call of ListCompleteMigrationBucketEvents.
@@ -1459,6 +1460,27 @@ func (mr *MockGfSpClientAPIMockRecorder) ListMigrateBucketEvents(ctx, blockID, s
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, blockID, spID}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateBucketEvents", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListMigrateBucketEvents), varargs...)
+}
+
+// ListMigrateBucketEventsUntilLatest mocks base method.
+func (m *MockGfSpClientAPI) ListMigrateBucketEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListMigrateBucketEvents, uint64, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, blockID, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListMigrateBucketEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].([]*types.ListMigrateBucketEvents)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ListMigrateBucketEventsUntilLatest indicates an expected call of ListMigrateBucketEventsUntilLatest.
+func (mr *MockGfSpClientAPIMockRecorder) ListMigrateBucketEventsUntilLatest(ctx, blockID, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, blockID, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateBucketEventsUntilLatest", reflect.TypeOf((*MockGfSpClientAPI)(nil).ListMigrateBucketEventsUntilLatest), varargs...)
 }
 
 // ListObjectPolicies mocks base method.
@@ -4078,7 +4100,7 @@ func (mr *MockMetadataAPIMockRecorder) ListBucketsByIDs(ctx, bucketIDs, includeR
 }
 
 // ListCompleteMigrationBucketEvents mocks base method.
-func (m *MockMetadataAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, error) {
+func (m *MockMetadataAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, uint64, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, blockID, srcSpID}
 	for _, a := range opts {
@@ -4086,8 +4108,9 @@ func (m *MockMetadataAPI) ListCompleteMigrationBucketEvents(ctx context.Context,
 	}
 	ret := m.ctrl.Call(m, "ListCompleteMigrationBucketEvents", varargs...)
 	ret0, _ := ret[0].([]*types3.EventCompleteMigrationBucket)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // ListCompleteMigrationBucketEvents indicates an expected call of ListCompleteMigrationBucketEvents.
@@ -4216,6 +4239,27 @@ func (mr *MockMetadataAPIMockRecorder) ListMigrateBucketEvents(ctx, blockID, spI
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, blockID, spID}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateBucketEvents", reflect.TypeOf((*MockMetadataAPI)(nil).ListMigrateBucketEvents), varargs...)
+}
+
+// ListMigrateBucketEventsUntilLatest mocks base method.
+func (m *MockMetadataAPI) ListMigrateBucketEventsUntilLatest(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListMigrateBucketEvents, uint64, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, blockID, spID}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListMigrateBucketEventsUntilLatest", varargs...)
+	ret0, _ := ret[0].([]*types.ListMigrateBucketEvents)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ListMigrateBucketEventsUntilLatest indicates an expected call of ListMigrateBucketEventsUntilLatest.
+func (mr *MockMetadataAPIMockRecorder) ListMigrateBucketEventsUntilLatest(ctx, blockID, spID any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, blockID, spID}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateBucketEventsUntilLatest", reflect.TypeOf((*MockMetadataAPI)(nil).ListMigrateBucketEventsUntilLatest), varargs...)
 }
 
 // ListObjectPolicies mocks base method.

@@ -59,6 +59,8 @@ type MigrateBucketProgressTable struct {
 
 	PreDeductedQuota uint64 // Quota pre-deducted by the source sp in the pre-migrate bucket phase
 	RecoupQuota      uint64 // In case of migration failure, the dest sp recoup the quota for the source sp
+	// Bytes of the bucket that the source sp has served to the dest sp since it pre-deducted the quota
+	ServedBytes uint64 `gorm:"not null;default:0"`
 
 	LastGcObjectID uint64 // After bucket migration is complete, the progress of GC, up to which object is GC performed.
 	LastGcGvgID    uint64 // which GVG is GC performed.

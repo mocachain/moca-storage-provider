@@ -51,7 +51,7 @@ func (m *ManageModular) NotifyMigrateSwapOut(ctx context.Context, swapOut *virtu
 	return m.spExitScheduler.AddSwapOutToTaskRunner(swapOut)
 }
 
-// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating
+// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating. It takes one notice at a time.
 func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	var (
 		state      int
@@ -59,6 +59,8 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 		bucketSize uint64
 		quota      = &gfsptask.GfSpBucketQuotaInfo{}
 	)
+	m.preMigrateMux.Lock()
+	defer m.preMigrateMux.Unlock()
 
 	if state, err = m.baseApp.GfSpDB().QueryMigrateBucketState(bucketID); err != nil {
 		log.CtxErrorw(ctx, "failed to query migrate bucket state", "error", err)
@@ -67,6 +69,10 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 	if state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE) {
 		log.CtxInfow(ctx, "the bucket has already notified", "bucket_id", bucketID)
 		return quota, fmt.Errorf("the bucket has already notified, pre deduct quota done")
+	}
+	if migrationRunning(state) || state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE) {
+		// the dest sp sends the notice again
+		return quota, fmt.Errorf("the migration of bucket %d to this sp has not ended here yet", bucketID)
 	}
 
 	// get bucket quota and check, lock quota
@@ -140,87 +146,30 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 	return quota, nil
 }
 
-// NotifyPostMigrateBucketAndRecoupQuota is used to notify src sp confirm that only one Post migrate bucket is allowed.
+// NotifyPostMigrateBucketAndRecoupQuota is used to notify src sp that a bucket migration has ended. If it was not
+// finished, the src sp gives back the quota that it pre-deducted and has not served to the dest sp, and closes the
+// pre-deduction. It goes by its own count of the served bytes, not by what the dest sp reports as migrated.
 func (m *ManageModular) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
-	var (
-		err         error
-		extraQuota  uint64
-		bucketSize  uint64
-		state       int
-		latestQuota = &gfsptask.GfSpBucketQuotaInfo{}
-	)
-
 	bucketID := bmInfo.GetBucketId()
 
-	if state, err = m.baseApp.GfSpDB().QueryMigrateBucketState(bucketID); err != nil {
-		log.CtxErrorw(ctx, "failed to query migrate bucket state", "error", err)
-		return latestQuota, err
-	}
-	if state != int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE) {
-		log.CtxInfow(ctx, "the bucket has already recoup quota", "bucket_id", bucketID, "state", state, "expected_state", int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE))
-		return latestQuota, fmt.Errorf("the bucket has already post, recoup quota done")
-	}
-
-	if latestQuota, err = m.baseApp.GfSpClient().GetLatestBucketReadQuota(ctx, bucketID); err != nil {
+	latestQuota, err := m.baseApp.GfSpClient().GetLatestBucketReadQuota(ctx, bucketID)
+	if err != nil {
 		log.CtxErrorw(ctx, "failed to get bucket read quota", "bucket_id", bucketID, "error", err)
 		return latestQuota, err
 	}
+	// If dest sp notify src sp migration succeed, bucket migration gc trigger by bucket migration complete event in src sp
+	if bmInfo.GetFinished() {
+		return latestQuota, nil
+	}
 
-	// get bucket quota and check
-	if bucketSize, err = m.getBucketTotalSize(ctx, bucketID); err != nil {
-		log.Errorf("failed to get bucket total object size", "bucket_id", bucketID, "error", err)
+	extraQuota, err := m.baseApp.GfSpDB().RecoupBucketMigrationQuota(bucketID, latestQuota.GetMonth())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to recoup extra quota to user", "bucket_id", bucketID, "error", err)
 		return latestQuota, err
 	}
-
-	// If dest sp notify src sp migration succeed, bucket migration gc trigger by bucket migration complete event in src sp
-	// otherwise, the src sp will recoup quota
-	if !bmInfo.GetFinished() {
-		migratedBytes, err := m.getLocallyReconciledMigratedBytes(bucketID, bmInfo.GetMigratedBytesSize())
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to reconcile migrated bytes", "bucket_id", bucketID, "error", err)
-			return latestQuota, err
-		}
-		if migratedBytes >= bucketSize {
-			// If the data migrated surpasses the total bucket size, quota recoup is skipped.
-			// This situation may arise due to deletions in the bucket migration process.
-			log.CtxInfow(ctx, "skipped extra quota recoup, migrated bytes reached the bucket size",
-				"bucket_id", bucketID, "migrated_bytes", migratedBytes, "bucket_size", bucketSize)
-		} else {
-			extraQuota = bucketSize - migratedBytes
-			if quotaUpdateErr := m.baseApp.GfSpClient().RecoupQuota(ctx, bmInfo.GetBucketId(), extraQuota, latestQuota.GetMonth()); quotaUpdateErr != nil {
-				log.CtxErrorw(ctx, "failed to recoup extra quota to user", "error", quotaUpdateErr)
-				return latestQuota, quotaUpdateErr
-			}
-			if err = m.baseApp.GfSpDB().UpdateBucketMigrationRecoupQuota(bucketID, extraQuota, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED)); err != nil {
-				log.CtxErrorw(ctx, "failed to update bucket migrate progress recoup quota", "error", err)
-				return latestQuota, err
-			}
-		}
-		log.CtxDebugw(ctx, "succeed to recoup extra quota to user", "extra_quote", extraQuota, "bucket_id", bucketID)
-	}
-
+	log.CtxInfow(ctx, "succeed to close the pre-deduction of the bucket migration", "bucket_id", bucketID,
+		"extra_quota", extraQuota, "reported_migrated_bytes", bmInfo.GetMigratedBytesSize())
 	return latestQuota, nil
-}
-
-func (m *ManageModular) getLocallyReconciledMigratedBytes(bucketID, reported uint64) (uint64, error) {
-	units, err := m.baseApp.GfSpDB().ListMigrateGVGUnitsByBucketID(bucketID)
-	if err != nil {
-		return 0, err
-	}
-	var local uint64
-	for _, unit := range units {
-		if ^uint64(0)-local < unit.MigratedBytesSize {
-			return ^uint64(0), nil
-		}
-		local += unit.MigratedBytesSize
-	}
-	if len(units) == 0 {
-		return reported, nil
-	}
-	if reported < local {
-		return reported, nil
-	}
-	return local, nil
 }
 
 // getBucketTotalSize return the total size of the bucket

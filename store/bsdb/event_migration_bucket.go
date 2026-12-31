@@ -91,72 +91,88 @@ func (b *BsDBImpl) ListCompleteMigrationBucket(srcSpID uint32, filters ...func(*
 	return completeEvents, err
 }
 
-// GetMigrateBucketEventByBucketID get migrate bucket event by bucket id
-func (b *BsDBImpl) GetMigrateBucketEventByBucketID(bucketID common.Hash) (*EventCompleteMigrationBucket, error) {
-	var (
-		completeEvents *EventCompleteMigrationBucket
-		err            error
-	)
+// ErrMigrationEnded is returned together with the latest migration event of a bucket when that
+// migration was cancelled, rejected or completed.
+var ErrMigrationEnded = errors.New("the bucket migration has ended")
 
-	err = b.db.Table((&EventCompleteMigrationBucket{}).TableName()).
-		Select("*").
-		Where("bucket_id = ?", bucketID).
-		Order("create_time desc").
-		Take(&completeEvents).Error
+// migrationEndTables are the tables with the events that end the migration of a bucket.
+var migrationEndTables = []string{EventCompleteMigrationTableName, EventCancelMigrationTableName, EventRejectMigrateTableName}
 
-	return completeEvents, err
+// lastMigrationEnd returns the block of the latest event that ended a migration of the bucket, or 0 if there is none.
+func (b *BsDBImpl) lastMigrationEnd(bucketID common.Hash) (int64, error) {
+	var last int64
+	for _, table := range migrationEndTables {
+		var block int64
+		if err := b.db.Table(table).Select("COALESCE(MAX(create_at), 0)").Where("bucket_id = ?", bucketID).Scan(&block).Error; err != nil {
+			return 0, err
+		}
+		last = max(last, block)
+	}
+	return last, nil
 }
 
-// GetMigrateBucketCancelEventByBucketID get migrate bucket event by bucket id
-func (b *BsDBImpl) GetMigrateBucketCancelEventByBucketID(bucketID common.Hash) (*EventCancelMigrationBucket, error) {
-	var (
-		cancelEvents *EventCancelMigrationBucket
-		err          error
-	)
-
-	err = b.db.Table((&EventCancelMigrationBucket{}).TableName()).
-		Select("*").
-		Where("bucket_id = ?", bucketID).
-		Order("create_time desc").
-		Take(&cancelEvents).Error
-
-	return cancelEvents, err
-}
-
-// GetEventMigrationBucketByBucketID get migration bucket event by bucket id
+// GetEventMigrationBucketByBucketID returns the latest migration event of the bucket, and ErrMigrationEnded
+// next to it if the migration is over.
 func (b *BsDBImpl) GetEventMigrationBucketByBucketID(bucketID common.Hash) (*EventMigrationBucket, error) {
-	var (
-		event       *EventMigrationBucket
-		cancelEvent *EventCancelMigrationBucket
-		err         error
-	)
+	event, err := b.latestBucketMigration(bucketID)
+	if err != nil {
+		return nil, err
+	}
 
-	err = b.db.Table((&EventMigrationBucket{}).TableName()).
+	last, err := b.lastMigrationEnd(bucketID)
+	if err != nil {
+		return nil, err
+	}
+	ended := last > event.CreateAt
+	if last == event.CreateAt {
+		active, err := b.GetActiveBucketMigrationAt(bucketID, last)
+		if err != nil {
+			return nil, err
+		}
+		ended = active == nil
+	}
+	if ended {
+		return event, ErrMigrationEnded
+	}
+	return event, nil
+}
+
+// GetActiveBucketMigrationAt returns the migration of the bucket that is active at the end of the block, or nil if
+// there is none. The migrations of a bucket follow one another, so one is active if more of them have started than
+// ended up to the block. This also holds when a migration ends and the next one starts in the same block: the index
+// has no order for events in different tables.
+func (b *BsDBImpl) GetActiveBucketMigrationAt(bucketID common.Hash, block int64) (*EventMigrationBucket, error) {
+	count := func(table string) (n int64, err error) {
+		err = b.db.Table(table).Where("bucket_id = ?", bucketID).Scopes(CreateAtFilter(block)).Count(&n).Error
+		return n, err
+	}
+	active, err := count(EventMigrationTableName)
+	if err != nil {
+		return nil, err
+	}
+	for _, table := range migrationEndTables {
+		ended, err := count(table)
+		if err != nil {
+			return nil, err
+		}
+		active -= ended
+	}
+	if active <= 0 {
+		return nil, nil
+	}
+	return b.latestBucketMigration(bucketID, CreateAtFilter(block))
+}
+
+func (b *BsDBImpl) latestBucketMigration(bucketID common.Hash, filters ...func(*gorm.DB) *gorm.DB) (*EventMigrationBucket, error) {
+	var event *EventMigrationBucket
+	err := b.db.Table(EventMigrationTableName).
 		Select("*").
 		Where("bucket_id = ?", bucketID).
-		Order("create_time desc").
+		Scopes(filters...).
+		Order("create_at desc, id desc").
 		Take(&event).Error
 	if err != nil {
 		return nil, err
 	}
-
-	err = b.db.Table((&EventCancelMigrationBucket{}).TableName()).
-		Select("*").
-		Where("bucket_id = ?", bucketID).
-		Order("create_time desc").
-		Take(&cancelEvent).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return event, nil
-		}
-		return nil, err
-	}
-
-	// check if the latest cancel event create at is larger than migration bucket
-	// it means the bucket is not in migration status
-	if cancelEvent.CreateAt > event.CreateAt {
-		return nil, errors.New("the bucket is not in migration status")
-	}
-
-	return event, err
+	return event, nil
 }

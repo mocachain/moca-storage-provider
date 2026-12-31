@@ -326,19 +326,18 @@ func (b *BsDBImpl) ListObjectsInGVGAndBucket(bucketID common.Hash, gvgID uint32,
 	return objects, bucket, err
 }
 
-// ListObjectsByGVGAndBucketForGC list objects by gvg and bucket for gc
+// ListObjectsByGVGAndBucketForGC lists the objects of a bucket in a group for the gc after a migration of the bucket.
+// They are the ones created up to the block in which the latest migration ended.
 func (b *BsDBImpl) ListObjectsByGVGAndBucketForGC(bucketID common.Hash, gvgID uint32, startAfter common.Hash, limit int) ([]*Object, *Bucket, error) {
 	var (
-		localGroups   []*LocalVirtualGroup
-		objects       []*Object
-		gvgIDs        []uint32
-		lvgIDs        []uint32
-		completeEvent *EventCompleteMigrationBucket
-		cancelEvent   *EventCancelMigrationBucket
-		bucket        *Bucket
-		filters       []func(*gorm.DB) *gorm.DB
-		err           error
-		createAt      int64
+		localGroups []*LocalVirtualGroup
+		objects     []*Object
+		gvgIDs      []uint32
+		lvgIDs      []uint32
+		bucket      *Bucket
+		filters     []func(*gorm.DB) *gorm.DB
+		err         error
+		createAt    int64
 	)
 	startTime := time.Now()
 	methodName := currentFunction()
@@ -367,17 +366,13 @@ func (b *BsDBImpl) ListObjectsByGVGAndBucketForGC(bucketID common.Hash, gvgID ui
 		lvgIDs[i] = group.LocalVirtualGroupId
 	}
 
-	completeEvent, err = b.GetMigrateBucketEventByBucketID(bucketID)
-	if err == nil {
-		createAt = completeEvent.CreateAt
-	}
-	cancelEvent, err = b.GetMigrateBucketCancelEventByBucketID(bucketID)
-	if err == nil {
-		createAt = cancelEvent.CreateAt
-	}
+	createAt, err = b.lastMigrationEnd(bucketID)
 	log.Debugw("ListObjectsByGVGAndBucketForGC", "createAt", createAt, "error", err)
-
+	if err != nil {
+		return nil, nil, err
+	}
 	if createAt == 0 {
+		err = gorm.ErrRecordNotFound
 		return nil, nil, err
 	}
 

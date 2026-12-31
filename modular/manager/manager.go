@@ -128,6 +128,7 @@ type ManageModular struct {
 	bucketMigrateScheduler   *BucketMigrateScheduler
 	spExitScheduler          *SPExitScheduler
 	enableBucketMigrateCache bool
+	preMigrateMux            sync.Mutex // held while the quota for a bucket migration is deducted
 
 	subscribeSPExitEventInterval        uint
 	subscribeBucketMigrateEventInterval uint
@@ -908,7 +909,7 @@ func (m *ManageModular) ResetGCMetaTask(qTask task.Task) bool {
 	return false
 }
 
-// GCBucketMigrationQueue retires a task that used up its retries, the next start of the manager loads it again.
+// GCBucketMigrationQueue retires a task that used up its retries, the scheduler pushes a new one when it is its turn.
 func (m *ManageModular) GCBucketMigrationQueue(qTask task.Task) bool {
 	if qTask.Expired() {
 		log.Errorw("retire gc bucket migration task", "task_key", qTask.Key().String())
@@ -1062,6 +1063,19 @@ func (m *ManageModular) migrateGVGQueuePopByKey(key task.TKey) {
 	m.migrateGVGQueueMux.Lock()
 	defer m.migrateGVGQueueMux.Unlock()
 	m.migrateGVGQueue.PopByKey(key)
+}
+
+// migrateGVGQueuePopReported takes the task of a report out of the queue. Another task for the same gvg stays.
+func (m *ManageModular) migrateGVGQueuePopReported(report task.MigrateGVGTask) {
+	m.migrateGVGQueueMux.Lock()
+	defer m.migrateGVGQueueMux.Unlock()
+	reported := false
+	m.migrateGVGQueue.ScanTask(func(queued task.Task) {
+		reported = reported || queued.Key() == report.Key() && queued.GetCreateTime() == report.GetCreateTime()
+	})
+	if reported {
+		m.migrateGVGQueue.PopByKey(report.Key())
+	}
 }
 
 func (m *ManageModular) migrateGVGQueuePopByLimitAndPushAgain(task task.MigrateGVGTask, push bool) error {

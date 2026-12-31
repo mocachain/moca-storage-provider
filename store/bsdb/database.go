@@ -95,8 +95,8 @@ type Metadata interface {
 	ListMigrateBucketEvents(spID uint32, filters ...func(*gorm.DB) *gorm.DB) ([]*EventMigrationBucket, []*EventCompleteMigrationBucket, []*EventCancelMigrationBucket, []*EventRejectMigrateBucket, error)
 	// ListCompleteMigrationBucket list complete migrate bucket events
 	ListCompleteMigrationBucket(srcSpID uint32, filters ...func(*gorm.DB) *gorm.DB) ([]*EventCompleteMigrationBucket, error)
-	// GetMigrateBucketEventByBucketID get migrate bucket event by bucket id
-	GetMigrateBucketEventByBucketID(bucketID common.Hash) (*EventCompleteMigrationBucket, error)
+	// GetActiveBucketMigrationAt returns the migration of the bucket that is active at the end of the block, or nil
+	GetActiveBucketMigrationAt(bucketID common.Hash, block int64) (*EventMigrationBucket, error)
 	// ListSwapOutEvents list swap out events
 	ListSwapOutEvents(blockID uint64, spID uint32) ([]*EventSwapOut, []*EventCompleteSwapOut, []*EventCancelSwapOut, error)
 	// ListSpExitEvents list sp exit events

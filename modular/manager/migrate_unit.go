@@ -48,13 +48,16 @@ func MakeGVGMigrateKey(gvgID uint32, vgfID uint32, redundancyIndex int32) string
 // BucketMigrateGVGExecuteUnit is used to record bucket migrate gvg unit.
 type BucketMigrateGVGExecuteUnit struct {
 	BasicGVGMigrateExecuteUnit
-	BucketID  uint64
-	DestGVGID uint32
-	DestGVG   *virtualgrouptypes.GlobalVirtualGroup
+	BucketID uint64
+	DestGVG  *virtualgrouptypes.GlobalVirtualGroup
+	// TaskCreateTime is the create time of the task that is pushed for the unit.
+	TaskCreateTime int64
+	// MigratedBytesSize is the size that is migrated up to LastMigratedObjectID.
+	MigratedBytesSize uint64
 }
 
 func newBucketMigrateGVGExecuteUnit(bucketID uint64, gvg *virtualgrouptypes.GlobalVirtualGroup, srcSP, destSP *sptypes.StorageProvider,
-	migrateStatus MigrateStatus, destGVGID uint32, lastMigrateObjectID uint64, destGVG *virtualgrouptypes.GlobalVirtualGroup) *BucketMigrateGVGExecuteUnit {
+	migrateStatus MigrateStatus, lastMigrateObjectID uint64, destGVG *virtualgrouptypes.GlobalVirtualGroup) *BucketMigrateGVGExecuteUnit {
 
 	bucketUnit := &BucketMigrateGVGExecuteUnit{}
 	bucketUnit.BucketID = bucketID
@@ -63,7 +66,6 @@ func newBucketMigrateGVGExecuteUnit(bucketID uint64, gvg *virtualgrouptypes.Glob
 	bucketUnit.SrcSP = srcSP
 	bucketUnit.DestSP = destSP
 	bucketUnit.MigrateStatus = migrateStatus
-	bucketUnit.DestGVGID = destGVGID
 
 	bucketUnit.LastMigratedObjectID = lastMigrateObjectID
 

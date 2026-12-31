@@ -86,22 +86,21 @@ func (e *ExecuteModular) HandleMigrateGVGTask(ctx context.Context, gvgTask coret
 				return
 			}
 
+			// each report has the progress, also the one of a run that fails at the next object
+			lastMigratedObjectID = object.GetObject().GetObjectInfo().Id.Uint64()
+			migratedObjectNumberInGVG++
+			gvgTask.SetLastMigratedObjectID(lastMigratedObjectID)
+			gvgTask.SetMigratedBytesSize(gvgTask.GetMigratedBytesSize() + object.GetObject().GetObjectInfo().GetPayloadSize())
 			if (index+1)%reportProgressPerN == 0 || index == len(objectList)-1 {
 				log.Infow("migrate gvg report task", "gvg_id", srcGvgID, "bucket_id", bucketID,
-					"current_migrated_object_number", migratedObjectNumberInGVG,
-					"last_migrated_object_id", object.GetObject().GetObjectInfo().Id.Uint64())
-				gvgTask.SetLastMigratedObjectID(object.GetObject().GetObjectInfo().Id.Uint64())
+					"current_migrated_object_number", migratedObjectNumberInGVG, "last_migrated_object_id", lastMigratedObjectID)
 				if err = e.ReportTask(ctx, gvgTask); err != nil { // report task is already automatically triggered.
 					log.CtxErrorw(ctx, "failed to report migrate gvg task progress", "task_info", gvgTask, "error", err)
 					return
 				}
 			}
-			lastMigratedObjectID = object.GetObject().GetObjectInfo().Id.Uint64()
-			migratedObjectNumberInGVG++
-			gvgTask.SetMigratedBytesSize(gvgTask.GetMigratedBytesSize() + object.GetObject().GetObjectInfo().GetPayloadSize())
 		}
 		if len(objectList) < int(queryLimit) { // it indicates that gvg all objects have been migrated.
-			gvgTask.SetLastMigratedObjectID(lastMigratedObjectID)
 			gvgTask.SetFinished(true)
 			return
 		}

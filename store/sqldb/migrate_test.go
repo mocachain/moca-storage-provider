@@ -666,6 +666,27 @@ func TestSpDBImpl_UpdateMigrateGVGUnitLastMigrateObjectIDFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), mockDBInternalError.Error())
 }
 
+func TestSpDBImpl_UpdateMigrateGVGProgressSuccess(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `migrate_gvg` SET `last_migrated_object_id`=?,`migrated_bytes_size`=? WHERE migrate_key = ?").
+		WithArgs(uint64(25), uint64(300), "mockMigrateKey").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	assert.Nil(t, s.UpdateMigrateGVGProgress("mockMigrateKey", 25, 300))
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestSpDBImpl_UpdateMigrateGVGProgressFailure(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `migrate_gvg` SET `last_migrated_object_id`=?,`migrated_bytes_size`=? WHERE migrate_key = ?").
+		WillReturnError(mockDBInternalError)
+	mock.ExpectRollback()
+	err := s.UpdateMigrateGVGProgress("mockMigrateKey", 25, 300)
+	assert.ErrorContains(t, err, mockDBInternalError.Error())
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
 func TestSpDBImpl_QueryMigrateGVGUnitSuccess(t *testing.T) {
 	migrateKey := "mockMigrateKey"
 	m := &spdb.MigrateGVGUnitMeta{
@@ -716,19 +737,22 @@ func TestSpDBImpl_ListMigrateGVGUnitsByBucketIDSuccess(t *testing.T) {
 		DestSPID:                 7,
 		LastMigratedObjectID:     8,
 		MigrateStatus:            9,
+		MigratedBytesSize:        10,
 	}
 	s, mock := setupDB(t)
 	mock.ExpectQuery("SELECT * FROM `migrate_gvg` WHERE bucket_id = ?").WithArgs(bucketID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"migrate_key", "swap_out_key", "global_virtual_group_id", "dest_global_virtual_group_id",
 			"virtual_group_family_id", "redundancy_index", "bucket_id", "src_sp_id", "dest_sp_id", "last_migrated_object_id", "migrate_status",
+			"migrated_bytes_size",
 		}).
 			AddRow(m.MigrateKey, m.SwapOutKey, m.GlobalVirtualGroupID, m.DestGlobalVirtualGroupID, m.VirtualGroupFamilyID, m.BucketID,
-				m.RedundancyIndex, m.SrcSPID, m.DestSPID, m.LastMigratedObjectID, m.MigrateStatus))
+				m.RedundancyIndex, m.SrcSPID, m.DestSPID, m.LastMigratedObjectID, m.MigrateStatus, m.MigratedBytesSize))
 	result, err := s.ListMigrateGVGUnitsByBucketID(bucketID)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
 	assert.Equal(t, result[0].LastMigratedObjectID, uint64(8))
+	assert.Equal(t, result[0].MigratedBytesSize, uint64(10))
 }
 
 func TestSpDBImpl_ListMigrateGVGUnitsByBucketIDFailure(t *testing.T) {
@@ -800,4 +824,113 @@ func TestSpDBImpl_DeleteMigrateGVGUnitsByBucketIDFailure(t *testing.T) {
 	mock.ExpectCommit()
 	err := s.DeleteMigrateGVGUnitsByBucketID(bucketID)
 	assert.Contains(t, err.Error(), mockDBInternalError.Error())
+}
+
+func TestSpDBImpl_UpdateBucketMigrationPreDeductedQuotaResetsServedBytes(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectQuery("SELECT * FROM `migrate_bucket_progress` WHERE bucket_id = ? ORDER BY `migrate_bucket_progress`.`bucket_id` LIMIT 1").
+		WithArgs(uint64(4)).
+		WillReturnRows(sqlmock.NewRows([]string{"bucket_id", "migration_state", "served_bytes"}).AddRow(4, 31, 60))
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `migrate_bucket_progress` SET `migration_state`=?,`pre_deducted_quota`=?,`served_bytes`=? WHERE bucket_id = ?").
+		WithArgs(1, uint64(100), uint64(0), uint64(4)).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	assert.Nil(t, s.UpdateBucketMigrationPreDeductedQuota(4, 100, 1))
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestSpDBImpl_AddBucketMigrationServedBytes(t *testing.T) {
+	const addSQL = "UPDATE `migrate_bucket_progress` SET `served_bytes`=served_bytes + ? WHERE bucket_id = ? AND migration_state = ?"
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(addSQL).WithArgs(uint64(16), uint64(4), 1).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	assert.Nil(t, s.AddBucketMigrationServedBytes(4, 16, 1))
+	assert.Nil(t, mock.ExpectationsWereMet())
+
+	// no row in the state: nothing is added, and that is no error
+	mock.ExpectBegin()
+	mock.ExpectExec(addSQL).WithArgs(uint64(16), uint64(4), 1).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+	assert.Nil(t, s.AddBucketMigrationServedBytes(4, 16, 1))
+
+	mock.ExpectBegin()
+	mock.ExpectExec(addSQL).WithArgs(uint64(16), uint64(4), 1).WillReturnError(mockDBInternalError)
+	mock.ExpectRollback()
+	assert.ErrorContains(t, s.AddBucketMigrationServedBytes(4, 16, 1), mockDBInternalError.Error())
+}
+
+func TestSpDBImpl_RecoupBucketMigrationQuota(t *testing.T) {
+	const (
+		progressSQL = "SELECT * FROM `migrate_bucket_progress` WHERE bucket_id = ? ORDER BY `migrate_bucket_progress`.`bucket_id` LIMIT 1 FOR UPDATE"
+		trafficSQL  = "SELECT * FROM `bucket_traffic` WHERE bucket_id = ? and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE"
+		refundSQL   = "UPDATE `bucket_traffic` SET `read_consumed_size`=?,`free_quota_consumed_size`=?,`monthly_free_quota_consumed_size`=?,`free_quota_size`=?,`monthly_quota_size`=?,`modified_time`=? WHERE `bucket_id` = ? AND `month` = ?"
+		closeSQL    = "UPDATE `migrate_bucket_progress` SET `migration_state`=?,`recoup_quota`=? WHERE bucket_id = ?"
+	)
+	month := GetCurrentYearMonth()
+	progress := func(state int, preDeducted, served uint64) *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"bucket_id", "migration_state", "pre_deducted_quota", "served_bytes"}).
+			AddRow(4, state, preDeducted, served)
+	}
+	traffic := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"bucket_id", "month", "read_consumed_size"}).AddRow(4, month, 100)
+	}
+
+	t.Run("gives back what was not served and closes the pre-deduction", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(progressSQL).WithArgs(uint64(4)).WillReturnRows(progress(1, 100, 60))
+		mock.ExpectQuery(trafficSQL).WithArgs(uint64(4), month).WillReturnRows(traffic())
+		mock.ExpectExec(refundSQL).WithArgs(uint64(60), uint64(0), uint64(0), uint64(0), uint64(0), sqlmock.AnyArg(), uint64(4), month).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectExec(closeSQL).WithArgs(31, uint64(40), uint64(4)).WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+		recouped, err := s.RecoupBucketMigrationQuota(4, month)
+		assert.Nil(t, err)
+		assert.Equal(t, uint64(40), recouped)
+		assert.Nil(t, mock.ExpectationsWereMet())
+	})
+	t.Run("closes the pre-deduction when all of it was served", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(progressSQL).WithArgs(uint64(4)).WillReturnRows(progress(1, 100, 250))
+		mock.ExpectExec(closeSQL).WithArgs(31, uint64(0), uint64(4)).WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+		recouped, err := s.RecoupBucketMigrationQuota(4, month)
+		assert.Nil(t, err)
+		assert.Zero(t, recouped)
+		assert.Nil(t, mock.ExpectationsWereMet())
+	})
+	t.Run("changes nothing when the pre-deduction is closed already", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(progressSQL).WithArgs(uint64(4)).WillReturnRows(progress(31, 100, 60))
+		mock.ExpectCommit()
+		recouped, err := s.RecoupBucketMigrationQuota(4, month)
+		assert.Nil(t, err)
+		assert.Zero(t, recouped)
+		assert.Nil(t, mock.ExpectationsWereMet())
+	})
+	t.Run("changes nothing for a bucket without a pre-deduction", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(progressSQL).WithArgs(uint64(4)).WillReturnError(gorm.ErrRecordNotFound)
+		mock.ExpectCommit()
+		recouped, err := s.RecoupBucketMigrationQuota(4, month)
+		assert.Nil(t, err)
+		assert.Zero(t, recouped)
+		assert.Nil(t, mock.ExpectationsWereMet())
+	})
+	t.Run("leaves the pre-deduction open when the traffic does not take the quota", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(progressSQL).WithArgs(uint64(4)).WillReturnRows(progress(1, 100, 60))
+		mock.ExpectQuery(trafficSQL).WithArgs(uint64(4), month).WillReturnRows(traffic())
+		mock.ExpectExec(refundSQL).WillReturnError(mockDBInternalError)
+		mock.ExpectRollback()
+		recouped, err := s.RecoupBucketMigrationQuota(4, month)
+		assert.ErrorContains(t, err, mockDBInternalError.Error())
+		assert.Zero(t, recouped)
+		assert.Nil(t, mock.ExpectationsWereMet())
+	})
 }

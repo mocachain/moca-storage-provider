@@ -18,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	modelgateway "github.com/mocachain/moca-storage-provider/model/gateway"
+	"github.com/mocachain/moca-storage-provider/modular/metadata"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca/v2/types/common"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
@@ -106,26 +107,39 @@ func (g *GateModular) parseMigrateGVGTask(reqCtx *RequestContext, migrateGVGHead
 	return &migrateGVG, sp, nil
 }
 
-// checkMigrateBucketQuotaAuth parse migrateBucketMsgHeader to GfSpBucketMigrationInfo and check if request has permission
-// only used by preMigrateBucketHandler and postMigrateBucketHandler
-func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrateBucketMsgHeader string) (bool, *gfsptask.GfSpBucketMigrationInfo, error) {
+// migrationStatus is the state of a bucket's latest migration for the sp that calls.
+type migrationStatus int
+
+const (
+	// migrationNone means the bucket does not migrate to the caller
+	migrationNone migrationStatus = iota
+	// migrationActive means the bucket is migrating to the caller
+	migrationActive
+	// migrationEnded means the migration to the caller was cancelled, rejected or completed
+	migrationEnded
+)
+
+// checkMigrateBucketQuotaAuth parses migrateBucketMsgHeader to GfSpBucketMigrationInfo and returns the status of the
+// migration to the sp that signed it, only used by preMigrateBucketHandler and postMigrateBucketHandler
+func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrateBucketMsgHeader string) (migrationStatus, *gfsptask.GfSpBucketMigrationInfo, error) {
 	allow, bucketMigrationInfo, sp, err := g.verifySignatureAndSP(reqCtx, migrateBucketMsgHeader)
 	if !allow {
-		return allow, bucketMigrationInfo, err
+		return migrationNone, bucketMigrationInfo, err
 	}
 
 	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId(), false)
-	if effect == nil {
-		if err != nil && strings.Contains(err.Error(), "the bucket is not in migration status") {
-			// metadata service support cancel & completion migrate bucket
-			return true, bucketMigrationInfo, nil
+	if err != nil {
+		if gfsperrors.MakeGfSpError(err).GetInnerCode() == metadata.ErrMigrationEnded.GetInnerCode() {
+			return migrationEnded, bucketMigrationInfo, nil
 		}
 		log.Errorw("failed to verify migrate bucket permission", "bucket_migration_info", bucketMigrationInfo,
-			"dest_sp", sp.GetId(), "effect", effect, "error", err)
-		return false, bucketMigrationInfo, err
+			"dest_sp", sp.GetId(), "error", err)
+		return migrationNone, bucketMigrationInfo, err
 	}
-
-	return *effect == permissiontypes.EFFECT_ALLOW, bucketMigrationInfo, nil
+	if *effect != permissiontypes.EFFECT_ALLOW {
+		return migrationNone, bucketMigrationInfo, nil
+	}
+	return migrationActive, bucketMigrationInfo, nil
 }
 
 // verifySignatureAndSP parse migrateBucketMsgHeader to GfSpBucketMigrationInfo and check if request has permission
@@ -525,7 +539,7 @@ func (g *GateModular) preMigrateBucketHandler(w http.ResponseWriter, r *http.Req
 		bucketID            uint64
 		bucketSize          uint64
 		bucketMigrationInfo *gfsptask.GfSpBucketMigrationInfo
-		allowMigrate        bool
+		status              migrationStatus
 		quota               *gfsptask.GfSpBucketQuotaInfo
 		bz                  []byte
 	)
@@ -543,11 +557,11 @@ func (g *GateModular) preMigrateBucketHandler(w http.ResponseWriter, r *http.Req
 	}()
 
 	reqCtx, _ = NewRequestContext(r, g)
-	if allowMigrate, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
+	if status, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to check migrate bucket auth", "bucket_migration_info", bucketMigrationInfo, "error", err)
 		return
 	}
-	if !allowMigrate {
+	if status != migrationActive {
 		log.CtxErrorw(reqCtx.Context(), "no permission to pre migrate bucket", "bucket_migration_info", bucketMigrationInfo)
 		err = ErrNoPermission
 		return
@@ -585,7 +599,7 @@ func (g *GateModular) postMigrateBucketHandler(w http.ResponseWriter, r *http.Re
 		bucketID uint64
 
 		bucketMigrationInfo *gfsptask.GfSpBucketMigrationInfo
-		allowMigrate        bool
+		status              migrationStatus
 		latestQuota         *gfsptask.GfSpBucketQuotaInfo
 	)
 
@@ -602,11 +616,11 @@ func (g *GateModular) postMigrateBucketHandler(w http.ResponseWriter, r *http.Re
 	}()
 
 	reqCtx, _ = NewRequestContext(r, g)
-	if allowMigrate, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
+	if status, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to check migrate bucket auth", "bucket_migration_info", bucketMigrationInfo, "error", err)
 		return
 	}
-	if !allowMigrate {
+	if status == migrationNone {
 		log.CtxErrorw(reqCtx.Context(), "no permission to post migrate bucket", "bucket_migration_info", bucketMigrationInfo)
 		err = ErrNoPermission
 		return

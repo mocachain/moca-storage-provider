@@ -78,11 +78,11 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 		wantState int
 	}{
 		{name: "first run finishes", runs: []string{finished}, wantState: finishedState},
-		{name: "first run fails", runs: []string{failed, finished}, wantState: finishedState},
+		{name: "first run fails", runs: []string{failed}, wantState: doingState},
 		{name: "first run stops", runs: []string{silent, finished}, wantState: finishedState},
 		{name: "first run is slow", runs: []string{slow, finished}, wantState: finishedState},
-		{name: "all runs fail", runs: []string{failed, failed, failed}, wantState: doingState},
-		{name: "all runs stop", runs: []string{silent, silent, silent}},
+		{name: "last run fails", runs: []string{silent, silent, failed}, wantState: doingState},
+		{name: "all runs stop", runs: []string{silent, silent, silent}, wantState: doingState},
 		{name: "second run fails during the last one", runs: []string{silent, silent, older}, wantState: finishedState},
 	}
 	for _, tt := range cases {
@@ -96,10 +96,12 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 			resources.EXPECT().OpenService(gomock.Any()).Return(nil, mockErr)
 			m.baseApp.SetResourceManager(resources)
 			assert.Equal(t, mockErr, m.Start(ctx), "sets the strategies of the queues, then stops")
-			state := 0
+			state := doingState
 			db := spdb.NewMockSPDB(ctrl)
 			db.EXPECT().UpdateBucketMigrationGCProgress(gomock.Any()).DoAndReturn(func(meta spdb.MigrateBucketProgressMeta) error {
-				state = meta.MigrateState
+				if meta.MigrateState != 0 { // the database leaves the state as it is without a new one
+					state = meta.MigrateState
+				}
 				return nil
 			}).AnyTimes()
 			m.baseApp.SetGfSpDB(db)
@@ -129,7 +131,6 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 				}
 				base := *task.Task
 				report := &gfsptask.GfSpGCBucketMigrationTask{Task: &base, BucketId: task.BucketId}
-				lastFailed := run == failed && report.ExceedRetry()
 				switch run {
 				case finished:
 					report.SetFinished(true)
@@ -146,8 +147,7 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 					report.SetFinished(true)
 				}
 				if run != silent {
-					err := m.HandleGCBucketMigrationTask(ctx, report)
-					assert.Equal(t, lastFailed, err == ErrCanceledTask, "run %d: %v", i+1, err)
+					assert.NoError(t, m.HandleGCBucketMigrationTask(ctx, report), "run %d", i+1)
 				}
 				assert.Nil(t, handOut(), "handed out again before the timeout")
 				passTimeout()
@@ -157,4 +157,62 @@ func TestManageModular_HandsOutABucketMigrationCleanupAgain(t *testing.T) {
 			assert.NoError(t, create(6), "the queue is free for the cleanup of another bucket")
 		})
 	}
+}
+
+// An executor reports the progress of a cleanup while the start of the next migration asks for its task.
+func TestManageModular_BucketMigrationCleanupReportsWhileItsTaskIsWanted(t *testing.T) {
+	const bucketID = 5
+	m := setup(t)
+	m.gcBucketMigrationQueue = gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 4)
+	m.bucketMigrateScheduler = &BucketMigrateScheduler{manager: m}
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	db.EXPECT().UpdateBucketMigrationGCProgress(gomock.Any()).Return(nil).AnyTimes()
+	m.baseApp.SetGfSpDB(db)
+	newTask := func() *gfsptask.GfSpGCBucketMigrationTask {
+		task := &gfsptask.GfSpGCBucketMigrationTask{}
+		task.InitGCBucketMigrationTask(m.baseApp.TaskPriority(task), bucketID, m.baseApp.TaskTimeout(task, 0), m.baseApp.TaskMaxRetry(task))
+		return task
+	}
+	assert.NoError(t, m.HandleCreateGCBucketMigrationTask(context.Background(), newTask()))
+	assert.NotNil(t, m.nextTask(&rcmgr.Unlimited{}, "executor"))
+
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		for range 200 {
+			assert.NoError(t, m.HandleGCBucketMigrationTask(context.Background(), newTask()))
+		}
+	}()
+	for asked := 0; ; asked++ {
+		select {
+		case <-reported:
+			assert.Positive(t, asked)
+			return
+		default:
+			assert.False(t, m.dropGCBucketMigrationTask(bucketID), "an executor is at work on it")
+		}
+	}
+}
+
+// The start of the next migration takes the task of a cleanup that no executor has: the task is not handed out meanwhile.
+func TestManageModular_HandsOutNoTaskOfADroppedCleanup(t *testing.T) {
+	const bucketID = 5
+	m := setup(t)
+	next := make(chan coretask.Task, 1)
+	m.gcBucketMigrationQueue = askingQueue{TQueueOnStrategyWithLimit: gfsptqueue.NewGfSpTQueueWithLimit(t.Name(), 4), ask: func() {
+		asked := make(chan struct{})
+		go func() {
+			next <- m.nextTask(&rcmgr.Unlimited{}, "executor")
+			close(asked)
+		}()
+		select {
+		case <-asked:
+		case <-time.After(50 * time.Millisecond): // it waits for the end of the drop
+		}
+	}}
+	task := &gfsptask.GfSpGCBucketMigrationTask{}
+	task.InitGCBucketMigrationTask(m.baseApp.TaskPriority(task), bucketID, m.baseApp.TaskTimeout(task, 0), m.baseApp.TaskMaxRetry(task))
+	assert.NoError(t, m.HandleCreateGCBucketMigrationTask(context.Background(), task))
+	assert.True(t, m.dropGCBucketMigrationTask(bucketID))
+	assert.Nil(t, <-next)
 }

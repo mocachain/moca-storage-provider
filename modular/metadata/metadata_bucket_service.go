@@ -40,6 +40,8 @@ var (
 	ErrNoSuchGroup = gfsperrors.Register(coremodule.MetadataModularName, http.StatusNotFound, 90009, "the specified group does not exist")
 	// ErrNoSuchObject defines not existed object error
 	ErrNoSuchObject = gfsperrors.Register(coremodule.MetadataModularName, http.StatusNotFound, 90010, "the specified object does not exist")
+	// ErrMigrationEnded tells the destination sp of a bucket migration that it was cancelled, rejected or completed
+	ErrMigrationEnded = gfsperrors.Register(coremodule.MetadataModularName, http.StatusNotAcceptable, 90011, "the bucket is not in migration status")
 )
 
 var _ types.GfSpMetadataServiceServer = &MetadataModular{}

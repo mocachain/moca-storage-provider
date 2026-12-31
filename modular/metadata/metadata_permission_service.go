@@ -528,21 +528,23 @@ func (r *MetadataModular) GfSpVerifyMigrateGVGPermission(ctx context.Context, re
 	return resp, nil
 }
 
-// verifyBucketMigration verify bucket migration sp id
+// verifyBucketMigration tells dstSpID the state of the bucket's latest migration:
+//   - active: EFFECT_ALLOW
+//   - ended, because it was cancelled, rejected or completed: ErrMigrationEnded
+//   - none, because it goes to another sp: EFFECT_DENY
 func (r *MetadataModular) verifyBucketMigration(ctx context.Context, bucketID uint64, dstSpID uint32) (permtypes.Effect, error) {
-	var (
-		err   error
-		event *bsdb.EventMigrationBucket
-	)
-
-	event, err = r.baseApp.GfBsDB().GetEventMigrationBucketByBucketID(common.BigToHash(math.NewUint(bucketID).BigInt()))
-	if err != nil {
+	event, err := r.baseApp.GfBsDB().GetEventMigrationBucketByBucketID(common.BigToHash(math.NewUint(bucketID).BigInt()))
+	ended := errors.Is(err, bsdb.ErrMigrationEnded)
+	if err != nil && !ended {
 		log.CtxErrorw(ctx, "failed to get migration bucket event by bucket id", "error", err)
 		return permtypes.EFFECT_DENY, err
 	}
 
 	if event == nil || event.DstPrimarySpId != dstSpID {
 		return permtypes.EFFECT_DENY, nil
+	}
+	if ended {
+		return permtypes.EFFECT_DENY, ErrMigrationEnded
 	}
 
 	return permtypes.EFFECT_ALLOW, nil

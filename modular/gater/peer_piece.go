@@ -10,6 +10,7 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/modular/executor"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	servicetypes "github.com/mocachain/moca-storage-provider/store/types"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -86,7 +87,8 @@ func holdsSlot(gvg *virtualgrouptypes.GlobalVirtualGroup, spID uint32, slot int3
 
 // peerMigrationPiece returns the piece that the caller copies for the gvg task that it signed: a piece of an object
 // in the bucket that migrates to it or, when the task has no bucket id, in the gvg that this sp swaps out to it, alone
-// or with its family.
+// or with its family. A piece of a migrating bucket is added to the served bytes of the bucket while its quota is
+// pre-deducted.
 func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, gvgTask *gfsptask.GfSpMigrateGVGTask,
 	pieceTask *gfsptask.GfSpMigratePieceTask,
 ) ([]byte, error) {
@@ -125,7 +127,16 @@ func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, g
 	if effect == nil || *effect != permissiontypes.EFFECT_ALLOW {
 		return nil, ErrNoPermission
 	}
-	return g.storedPiece(ctx, o, pieceTask.GetSegmentIdx(), slot, migrationReadPriority)
+	piece, err := g.storedPiece(ctx, o, pieceTask.GetSegmentIdx(), slot, migrationReadPriority)
+	if err != nil || bucketID == 0 {
+		return piece, err
+	}
+	if err = g.baseApp.GfSpDB().AddBucketMigrationServedBytes(bucketID, uint64(len(piece)),
+		int(servicetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)); err != nil {
+		log.CtxErrorw(ctx, "failed to count the served piece", "bucket_id", bucketID, "error", err)
+		return nil, err
+	}
+	return piece, nil
 }
 
 // peerRecoveryPiece returns the piece that helps the caller to recover the slot ecIdx of the object's gvg: the EC

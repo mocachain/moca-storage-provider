@@ -135,24 +135,115 @@ func (r *MetadataModular) GfSpGetGlobalVirtualGroup(ctx context.Context, req *ty
 	return resp, nil
 }
 
-// GfSpListMigrateBucketEvents list migrate bucket events
+// bucketMigration is a migration of a bucket with the event that ended it: complete, cancel or reject. While the
+// migration is active, all three are nil.
+type bucketMigration struct {
+	event    *model.EventMigrationBucket
+	complete *model.EventCompleteMigrationBucket
+	cancel   *model.EventCancelMigrationBucket
+	reject   *model.EventRejectMigrateBucket
+	endedAt  int64
+	// firstEnd is the first block whose events can end the migration, 0 if it is not known yet
+	firstEnd int64
+}
+
+func (m *bucketMigration) ended() bool {
+	return m.complete != nil || m.cancel != nil || m.reject != nil
+}
+
+// latestBucketMigrations returns the latest migration of each bucket in events, with the first event from it on that
+// ended a migration of the bucket. The later ones belong to other migrations, which can go to other SPs. When several
+// of these events are in one block, a complete event of the SP that the migration goes to counts first, then a cancel
+// event, then a reject event, and then a complete event of another SP.
+func (r *MetadataModular) latestBucketMigrations(ctx context.Context, events []*model.EventMigrationBucket, completeEvents []*model.EventCompleteMigrationBucket,
+	cancelEvents []*model.EventCancelMigrationBucket, rejectEvents []*model.EventRejectMigrateBucket,
+) ([]*bucketMigration, error) {
+	latest := make(map[common.Hash]*bucketMigration)
+	migrations := make([]*bucketMigration, 0)
+	for _, e := range events {
+		m := latest[e.BucketID]
+		if m == nil {
+			m = &bucketMigration{event: e}
+			latest[e.BucketID] = m
+			migrations = append(migrations, m)
+		}
+		if e.CreateAt > m.event.CreateAt || (e.CreateAt == m.event.CreateAt && e.ID > m.event.ID) {
+			m.event = e
+		}
+	}
+
+	// completed reports whether the complete event of m is one of the SP that m goes to, by its operator address on the
+	// chain
+	completed := func(m *bucketMigration) (bool, error) {
+		sp, err := r.baseApp.Consensus().QuerySPByID(ctx, m.event.DstPrimarySpId)
+		if err != nil {
+			return false, err
+		}
+		return common.HexToAddress(sp.GetOperatorAddress()) == m.complete.Operator, nil
+	}
+
+	// end sets the event at block as the end of the latest migration of the bucket, if it is the first one that can be
+	end := func(bucketID common.Hash, block int64, set func(m *bucketMigration)) error {
+		m := latest[bucketID]
+		if m == nil || block < m.event.CreateAt || (m.ended() && block > m.endedAt) {
+			return nil
+		}
+		if m.ended() && block == m.endedAt {
+			if m.complete == nil {
+				return nil
+			}
+			if own, err := completed(m); err != nil || own {
+				return err
+			}
+		}
+		if block == m.event.CreateAt && m.firstEnd == 0 {
+			// a migration that is still active after its first block started after the events that ended one there
+			active, err := r.baseApp.GfBsDB().GetActiveBucketMigrationAt(bucketID, block)
+			if err != nil {
+				return err
+			}
+			m.firstEnd = block
+			if active != nil && active.ID == m.event.ID {
+				m.firstEnd++
+			}
+		}
+		if block < m.firstEnd {
+			return nil
+		}
+		m.complete, m.cancel, m.reject, m.endedAt = nil, nil, nil, block
+		set(m)
+		return nil
+	}
+	for _, e := range completeEvents {
+		if err := end(e.BucketID, e.CreateAt, func(m *bucketMigration) { m.complete = e }); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range cancelEvents {
+		if err := end(e.BucketID, e.CreateAt, func(m *bucketMigration) { m.cancel = e }); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range rejectEvents {
+		if err := end(e.BucketID, e.CreateAt, func(m *bucketMigration) { m.reject = e }); err != nil {
+			return nil, err
+		}
+	}
+	return migrations, nil
+}
+
+// GfSpListMigrateBucketEvents lists the latest migration of each bucket to an SP. A migration that was cancelled or
+// rejected is listed with that event, also when the bucket has migrated to another SP since. One that is complete is
+// not listed.
 func (r *MetadataModular) GfSpListMigrateBucketEvents(ctx context.Context, req *types.GfSpListMigrateBucketEventsRequest) (resp *types.GfSpListMigrateBucketEventsResponse, err error) {
 	var (
-		events            []*model.EventMigrationBucket
-		completeEvents    []*model.EventCompleteMigrationBucket
-		cancelEvents      []*model.EventCancelMigrationBucket
-		rejectEvents      []*model.EventRejectMigrateBucket
-		spEvent           *storage_types.EventMigrationBucket
-		spCompleteEvent   *storage_types.EventCompleteMigrationBucket
-		spCancelEvent     *storage_types.EventCancelMigrationBucket
-		spRejectEvent     *storage_types.EventRejectMigrateBucket
-		eventsMap         map[common.Hash]*model.EventMigrationBucket
-		completeEventsMap map[common.Hash]*model.EventCompleteMigrationBucket
-		cancelEventsMap   map[common.Hash]*model.EventCancelMigrationBucket
-		rejectEventsMap   map[common.Hash]*model.EventRejectMigrateBucket
-		res               []*types.ListMigrateBucketEvents
-		filters           []func(*gorm.DB) *gorm.DB
-		latestBlock       uint64
+		events         []*model.EventMigrationBucket
+		completeEvents []*model.EventCompleteMigrationBucket
+		cancelEvents   []*model.EventCancelMigrationBucket
+		rejectEvents   []*model.EventRejectMigrateBucket
+		res            []*types.ListMigrateBucketEvents
+		filters        []func(*gorm.DB) *gorm.DB
+		latestBlock    uint64
 	)
 
 	ctx = log.Context(ctx, req)
@@ -166,80 +257,51 @@ func (r *MetadataModular) GfSpListMigrateBucketEvents(ctx context.Context, req *
 		return nil, ErrExceedBlockHeight
 	}
 	log.Debugw("GfSpListMigrateBucketEvents", "sp-id", req.SpId, "block-id", req.BlockId)
-	filters = append(filters, model.CreateAtFilter(int64(req.BlockId)))
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	filters = append(filters, model.CreateAtFilter(int64(lastBlock)))
 	events, completeEvents, cancelEvents, rejectEvents, err = r.baseApp.GfBsDB().ListMigrateBucketEvents(req.SpId, filters...)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list migrate bucket events", "error", err)
 		return nil, err
 	}
 
-	eventsMap = make(map[common.Hash]*model.EventMigrationBucket)
-	for _, e := range events {
-		eventsMap[e.BucketID] = e
+	migrations, err := r.latestBucketMigrations(ctx, events, completeEvents, cancelEvents, rejectEvents)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to find the ends of the bucket migrations", "error", err)
+		return nil, err
 	}
-
-	completeEventsMap = make(map[common.Hash]*model.EventCompleteMigrationBucket)
-	for _, e := range completeEvents {
-		completeEventsMap[e.BucketID] = e
-	}
-
-	cancelEventsMap = make(map[common.Hash]*model.EventCancelMigrationBucket)
-	for _, e := range cancelEvents {
-		cancelEventsMap[e.BucketID] = e
-	}
-
-	rejectEventsMap = make(map[common.Hash]*model.EventRejectMigrateBucket)
-	for _, e := range rejectEvents {
-		rejectEventsMap[e.BucketID] = e
-	}
-
 	res = make([]*types.ListMigrateBucketEvents, 0)
-	for _, event := range eventsMap {
-		complete := completeEventsMap[event.BucketID]
-		cancel := cancelEventsMap[event.BucketID]
-		reject := rejectEventsMap[event.BucketID]
-		spCompleteEvent = nil
-		spCancelEvent = nil
-		spRejectEvent = nil
-		spEvent = &storage_types.EventMigrationBucket{
-			Operator:       event.Operator.String(),
-			BucketName:     event.BucketName,
-			BucketId:       math.NewUintFromBigInt(event.BucketID.Big()),
-			DstPrimarySpId: event.DstPrimarySpId,
+	for _, migration := range migrations {
+		if migration.complete != nil {
+			continue
 		}
-		if complete != nil && complete.CreateAt >= event.CreateAt {
-			spCompleteEvent = &storage_types.EventCompleteMigrationBucket{
-				Operator:                   complete.Operator.String(),
-				BucketName:                 complete.BucketName,
-				BucketId:                   math.NewUintFromBigInt(complete.BucketID.Big()),
-				GlobalVirtualGroupFamilyId: complete.GlobalVirtualGroupFamilyId,
-			}
-		}
-		if cancel != nil && cancel.CreateAt >= event.CreateAt && (complete == nil || cancel.CreateAt > complete.CreateAt) {
-			spCancelEvent = &storage_types.EventCancelMigrationBucket{
+		listed := &types.ListMigrateBucketEvents{Event: &storage_types.EventMigrationBucket{
+			Operator:       migration.event.Operator.String(),
+			BucketName:     migration.event.BucketName,
+			BucketId:       math.NewUintFromBigInt(migration.event.BucketID.Big()),
+			DstPrimarySpId: migration.event.DstPrimarySpId,
+		}, BlockId: uint64(migration.event.CreateAt)}
+		if cancel := migration.cancel; cancel != nil {
+			listed.CancelEvent = &storage_types.EventCancelMigrationBucket{
 				Operator:   cancel.Operator.String(),
 				BucketName: cancel.BucketName,
 				BucketId:   math.NewUintFromBigInt(cancel.BucketID.Big()),
 			}
 		}
-		if reject != nil && reject.CreateAt >= event.CreateAt && (complete == nil || reject.CreateAt > complete.CreateAt) {
-			spRejectEvent = &storage_types.EventRejectMigrateBucket{
+		if reject := migration.reject; reject != nil {
+			listed.RejectEvent = &storage_types.EventRejectMigrateBucket{
 				Operator:   reject.Operator.String(),
 				BucketName: reject.BucketName,
 				BucketId:   math.NewUintFromBigInt(reject.BucketID.Big()),
 			}
 		}
-		if spCompleteEvent == nil {
-			res = append(res, &types.ListMigrateBucketEvents{
-				Event:         spEvent,
-				RejectEvent:   spRejectEvent,
-				CompleteEvent: spCompleteEvent,
-				CancelEvent:   spCancelEvent,
-			})
-		}
+		res = append(res, listed)
 	}
 
-	resp = &types.GfSpListMigrateBucketEventsResponse{Events: res}
+	resp = &types.GfSpListMigrateBucketEventsResponse{Events: res, LastBlockId: lastBlock}
 	log.CtxInfow(ctx, "succeed to list migrate bucket events", "request", req, "response", resp)
 	return resp, nil
 }
@@ -265,7 +327,11 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 		return nil, ErrExceedBlockHeight
 	}
 	log.Debugw("GfSpListCompleteMigrationBucketEvents", "src_sp_id", req.SrcSpId, "block_id", req.BlockId)
-	filters = append(filters, model.CreateAtEqualFilter(int64(req.BlockId)))
+	lastBlock := req.BlockId
+	if req.UntilLatest {
+		lastBlock = latestBlock
+	}
+	filters = append(filters, model.CreateAtRangeFilter(int64(req.BlockId), int64(lastBlock)))
 	if completeEvents, err = r.baseApp.GfBsDB().ListCompleteMigrationBucket(req.SrcSpId, filters...); err != nil {
 		log.CtxErrorw(ctx, "failed to list complete migrate bucket events", "error", err)
 		return nil, err
@@ -288,7 +354,7 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 		res = append(res, spCompleteEvent)
 	}
 
-	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res}
+	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res, LastBlockId: lastBlock}
 	log.CtxInfow(ctx, "succeed to list complete migrate bucket events", "request", req, "response", resp)
 	return resp, nil
 }
@@ -503,66 +569,23 @@ func (r *MetadataModular) GfSpListSpExitEvents(ctx context.Context, req *types.G
 
 // GfSpGetSPMigratingBucketNumber get the latest active migrating bucket by specific sp
 func (r *MetadataModular) GfSpGetSPMigratingBucketNumber(ctx context.Context, req *types.GfSpGetSPMigratingBucketNumberRequest) (resp *types.GfSpGetSPMigratingBucketNumberResponse, err error) {
-	var (
-		events            []*model.EventMigrationBucket
-		completeEvents    []*model.EventCompleteMigrationBucket
-		cancelEvents      []*model.EventCancelMigrationBucket
-		rejectEvents      []*model.EventRejectMigrateBucket
-		eventsMap         map[common.Hash]*model.EventMigrationBucket
-		completeEventsMap map[common.Hash]*model.EventCompleteMigrationBucket
-		cancelEventsMap   map[common.Hash]*model.EventCancelMigrationBucket
-		rejectEventsMap   map[common.Hash]*model.EventRejectMigrateBucket
-		cancelFlag        bool
-		completeFlag      bool
-		rejectFlag        bool
-		count             uint64
-	)
+	var count uint64
 
 	ctx = log.Context(ctx, req)
 
-	events, completeEvents, cancelEvents, rejectEvents, err = r.baseApp.GfBsDB().ListMigrateBucketEvents(req.SpId)
+	events, completeEvents, cancelEvents, rejectEvents, err := r.baseApp.GfBsDB().ListMigrateBucketEvents(req.SpId)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list migrate bucket events", "error", err)
 		return nil, err
 	}
 
-	eventsMap = make(map[common.Hash]*model.EventMigrationBucket)
-	for _, e := range events {
-		eventsMap[e.BucketID] = e
+	migrations, err := r.latestBucketMigrations(ctx, events, completeEvents, cancelEvents, rejectEvents)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to find the ends of the bucket migrations", "error", err)
+		return nil, err
 	}
-
-	completeEventsMap = make(map[common.Hash]*model.EventCompleteMigrationBucket)
-	for _, e := range completeEvents {
-		completeEventsMap[e.BucketID] = e
-	}
-
-	cancelEventsMap = make(map[common.Hash]*model.EventCancelMigrationBucket)
-	for _, e := range cancelEvents {
-		cancelEventsMap[e.BucketID] = e
-	}
-
-	rejectEventsMap = make(map[common.Hash]*model.EventRejectMigrateBucket)
-	for _, e := range rejectEvents {
-		rejectEventsMap[e.BucketID] = e
-	}
-
-	for _, event := range eventsMap {
-		completeFlag = false
-		cancelFlag = false
-		rejectFlag = false
-		complete := completeEventsMap[event.BucketID]
-		cancel := cancelEventsMap[event.BucketID]
-		reject := rejectEventsMap[event.BucketID]
-		if complete != nil && complete.CreateAt >= event.CreateAt {
-			completeFlag = true
-		}
-		if cancel != nil && cancel.CreateAt >= event.CreateAt && complete == nil {
-			cancelFlag = true
-		}
-		if reject != nil && reject.CreateAt >= event.CreateAt && complete == nil {
-			rejectFlag = true
-		}
-		if !completeFlag && !cancelFlag && !rejectFlag && event != nil {
+	for _, migration := range migrations {
+		if !migration.ended() {
 			count++
 		}
 	}

@@ -263,6 +263,8 @@ type MigrateDB interface {
 	UpdateBucketMigrateGCSubscribeProgress(blockHeight uint64) error
 	// QueryBucketMigrateSubscribeProgress returns blockHeight which is called at startup.
 	QueryBucketMigrateSubscribeProgress() (uint64, error)
+	// QueryBucketMigrateGCSubscribeProgress returns blockHeight which is called at startup.
+	QueryBucketMigrateGCSubscribeProgress() (uint64, error)
 
 	// InsertSwapOutUnit is used to insert a swap out unit.
 	InsertSwapOutUnit(meta *SwapOutMeta) error
@@ -283,8 +285,8 @@ type MigrateDB interface {
 	UpdateMigrateGVGUnitLastMigrateObjectID(migrateKey string, lastMigrateObjectID uint64) error
 	// UpdateMigrateGVGRetryCount updates gvg unit retry time
 	UpdateMigrateGVGRetryCount(migrateKey string, retryTime int) error
-	// UpdateMigrateGVGMigratedBytesSize updates gvg unit retry time
-	UpdateMigrateGVGMigratedBytesSize(migrateKey string, migratedBytes uint64) error
+	// UpdateMigrateGVGProgress updates the last migrated object of the gvg unit together with the size migrated up to it.
+	UpdateMigrateGVGProgress(migrateKey string, lastMigratedObjectID, migratedBytes uint64) error
 	// QueryMigrateGVGUnit returns the gvg migrate unit info.
 	QueryMigrateGVGUnit(migrateKey string) (*MigrateGVGUnitMeta, error)
 	// ListMigrateGVGUnitsByBucketID is used to load at dest sp startup(bucket migrate).
@@ -292,13 +294,26 @@ type MigrateDB interface {
 	// DeleteMigrateGVGUnitsByBucketID is used to delete migrate gvg units at bucket migrate
 	DeleteMigrateGVGUnitsByBucketID(bucketID uint64) error
 
+	// StartBucketMigration replaces the MigrateBucketProgress of a bucket by the one of a migration that started at the
+	// block, which becomes its SubscribedBlockHeight.
+	StartBucketMigration(bucketID uint64, block uint64, migrateState int) error
 	// UpdateBucketMigrationProgress update MigrateBucketProgress migrate state.
 	UpdateBucketMigrationProgress(bucketID uint64, migrateState int) error
 	// UpdateBucketMigrationPreDeductedQuota update pre-deducted quota and migration state when src sp receives a preMigrateBucket request.
+	// The served bytes start from zero.
 	UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deductedQuota uint64, state int) error
-	// UpdateBucketMigrationRecoupQuota update RecoupQuota and the corresponding state in MigrateBucketProgress.
-	UpdateBucketMigrationRecoupQuota(bucketID uint64, recoupQuota uint64, state int) error
-	// UpdateBucketMigrationGCProgress update bucket migration gc progress
+	// AddBucketMigrationServedBytes adds to the served bytes of a bucket whose MigrateBucketProgress is in the state.
+	AddBucketMigrationServedBytes(bucketID uint64, servedBytes uint64, state int) error
+	// RecoupBucketMigrationQuota gives the pre-deducted quota of a bucket migration that was not served back to the
+	// traffic of yearMonth and saves it as RecoupQuota with the finished state in MigrateBucketProgress, in one
+	// transaction. It returns the quota that went back, and changes nothing unless the migration is in the state that
+	// follows the pre-deduction.
+	RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error)
+	// StartBucketMigrationGC saves that the gc of a bucket that has moved away from this sp has started. It returns
+	// false and changes nothing while the bucket has a migration to this sp that has not ended.
+	StartBucketMigrationGC(bucketID uint64) (bool, error)
+	// UpdateBucketMigrationGCProgress updates the gc progress of a bucket whose gc has started and is not finished. It
+	// changes nothing in any other state.
 	UpdateBucketMigrationGCProgress(progressMeta MigrateBucketProgressMeta) error
 	// UpdateBucketMigrationMigratingProgress update bucket migration migrating progress
 	UpdateBucketMigrationMigratingProgress(bucketID uint64, gvgUnits uint32, gvgUnitsFinished uint32) error

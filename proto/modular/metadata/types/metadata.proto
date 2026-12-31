@@ -807,6 +807,8 @@ message GfSpListMigrateBucketEventsRequest {
   uint64 block_id = 1;
   // sp_id is the unique identification for sp
   uint32 sp_id = 2;
+  // until_latest also lists the events of the blocks after block_id
+  bool until_latest = 3;
 }
 
 // ListMigrateBucketEvents is the combination of migrate bucket events
@@ -819,6 +821,8 @@ message ListMigrateBucketEvents {
   moca.storage.EventCompleteMigrationBucket complete_event = 3;
   // reject_event defines the reject migration bucket event
   moca.storage.EventRejectMigrateBucket reject_event = 4;
+  // block_id defines the block of the migration bucket event
+  uint64 block_id = 5;
 }
 
 // GfSpListMigrateBucketEventsResponse is response type for the
@@ -826,6 +830,8 @@ message ListMigrateBucketEvents {
 message GfSpListMigrateBucketEventsResponse {
   // ListMigrateBucketEvents is the combination of migrate bucket events
   repeated ListMigrateBucketEvents events = 1;
+  // last_block_id is the last block whose events are listed
+  uint64 last_block_id = 2;
 }
 
 // GfSpListCompleteMigrationBucketEventsRequest is request type for the
@@ -835,6 +841,8 @@ message GfSpListCompleteMigrationBucketEventsRequest {
   uint64 block_id = 1;
   // src_sp_id is the unique identification for sp
   uint32 src_sp_id = 2;
+  // until_latest also lists the events of the blocks after block_id
+  bool until_latest = 3;
 }
 
 // GfSpListCompleteMigrationBucketEventsResponse is response type for the
@@ -842,6 +850,8 @@ message GfSpListCompleteMigrationBucketEventsRequest {
 message GfSpListCompleteMigrationBucketEventsResponse {
   // complete_event defines the complete migration bucket event
   repeated moca.storage.EventCompleteMigrationBucket complete_events = 1;
+  // last_block_id is the last block whose events are listed
+  uint64 last_block_id = 2;
 }
 
 // GfSpListSwapOutEventsRequest is request type for the GfSpListSwapOutEvents

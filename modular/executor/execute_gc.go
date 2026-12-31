@@ -25,9 +25,6 @@ import (
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
-// errBucketMigrating says that nobody can tell yet which SP holds a slot, because the bucket of the object is migrating.
-var errBucketMigrating = errors.New("the bucket is migrating")
-
 type GCWorker struct {
 	e *ExecuteModular
 }
@@ -72,12 +69,15 @@ func (gc *GCWorker) deleteObjectSegmentsAndIntegrity(ctx context.Context, object
 	for segIdx := uint32(0); segIdx < segmentCount; segIdx++ {
 		pieceKey := gc.e.baseApp.PieceOp().SegmentPieceKey(objectInfo.Id.Uint64(), segIdx, objectInfo.Version)
 		deleteErr := gc.e.baseApp.PieceStore().DeletePiece(ctx, pieceKey)
-		log.CtxDebugw(ctx, "succeed to delete the primary sp segment", "object_info", objectInfo,
-			"piece_key", pieceKey, "error", deleteErr)
+		log.CtxDebugw(ctx, "delete the primary sp segment", "object_info", objectInfo, "piece_key", pieceKey, "error", deleteErr)
+		err = errors.Join(err, deleteErr)
 	}
-	deleteErr := gc.e.baseApp.GfSpDB().DeleteObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
-	log.CtxDebugw(ctx, "delete the object and integrity meta", "object_info", objectInfo, "error", deleteErr)
-	return nil
+	if err != nil {
+		return err // the integrity meta stays as long as a segment does
+	}
+	err = gc.e.baseApp.GfSpDB().DeleteObjectIntegrity(objectInfo.Id.Uint64(), piecestore.PrimarySPRedundancyIndex)
+	log.CtxDebugw(ctx, "delete the object and integrity meta", "object_info", objectInfo, "error", err)
+	return err
 }
 
 // deletePiece delete single piece if meta data or chain has object info
@@ -114,7 +114,7 @@ func (gc *GCWorker) deletePieceAndPieceChecksum(ctx context.Context, piece *spdb
 // gvgOnChain returns the gvg that the chain has for the object of the index. It returns nil if a piece of the slot may
 // still be needed: the chain doesn't have the object, the object is not sealed, or the slot is a secondary one and the
 // object is being updated or has another version. All versions of an object have the same primary SP, the one of the
-// bucket's family. It returns errBucketMigrating while the bucket is migrating.
+// bucket's family. It returns manager.ErrBucketMigrating while the bucket is migrating.
 func (gc *GCWorker) gvgOnChain(ctx context.Context, indexed *storagetypes.ObjectInfo, redundancyIndex int32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
 	// the bucket comes first: a migration that ends between the two queries has moved the object by the second one
 	bucketInfo, err := gc.e.baseApp.Consensus().QueryBucketInfo(ctx, indexed.GetBucketName())
@@ -129,7 +129,7 @@ func (gc *GCWorker) gvgOnChain(ctx context.Context, indexed *storagetypes.Object
 		return nil, err
 	}
 	if bucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
-		return nil, errBucketMigrating
+		return nil, manager.ErrBucketMigrating
 	}
 	otherVersion := objectInfo.GetIsUpdating() || objectInfo.GetVersion() != indexed.GetVersion()
 	if !objectInfo.Id.Equal(indexed.Id) || (otherVersion && redundancyIndex != piecestore.PrimarySPRedundancyIndex) {
@@ -177,7 +177,7 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 		return nil
 	}
 	if bucketInfo.GetBucketInfo().GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
-		return errBucketMigrating
+		return manager.ErrBucketMigrating
 	}
 
 	if slotHolder(gvg, redundancyIndex) == spID {
@@ -455,6 +455,10 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 		log.Errorw("failed to get bucket by bucket name", "bucket_id", bucketID, "error", err)
 		return
 	}
+	if bucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
+		err = manager.ErrBucketMigrating
+		return
+	}
 	vgfID := bucketInfo.GetGlobalVirtualGroupFamilyId()
 	log.CtxInfow(ctx, "begin to gc bucket migration by bucket id", "bucket_id", bucketID, "gvgList", gvgList, "vgfID", vgfID, "error", err)
 
@@ -478,9 +482,12 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 				objectInfo := obj.GetObject().GetObjectInfo()
 				startAfter = obj.GetObject().GetObjectInfo().Id.Uint64()
 				err = e.gcWorker.checkGVGMatchSP(ctx, objectInfo, piecestore.PrimarySPRedundancyIndex)
+				if err == manager.ErrBucketMigrating { // the other objects can't be decided either
+					return
+				}
 				if err == ErrInvalidRedundancyIndex {
 					err = e.gcWorker.deleteObjectSegmentsAndIntegrity(ctx, objectInfo)
-					log.CtxInfow(ctx, "succeed to delete objects by gvg and bucket for gc", "object", objectInfo, "error", err)
+					log.CtxInfow(ctx, "delete objects by gvg and bucket for gc", "object", objectInfo, "error", err)
 				}
 				if objectErr == nil {
 					objectErr = err
