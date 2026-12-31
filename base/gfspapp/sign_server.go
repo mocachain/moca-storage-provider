@@ -355,11 +355,11 @@ func (g *GfSpBaseApp) GfSpSign(ctx context.Context, req *gfspserver.GfSpSignRequ
 		txHash, err = g.signer.DelegateUpdateObjectContentEvm(ctx, t.DelegateUpdateObjectContent)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to delegate update object content", "error", err)
-			metrics.ReqCounter.WithLabelValues(SignerSuccessDelegateUpdateObjectContent).Inc()
+			metrics.ReqCounter.WithLabelValues(SignerFailureDelegateUpdateObjectContent).Inc()
 			metrics.ReqTime.WithLabelValues(SignerFailureDelegateUpdateObjectContent).Observe(time.Since(startTime).Seconds())
 		} else {
 			metrics.ReqCounter.WithLabelValues(SignerSuccessDelegateUpdateObjectContent).Inc()
-			metrics.ReqTime.WithLabelValues(SignerFailureDelegateUpdateObjectContent).Observe(time.Since(startTime).Seconds())
+			metrics.ReqTime.WithLabelValues(SignerSuccessDelegateUpdateObjectContent).Observe(time.Since(startTime).Seconds())
 		}
 	case *gfspserver.GfSpSignRequest_SealObjectInfoV2:
 		txHash, err = g.signer.SealObjectV2Evm(ctx, t.SealObjectInfoV2)
