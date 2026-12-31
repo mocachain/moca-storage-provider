@@ -99,6 +99,15 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 	if cfg.Chain.EvmSealsInFlight == 0 {
 		cfg.Chain.EvmSealsInFlight = gfspconfig.DefaultEvmSealsInFlight
 	}
+	if cfg.Chain.DelegatedTxWindowHours == 0 {
+		cfg.Chain.DelegatedTxWindowHours = gfspconfig.DefaultDelegatedTxWindowHours
+	}
+	if cfg.Chain.DelegatedTxTotal == 0 {
+		cfg.Chain.DelegatedTxTotal = gfspconfig.DefaultDelegatedTxTotal
+	}
+	if cfg.Chain.DelegatedTxPerAccount == 0 {
+		cfg.Chain.DelegatedTxPerAccount = min(gfspconfig.DefaultDelegatedTxPerAccount, cfg.Chain.DelegatedTxTotal)
+	}
 	if cfg.Chain.EvmGasMarginPercent > gfspconfig.MaxEvmGasMarginPercent {
 		return fmt.Errorf("EvmGasMarginPercent %d is above %d", cfg.Chain.EvmGasMarginPercent, gfspconfig.MaxEvmGasMarginPercent)
 	}
@@ -108,6 +117,17 @@ func DefaultSignerOptions(signer *SignModular, cfg *gfspconfig.GfSpConfig) error
 	if cfg.Chain.EvmSealsInFlight > gfspconfig.MaxEvmSealsInFlight {
 		return fmt.Errorf("EvmSealsInFlight %d is above %d", cfg.Chain.EvmSealsInFlight, gfspconfig.MaxEvmSealsInFlight)
 	}
+	if cfg.Chain.DelegatedTxWindowHours > gfspconfig.MaxDelegatedTxWindowHours {
+		return fmt.Errorf("DelegatedTxWindowHours %d is above %d", cfg.Chain.DelegatedTxWindowHours, gfspconfig.MaxDelegatedTxWindowHours)
+	}
+	if cfg.Chain.DelegatedTxTotal > gfspconfig.MaxDelegatedTxTotal {
+		return fmt.Errorf("DelegatedTxTotal %d is above %d", cfg.Chain.DelegatedTxTotal, gfspconfig.MaxDelegatedTxTotal)
+	}
+	if cfg.Chain.DelegatedTxPerAccount > cfg.Chain.DelegatedTxTotal {
+		return fmt.Errorf("DelegatedTxPerAccount %d is above DelegatedTxTotal %d", cfg.Chain.DelegatedTxPerAccount, cfg.Chain.DelegatedTxTotal)
+	}
+	signer.delegatedTxs.window = time.Duration(cfg.Chain.DelegatedTxWindowHours) * time.Hour
+	signer.delegatedTxs.perAccount, signer.delegatedTxs.total = cfg.Chain.DelegatedTxPerAccount, cfg.Chain.DelegatedTxTotal
 	if cfg.Chain.SealGasLimit == 0 {
 		cfg.Chain.SealGasLimit = DefaultSealGasLimit
 	}

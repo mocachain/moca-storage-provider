@@ -3,6 +3,7 @@ package signer
 import (
 	"context"
 	"net/http"
+	"time"
 
 	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -15,6 +16,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -43,6 +45,8 @@ var (
 	ErrDelegateCreateObjectOnChain        = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120020, "send DelegateCreateObject failed")
 	ErrUnexpectedFundDeposit              = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120021, "gvg deposit outside the expected bounds")
 	ErrForeignGVGDeposit                  = gfsperrors.Register(module.SignModularName, http.StatusBadRequest, 120022, "gvg deposit to a gvg of another storage provider")
+	ErrDelegatedTxAccountLimit            = gfsperrors.Register(module.SignModularName, http.StatusTooManyRequests, 120023, "the account has reached its limit of delegated transactions")
+	ErrDelegatedTxTotalLimit              = gfsperrors.Register(module.SignModularName, http.StatusTooManyRequests, 120024, "the storage provider has reached its limit of delegated transactions")
 )
 
 var _ module.Signer = &SignModular{}
@@ -50,6 +54,8 @@ var _ module.Signer = &SignModular{}
 type SignModular struct {
 	baseApp *gfspapp.GfSpBaseApp
 	client  *MocaChainSignClient
+
+	delegatedTxs delegatedTxLimit
 }
 
 func (s *SignModular) Name() string {
@@ -404,19 +410,46 @@ func (s *SignModular) DeleteGlobalVirtualGroupEvm(ctx context.Context, deleteGVG
 	return s.client.DeleteGlobalVirtualGroupEvm(ctx, SignOperator, deleteGVG)
 }
 
+// takeDelegatedTx counts a transaction that the operator account sends for the account, or refuses it at a limit.
+func (s *SignModular) takeDelegatedTx(ctx context.Context, account string) error {
+	err := s.delegatedTxs.take(account, time.Now)
+	switch err {
+	case ErrDelegatedTxAccountLimit:
+		metrics.ReqCounter.WithLabelValues("signer_delegated_account_limit").Inc()
+	case ErrDelegatedTxTotalLimit:
+		metrics.ReqCounter.WithLabelValues("signer_delegated_total_limit").Inc()
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "refuse a delegated transaction", "account", account, "error", err)
+	}
+	return err
+}
+
 func (s *SignModular) DelegateUpdateObjectContent(ctx context.Context, msg *storagetypes.MsgDelegateUpdateObjectContent) (string, error) {
+	if err := s.takeDelegatedTx(ctx, msg.GetUpdater()); err != nil {
+		return "", err
+	}
 	return s.client.DelegateUpdateObjectContent(ctx, SignOperator, msg)
 }
 
 func (s *SignModular) DelegateUpdateObjectContentEvm(ctx context.Context, msg *storagetypes.MsgDelegateUpdateObjectContent) (string, error) {
+	if err := s.takeDelegatedTx(ctx, msg.GetUpdater()); err != nil {
+		return "", err
+	}
 	return s.client.DelegateUpdateObjectContentEvm(ctx, SignOperator, msg)
 }
 
 func (s *SignModular) DelegateCreateObject(ctx context.Context, msg *storagetypes.MsgDelegateCreateObject) (string, error) {
+	if err := s.takeDelegatedTx(ctx, msg.GetCreator()); err != nil {
+		return "", err
+	}
 	return s.client.DelegateCreateObject(ctx, SignOperator, msg)
 }
 
 func (s *SignModular) DelegateCreateObjectEvm(ctx context.Context, msg *storagetypes.MsgDelegateCreateObject) (string, error) {
+	if err := s.takeDelegatedTx(ctx, msg.GetCreator()); err != nil {
+		return "", err
+	}
 	return s.client.DelegateCreateObjectEvm(ctx, SignOperator, msg)
 }
 

@@ -136,6 +136,25 @@ of such rows again and cannot remove the rows. Before going back to one, set `Ev
 restart, and wait until `moca-sp signer-evm list` shows no optimistic row. If rows are left, a later
 upgrade settles them.
 
+### Delegated creates and updates
+
+For a delegated upload or a folder, the operator account sends the create or update transaction and pays
+for it. Three settings limit how many it sends:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `[Chain] DelegatedTxWindowHours` | 24 | The hours in which both limits are counted: 1 for an hour, 24 for a day, at most 24 |
+| `[Chain] DelegatedTxPerAccount` | 1000 | Creates and updates for one account within the window, at most `DelegatedTxTotal` |
+| `[Chain] DelegatedTxTotal` | 100000 | Creates and updates for all accounts within the window, at most 200000. The default is about one in each block of a day |
+
+- With a shorter window, set the two limits for it as well.
+- Above a limit the client gets status 429, with code 120023 for the account and 120024 for the storage
+  provider. The account can still create or update the object with a transaction of its own.
+- Each request that reaches the signer counts, also one whose transaction fails.
+- The count is in the memory of the signer: it covers all gateways, and starts again when the signer does.
+- Each refusal raises the counter `request_qps`, with the label `signer_delegated_account_limit` or
+  `signer_delegated_total_limit`. Set an alert on the second one.
+
 ### Chain requirement and rollout order
 
 Estimating storage calls needs a moca v2 chain that includes
