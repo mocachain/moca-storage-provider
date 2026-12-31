@@ -209,16 +209,6 @@ func (plan *BucketMigrateExecutePlan) storeToDB() error {
 	return nil
 }
 
-// UpdateMigrateGVGLastMigratedObjectID persistent user updates and periodic progress reporting by Executor
-func (plan *BucketMigrateExecutePlan) UpdateMigrateGVGLastMigratedObjectID(migrateKey string, lastMigratedObjectID uint64) error {
-	err := plan.manager.baseApp.GfSpDB().UpdateMigrateGVGUnitLastMigrateObjectID(migrateKey, lastMigratedObjectID)
-	if err != nil {
-		log.Errorw("failed to update migrate gvg progress", "migrate_key", migrateKey, "error", err)
-		return err
-	}
-	return nil
-}
-
 func (plan *BucketMigrateExecutePlan) UpdateMigrateGVGRetryCount(migrateKey string, retryTime int) error {
 	err := plan.manager.baseApp.GfSpDB().UpdateMigrateGVGRetryCount(migrateKey, retryTime)
 	if err != nil {
@@ -1554,49 +1544,46 @@ func (s *BucketMigrateScheduler) UpdateMigrateProgress(task task.MigrateGVGTask)
 	}
 	migrateKey := MakeBucketMigrateKey(migrateExecuteUnit.BucketID, migrateExecuteUnit.SrcGVG.GetId())
 
-	if err = executePlan.manager.baseApp.GfSpDB().UpdateMigrateGVGMigratedBytesSize(migrateKey, task.GetMigratedBytesSize()); err != nil {
-		log.Errorw("update migrate gvg migrated bytes size", "migrate_key", migrateKey, "migrated_bytes", task.GetMigratedBytesSize(), "error", err)
+	// The report task from executor keeps track of the err when acquiring data from the src SP, if a gvg's migration
+	// continuously fails(The LastMigratedObjectID stays still); it will send a tx to reject the migration
+	if !task.GetFinished() && runErr != nil {
+		log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", runErr)
+		migrateGVGUnit, queryErr := executePlan.QueryMigrateGVG(migrateKey)
+		if queryErr != nil {
+			log.Errorw("failed to query migrate gvg unit", "error", queryErr)
+			return queryErr
+		}
+		log.Debugw("migrateGVGUnit", "migrate_key", migrateKey, "migrateGVGUnit", migrateGVGUnit)
+		if task.GetLastMigratedObjectID() == migrateGVGUnit.LastMigratedObjectID {
+			if migrateGVGUnit.RetryTime+1 >= migrateGVGTaskMaxRetry {
+				if err = executePlan.rejectBucketMigration(); err != nil {
+					log.Errorw("failed to send reject bucket migration tx to chain", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
+					return err
+				}
+				return nil
+			}
+			if err = executePlan.UpdateMigrateGVGRetryCount(migrateKey, migrateGVGUnit.RetryTime+1); err != nil {
+				log.Errorw("failed to update migrate gvg retry count", "migrate_key", migrateKey, "error", err)
+				return err
+			}
+			return nil
+		}
+	}
+
+	// a task that goes on from the last migrated object counts on from the size up to it
+	if err = executePlan.manager.baseApp.GfSpDB().UpdateMigrateGVGProgress(migrateKey, task.GetLastMigratedObjectID(), task.GetMigratedBytesSize()); err != nil {
+		log.Errorw("failed to update migrate gvg progress", "migrate_key", migrateKey, "last_migrated_object_id", task.GetLastMigratedObjectID(),
+			"migrated_bytes", task.GetMigratedBytesSize(), "error", err)
 		return err
 	}
+	migrateExecuteUnit.LastMigratedObjectID = task.GetLastMigratedObjectID()
+	migrateExecuteUnit.MigratedBytesSize = task.GetMigratedBytesSize()
 
 	if task.GetFinished() {
 		if err = executePlan.updateMigrateGVGStatus(migrateKey, task, migrateExecuteUnit, Migrated); err != nil {
 			log.Errorw("failed to update migrate gvg status", "migrate_key", migrateKey, "error", err)
 			return err
 		}
-	} else {
-		// The report task from executor keeps track of the err when acquiring data from the src SP, if a gvg's migration
-		// continuously fails(The LastMigratedObjectID stays still); it will send a tx to reject the migration
-		if runErr != nil {
-			log.Errorw("report migrate progress task", "migrate_key", migrateKey, "error", runErr)
-			migrateGVGUnit, queryErr := executePlan.QueryMigrateGVG(migrateKey)
-			if queryErr != nil {
-				log.Errorw("failed to query migrate gvg unit", "error", queryErr)
-				return queryErr
-			}
-			log.Debugw("migrateGVGUnit", "migrate_key", migrateKey, "migrateGVGUnit", migrateGVGUnit)
-			if task.GetLastMigratedObjectID() == migrateGVGUnit.LastMigratedObjectID {
-				if migrateGVGUnit.RetryTime+1 >= migrateGVGTaskMaxRetry {
-					if err = executePlan.rejectBucketMigration(); err != nil {
-						log.Errorw("failed to send reject bucket migration tx to chain", "error", err, "migrateExecuteUnit", migrateExecuteUnit)
-						return err
-					}
-					return nil
-				}
-				if err = executePlan.UpdateMigrateGVGRetryCount(migrateKey, migrateGVGUnit.RetryTime+1); err != nil {
-					log.Errorw("failed to update migrate gvg retry count", "migrate_key", migrateKey, "error", err)
-					return err
-				}
-				return nil
-			}
-		}
-		err = executePlan.UpdateMigrateGVGLastMigratedObjectID(migrateKey, task.GetLastMigratedObjectID())
-		if err != nil {
-			log.Errorw("failed to update migrate gvg last migrate object id", "migrate_key", migrateKey, "error", err)
-			return err
-		}
-		migrateExecuteUnit.LastMigratedObjectID = task.GetLastMigratedObjectID()
-		migrateExecuteUnit.MigratedBytesSize = task.GetMigratedBytesSize()
 	}
 	return nil
 }

@@ -666,6 +666,27 @@ func TestSpDBImpl_UpdateMigrateGVGUnitLastMigrateObjectIDFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), mockDBInternalError.Error())
 }
 
+func TestSpDBImpl_UpdateMigrateGVGProgressSuccess(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `migrate_gvg` SET `last_migrated_object_id`=?,`migrated_bytes_size`=? WHERE migrate_key = ?").
+		WithArgs(uint64(25), uint64(300), "mockMigrateKey").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	assert.Nil(t, s.UpdateMigrateGVGProgress("mockMigrateKey", 25, 300))
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestSpDBImpl_UpdateMigrateGVGProgressFailure(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `migrate_gvg` SET `last_migrated_object_id`=?,`migrated_bytes_size`=? WHERE migrate_key = ?").
+		WillReturnError(mockDBInternalError)
+	mock.ExpectRollback()
+	err := s.UpdateMigrateGVGProgress("mockMigrateKey", 25, 300)
+	assert.ErrorContains(t, err, mockDBInternalError.Error())
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
 func TestSpDBImpl_QueryMigrateGVGUnitSuccess(t *testing.T) {
 	migrateKey := "mockMigrateKey"
 	m := &spdb.MigrateGVGUnitMeta{

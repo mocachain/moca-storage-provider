@@ -1709,18 +1709,18 @@ func (mr *MockSPDBMockRecorder) UpdateIntegrityMeta(integrity any) *gomock.Call 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).UpdateIntegrityMeta), integrity)
 }
 
-// UpdateMigrateGVGMigratedBytesSize mocks base method.
-func (m *MockSPDB) UpdateMigrateGVGMigratedBytesSize(migrateKey string, migratedBytes uint64) error {
+// UpdateMigrateGVGProgress mocks base method.
+func (m *MockSPDB) UpdateMigrateGVGProgress(migrateKey string, lastMigratedObjectID, migratedBytes uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateMigrateGVGMigratedBytesSize", migrateKey, migratedBytes)
+	ret := m.ctrl.Call(m, "UpdateMigrateGVGProgress", migrateKey, lastMigratedObjectID, migratedBytes)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// UpdateMigrateGVGMigratedBytesSize indicates an expected call of UpdateMigrateGVGMigratedBytesSize.
-func (mr *MockSPDBMockRecorder) UpdateMigrateGVGMigratedBytesSize(migrateKey, migratedBytes any) *gomock.Call {
+// UpdateMigrateGVGProgress indicates an expected call of UpdateMigrateGVGProgress.
+func (mr *MockSPDBMockRecorder) UpdateMigrateGVGProgress(migrateKey, lastMigratedObjectID, migratedBytes any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMigrateGVGMigratedBytesSize", reflect.TypeOf((*MockSPDB)(nil).UpdateMigrateGVGMigratedBytesSize), migrateKey, migratedBytes)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMigrateGVGProgress", reflect.TypeOf((*MockSPDB)(nil).UpdateMigrateGVGProgress), migrateKey, lastMigratedObjectID, migratedBytes)
 }
 
 // UpdateMigrateGVGRetryCount mocks base method.
@@ -3569,18 +3569,18 @@ func (mr *MockMigrateDBMockRecorder) UpdateBucketMigrationProgress(bucketID, mig
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBucketMigrationProgress", reflect.TypeOf((*MockMigrateDB)(nil).UpdateBucketMigrationProgress), bucketID, migrateState)
 }
 
-// UpdateMigrateGVGMigratedBytesSize mocks base method.
-func (m *MockMigrateDB) UpdateMigrateGVGMigratedBytesSize(migrateKey string, migratedBytes uint64) error {
+// UpdateMigrateGVGProgress mocks base method.
+func (m *MockMigrateDB) UpdateMigrateGVGProgress(migrateKey string, lastMigratedObjectID, migratedBytes uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateMigrateGVGMigratedBytesSize", migrateKey, migratedBytes)
+	ret := m.ctrl.Call(m, "UpdateMigrateGVGProgress", migrateKey, lastMigratedObjectID, migratedBytes)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// UpdateMigrateGVGMigratedBytesSize indicates an expected call of UpdateMigrateGVGMigratedBytesSize.
-func (mr *MockMigrateDBMockRecorder) UpdateMigrateGVGMigratedBytesSize(migrateKey, migratedBytes any) *gomock.Call {
+// UpdateMigrateGVGProgress indicates an expected call of UpdateMigrateGVGProgress.
+func (mr *MockMigrateDBMockRecorder) UpdateMigrateGVGProgress(migrateKey, lastMigratedObjectID, migratedBytes any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMigrateGVGMigratedBytesSize", reflect.TypeOf((*MockMigrateDB)(nil).UpdateMigrateGVGMigratedBytesSize), migrateKey, migratedBytes)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMigrateGVGProgress", reflect.TypeOf((*MockMigrateDB)(nil).UpdateMigrateGVGProgress), migrateKey, lastMigratedObjectID, migratedBytes)
 }
 
 // UpdateMigrateGVGRetryCount mocks base method.

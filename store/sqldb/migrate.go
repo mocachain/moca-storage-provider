@@ -411,11 +411,12 @@ func (s *SpDBImpl) UpdateMigrateGVGRetryCount(migrateKey string, retryTime int) 
 	return nil
 }
 
-func (s *SpDBImpl) UpdateMigrateGVGMigratedBytesSize(migrateKey string, migrateBytes uint64) error {
+func (s *SpDBImpl) UpdateMigrateGVGProgress(migrateKey string, lastMigratedObjectID, migratedBytes uint64) error {
 	if result := s.db.Model(&MigrateGVGTable{}).Where("migrate_key = ?", migrateKey).Updates(&MigrateGVGTable{
-		MigratedBytesSize: migrateBytes,
+		LastMigratedObjectID: lastMigratedObjectID,
+		MigratedBytesSize:    migratedBytes,
 	}); result.Error != nil {
-		return fmt.Errorf("failed to update migrate gvg migrated bytes size: %s", result.Error)
+		return fmt.Errorf("failed to update migrate gvg progress: %s", result.Error)
 	}
 	return nil
 }

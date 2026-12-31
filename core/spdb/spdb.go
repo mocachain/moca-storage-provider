@@ -285,8 +285,8 @@ type MigrateDB interface {
 	UpdateMigrateGVGUnitLastMigrateObjectID(migrateKey string, lastMigrateObjectID uint64) error
 	// UpdateMigrateGVGRetryCount updates gvg unit retry time
 	UpdateMigrateGVGRetryCount(migrateKey string, retryTime int) error
-	// UpdateMigrateGVGMigratedBytesSize updates gvg unit retry time
-	UpdateMigrateGVGMigratedBytesSize(migrateKey string, migratedBytes uint64) error
+	// UpdateMigrateGVGProgress updates the last migrated object of the gvg unit together with the size migrated up to it.
+	UpdateMigrateGVGProgress(migrateKey string, lastMigratedObjectID, migratedBytes uint64) error
 	// QueryMigrateGVGUnit returns the gvg migrate unit info.
 	QueryMigrateGVGUnit(migrateKey string) (*MigrateGVGUnitMeta, error)
 	// ListMigrateGVGUnitsByBucketID is used to load at dest sp startup(bucket migrate).

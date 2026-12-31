@@ -458,10 +458,18 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 
 var errNotAsked = errors.New("the source sp is not asked in this round")
 
-// When the report of a copied gvg can't be saved, the gvg gets another task, which goes on from the last saved object.
+// When the report of a copied gvg can't be saved, the gvg gets another task, which goes on from the last saved object
+// with the size up to it.
 func TestUpdateMigrateProgressSchedulesAnUnsavedGVGAgain(t *testing.T) {
-	for _, failing := range []string{"the size", "the status"} {
-		t.Run(failing, func(t *testing.T) {
+	for _, tt := range []struct {
+		failing              string
+		progressErr          error
+		wantObject, wantSize uint64
+	}{
+		{failing: "the progress", progressErr: mockErr, wantObject: 40, wantSize: 300},
+		{failing: "the status", wantObject: 90, wantSize: 500},
+	} {
+		t.Run(tt.failing, func(t *testing.T) {
 			manager := setup(t)
 			manager.migrateGVGQueue = gfsptqueue.NewGfSpTQueueWithLimit("migrate-gvg-test", 16)
 			db := spdb.NewMockSPDB(gomock.NewController(t))
@@ -486,8 +494,7 @@ func TestUpdateMigrateProgressSchedulesAnUnsavedGVGAgain(t *testing.T) {
 			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrating)).Return(nil).Times(2)
 			db.EXPECT().UpdateBucketMigrationProgress(uint64(7), gomock.Any()).Return(nil).Times(2)
 			plan.schedule()
-			db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(300)).Return(nil)
-			db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(gomock.Any(), uint64(40)).Return(nil)
+			db.EXPECT().UpdateMigrateGVGProgress(gomock.Any(), uint64(40), uint64(300)).Return(nil)
 			report := queued()
 			report.SetLastMigratedObjectID(40)
 			report.SetMigratedBytesSize(300)
@@ -497,10 +504,8 @@ func TestUpdateMigrateProgressSchedulesAnUnsavedGVGAgain(t *testing.T) {
 			report.SetLastMigratedObjectID(90)
 			report.SetMigratedBytesSize(500)
 			report.SetFinished(true)
-			if failing == "the size" {
-				db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(500)).Return(mockErr)
-			} else {
-				db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), uint64(500)).Return(nil)
+			db.EXPECT().UpdateMigrateGVGProgress(gomock.Any(), uint64(90), uint64(500)).Return(tt.progressErr)
+			if tt.progressErr == nil {
 				db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(mockErr)
 			}
 			require.ErrorIs(t, s.UpdateMigrateProgress(report), mockErr)
@@ -509,8 +514,8 @@ func TestUpdateMigrateProgressSchedulesAnUnsavedGVGAgain(t *testing.T) {
 			plan.schedule()
 			again := queued()
 			require.False(t, again.GetFinished())
-			require.Equal(t, uint64(40), again.GetLastMigratedObjectID())
-			require.Equal(t, uint64(300), again.GetMigratedBytesSize())
+			require.Equal(t, tt.wantObject, again.GetLastMigratedObjectID())
+			require.Equal(t, tt.wantSize, again.GetMigratedBytesSize())
 		})
 	}
 }
@@ -550,8 +555,7 @@ func TestHandleMigrateGVGTaskOfAnotherMigration(t *testing.T) {
 	pushed := manager.migrateGVGQueue.PopByKey(key).(*gfsptask.GfSpMigrateGVGTask)
 	require.NoError(t, manager.migrateGVGQueue.Push(pushed))
 	pushed.SetLastMigratedObjectID(10)
-	db.EXPECT().UpdateMigrateGVGMigratedBytesSize(unit.Key(), uint64(0)).Return(nil)
-	db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(unit.Key(), uint64(10)).Return(nil)
+	db.EXPECT().UpdateMigrateGVGProgress(unit.Key(), uint64(10), uint64(0)).Return(nil)
 	require.NoError(t, manager.HandleMigrateGVGTask(context.Background(), pushed))
 	require.Equal(t, uint64(10), unit.LastMigratedObjectID)
 }
@@ -652,8 +656,7 @@ func TestUpdateMigrateProgressCountsRunsWithoutACopiedObject(t *testing.T) {
 		copied := saved
 		return &copied, nil
 	}).AnyTimes()
-	db.EXPECT().UpdateMigrateGVGMigratedBytesSize(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	db.EXPECT().UpdateMigrateGVGUnitLastMigrateObjectID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, id uint64) error {
+	db.EXPECT().UpdateMigrateGVGProgress(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, id, _ uint64) error {
 		saved.LastMigratedObjectID = id
 		return nil
 	}).AnyTimes()
