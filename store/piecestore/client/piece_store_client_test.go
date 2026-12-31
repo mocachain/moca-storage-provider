@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
@@ -82,6 +83,42 @@ func TestGetPieceSuccessfully(t *testing.T) {
 	data, err := client.GetPiece(context.Background(), "mock", 0, 0)
 	assert.Nil(t, err)
 	assert.Equal(t, []byte("golang"), data)
+}
+
+// readCloser counts how often it is closed.
+type readCloser struct {
+	io.Reader
+	closed int
+}
+
+func (r *readCloser) Close() error {
+	r.closed++
+	return nil
+}
+
+func TestGetPieceClosesReader(t *testing.T) {
+	readErr := errors.New("connection reset")
+	for name, tc := range map[string]struct {
+		body    io.Reader
+		want    []byte
+		wantErr error
+	}{
+		"whole piece":     {body: strings.NewReader("golang"), want: []byte("golang")},
+		"read error":      {body: io.MultiReader(strings.NewReader("go"), iotest.ErrReader(readErr)), wantErr: readErr},
+		"nothing to read": {body: strings.NewReader(""), want: []byte{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := &readCloser{Reader: tc.body}
+			p := piece.NewMockPieceAPI(gomock.NewController(t))
+			p.EXPECT().Get(gomock.Any(), "piece", int64(0), int64(-1)).Return(reader, nil)
+
+			data, err := (&StoreClient{ps: p}).GetPiece(context.Background(), "piece", 0, -1)
+
+			assert.Equal(t, tc.want, data)
+			assert.Equal(t, tc.wantErr, err)
+			assert.Equal(t, 1, reader.closed)
+		})
+	}
 }
 
 func TestGetPieceFailedToGet(t *testing.T) {

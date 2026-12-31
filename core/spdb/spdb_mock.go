@@ -314,6 +314,20 @@ func (mr *MockSPDBMockRecorder) DeleteRecoverFailedObject(objectID any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRecoverFailedObject", reflect.TypeOf((*MockSPDB)(nil).DeleteRecoverFailedObject), objectID)
 }
 
+// DeleteRecoverFailedObjectsByGVG mocks base method.
+func (m *MockSPDB) DeleteRecoverFailedObjectsByGVG(gvgID uint32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteRecoverFailedObjectsByGVG", gvgID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteRecoverFailedObjectsByGVG indicates an expected call of DeleteRecoverFailedObjectsByGVG.
+func (mr *MockSPDBMockRecorder) DeleteRecoverFailedObjectsByGVG(gvgID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRecoverFailedObjectsByGVG", reflect.TypeOf((*MockSPDB)(nil).DeleteRecoverFailedObjectsByGVG), gvgID)
+}
+
 // DeleteRecoverGVGStats mocks base method.
 func (m *MockSPDB) DeleteRecoverGVGStats(gvgID uint32) error {
 	m.ctrl.T.Helper()
@@ -677,18 +691,18 @@ func (mr *MockSPDBMockRecorder) GetRecoverFailedObject(objectID any) *gomock.Cal
 }
 
 // GetRecoverFailedObjects mocks base method.
-func (m *MockSPDB) GetRecoverFailedObjects(retry, limit uint32) ([]*RecoverFailedObject, error) {
+func (m *MockSPDB) GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*RecoverFailedObject, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", retry, limit)
+	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", gvgIDs, retry, limit)
 	ret0, _ := ret[0].([]*RecoverFailedObject)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetRecoverFailedObjects indicates an expected call of GetRecoverFailedObjects.
-func (mr *MockSPDBMockRecorder) GetRecoverFailedObjects(retry, limit any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) GetRecoverFailedObjects(gvgIDs, retry, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockSPDB)(nil).GetRecoverFailedObjects), retry, limit)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockSPDB)(nil).GetRecoverFailedObjects), gvgIDs, retry, limit)
 }
 
 // GetRecoverFailedObjectsByRetryTime mocks base method.
@@ -1148,6 +1162,21 @@ func (mr *MockSPDBMockRecorder) ListOldVersion(afterID, replacedAt, limit any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListOldVersion", reflect.TypeOf((*MockSPDB)(nil).ListOldVersion), afterID, replacedAt, limit)
 }
 
+// ListRecoverGVGStats mocks base method.
+func (m *MockSPDB) ListRecoverGVGStats() ([]*RecoverGVGStats, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListRecoverGVGStats")
+	ret0, _ := ret[0].([]*RecoverGVGStats)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListRecoverGVGStats indicates an expected call of ListRecoverGVGStats.
+func (mr *MockSPDBMockRecorder) ListRecoverGVGStats() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRecoverGVGStats", reflect.TypeOf((*MockSPDB)(nil).ListRecoverGVGStats))
+}
+
 // ListReplicatePieceChecksumByObjectIDRange mocks base method.
 func (m *MockSPDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID int64) ([]*GCPieceMeta, error) {
 	m.ctrl.T.Helper()
@@ -1161,6 +1190,21 @@ func (m *MockSPDB) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endO
 func (mr *MockSPDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange(startObjectID, endObjectID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceChecksumByObjectIDRange", reflect.TypeOf((*MockSPDB)(nil).ListReplicatePieceChecksumByObjectIDRange), startObjectID, endObjectID)
+}
+
+// ListReplicatePieceSegments mocks base method.
+func (m *MockSPDB) ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListReplicatePieceSegments", objectID, redundancyIdx, version)
+	ret0, _ := ret[0].([]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListReplicatePieceSegments indicates an expected call of ListReplicatePieceSegments.
+func (mr *MockSPDBMockRecorder) ListReplicatePieceSegments(objectID, redundancyIdx, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceSegments", reflect.TypeOf((*MockSPDB)(nil).ListReplicatePieceSegments), objectID, redundancyIdx, version)
 }
 
 // ListShadowIntegrityMeta mocks base method.
@@ -2337,6 +2381,21 @@ func (mr *MockSignatureDBMockRecorder) ListReplicatePieceChecksumByObjectIDRange
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceChecksumByObjectIDRange", reflect.TypeOf((*MockSignatureDB)(nil).ListReplicatePieceChecksumByObjectIDRange), startObjectID, endObjectID)
 }
 
+// ListReplicatePieceSegments mocks base method.
+func (m *MockSignatureDB) ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListReplicatePieceSegments", objectID, redundancyIdx, version)
+	ret0, _ := ret[0].([]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListReplicatePieceSegments indicates an expected call of ListReplicatePieceSegments.
+func (mr *MockSignatureDBMockRecorder) ListReplicatePieceSegments(objectID, redundancyIdx, version any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListReplicatePieceSegments", reflect.TypeOf((*MockSignatureDB)(nil).ListReplicatePieceSegments), objectID, redundancyIdx, version)
+}
+
 // ListShadowIntegrityMeta mocks base method.
 func (m *MockSignatureDB) ListShadowIntegrityMeta(afterObjectID uint64, afterRedundancyIndex int32) ([]*ShadowIntegrityMeta, error) {
 	m.ctrl.T.Helper()
@@ -3500,6 +3559,20 @@ func (mr *MockExitRecoverDBMockRecorder) DeleteRecoverFailedObject(objectID any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRecoverFailedObject", reflect.TypeOf((*MockExitRecoverDB)(nil).DeleteRecoverFailedObject), objectID)
 }
 
+// DeleteRecoverFailedObjectsByGVG mocks base method.
+func (m *MockExitRecoverDB) DeleteRecoverFailedObjectsByGVG(gvgID uint32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteRecoverFailedObjectsByGVG", gvgID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteRecoverFailedObjectsByGVG indicates an expected call of DeleteRecoverFailedObjectsByGVG.
+func (mr *MockExitRecoverDBMockRecorder) DeleteRecoverFailedObjectsByGVG(gvgID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRecoverFailedObjectsByGVG", reflect.TypeOf((*MockExitRecoverDB)(nil).DeleteRecoverFailedObjectsByGVG), gvgID)
+}
+
 // DeleteRecoverGVGStats mocks base method.
 func (m *MockExitRecoverDB) DeleteRecoverGVGStats(gvgID uint32) error {
 	m.ctrl.T.Helper()
@@ -3530,18 +3603,18 @@ func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObject(objectID any) *g
 }
 
 // GetRecoverFailedObjects mocks base method.
-func (m *MockExitRecoverDB) GetRecoverFailedObjects(retry, limit uint32) ([]*RecoverFailedObject, error) {
+func (m *MockExitRecoverDB) GetRecoverFailedObjects(gvgIDs []uint32, retry, limit uint32) ([]*RecoverFailedObject, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", retry, limit)
+	ret := m.ctrl.Call(m, "GetRecoverFailedObjects", gvgIDs, retry, limit)
 	ret0, _ := ret[0].([]*RecoverFailedObject)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetRecoverFailedObjects indicates an expected call of GetRecoverFailedObjects.
-func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObjects(retry, limit any) *gomock.Call {
+func (mr *MockExitRecoverDBMockRecorder) GetRecoverFailedObjects(gvgIDs, retry, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockExitRecoverDB)(nil).GetRecoverFailedObjects), retry, limit)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRecoverFailedObjects", reflect.TypeOf((*MockExitRecoverDB)(nil).GetRecoverFailedObjects), gvgIDs, retry, limit)
 }
 
 // GetRecoverFailedObjectsByRetryTime mocks base method.
@@ -3586,6 +3659,21 @@ func (m *MockExitRecoverDB) InsertRecoverFailedObject(object *RecoverFailedObjec
 func (mr *MockExitRecoverDBMockRecorder) InsertRecoverFailedObject(object any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertRecoverFailedObject", reflect.TypeOf((*MockExitRecoverDB)(nil).InsertRecoverFailedObject), object)
+}
+
+// ListRecoverGVGStats mocks base method.
+func (m *MockExitRecoverDB) ListRecoverGVGStats() ([]*RecoverGVGStats, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListRecoverGVGStats")
+	ret0, _ := ret[0].([]*RecoverGVGStats)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListRecoverGVGStats indicates an expected call of ListRecoverGVGStats.
+func (mr *MockExitRecoverDBMockRecorder) ListRecoverGVGStats() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRecoverGVGStats", reflect.TypeOf((*MockExitRecoverDB)(nil).ListRecoverGVGStats))
 }
 
 // SetRecoverGVGStats mocks base method.

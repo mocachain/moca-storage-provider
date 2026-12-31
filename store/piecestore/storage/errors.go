@@ -20,4 +20,6 @@ var (
 	ErrNoPermissionAccessBucket = errors.New("deny access bucket")
 	// ErrInvalidChecksum defines unparseable checksum metadata error
 	ErrInvalidChecksum = errors.New("invalid crc32c checksum metadata")
+	// ErrChecksumMismatch defines the error of data that does not match its checksum metadata
+	ErrChecksumMismatch = errors.New("failed to verify checksum")
 )

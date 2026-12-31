@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -13,8 +14,10 @@ import (
 
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/module"
@@ -85,6 +88,9 @@ type ManageModular struct {
 	downloadQueue      taskqueue.TQueueOnStrategy
 	challengeQueue     taskqueue.TQueueOnStrategy
 	recoveryQueue      taskqueue.TQueueOnStrategyWithLimit
+	recoveryQueueMux   sync.Mutex
+	recoveryHandedOut  map[task.TKey]task.Task // taken out of recoveryQueue until an executor has the task
+	recoveryDropped    map[task.Task]struct{}  // dropped while they were handed out
 	migrateGVGQueue    taskqueue.TQueueOnStrategyWithLimit
 	migrateGVGQueueMux sync.Mutex
 
@@ -142,6 +148,8 @@ type ManageModular struct {
 
 	recoveryFailedList []string
 
+	recoverRecordMux sync.Mutex // held while the progress record or the failed objects of a recovered GVG are written or deleted
+
 	recoverMtx      sync.RWMutex
 	recoveryTaskMap map[string]string
 
@@ -196,6 +204,9 @@ func (m *ManageModular) Start(ctx context.Context) error {
 	}
 	m.scope = scope
 	if err = m.LoadTaskFromDB(); err != nil {
+		return err
+	}
+	if err = m.resumeRecoveries(); err != nil {
 		return err
 	}
 	m.gvgBlackList = make(map[uint32]struct{}, 0)
@@ -663,7 +674,7 @@ func (m *ManageModular) TaskUploading(ctx context.Context, task task.Task) bool 
 }
 
 func (m *ManageModular) TaskRecovering(ctx context.Context, task task.Task) bool {
-	if m.recoveryQueue.Has(task.Key()) {
+	if m.recoveryQueueHas(task.Key()) {
 		log.CtxDebugw(ctx, "recovery object repeated")
 		return true
 	}
@@ -747,20 +758,25 @@ func (m *ManageModular) GCReceiveQueue(qTask task.Task) bool {
 	return qTask.ExceedRetry()
 }
 
+// GCRecoverQueue retires a recovery task whose last run got no answer in time.
 func (m *ManageModular) GCRecoverQueue(qTask task.Task) bool {
 	task := qTask.(task.RecoveryPieceTask)
 
-	GcConditionMet := task.ExceedRetry()
+	GcConditionMet := task.Expired()
 	if GcConditionMet {
-		if !slices.Contains(m.recoveryFailedList, task.GetObjectInfo().ObjectName) {
-			m.recoveryFailedList = append(m.recoveryFailedList, task.GetObjectInfo().ObjectName)
-		}
-		m.recoverMtx.Lock()
-		delete(m.recoveryTaskMap, task.Key().String())
-		m.recoverMtx.Unlock()
-
+		m.endFailedRecovery(task)
 	}
 	return GcConditionMet
+}
+
+// endFailedRecovery takes a recovery task that has no other run off the running ones and notes its object as failed.
+func (m *ManageModular) endFailedRecovery(task task.RecoveryPieceTask) {
+	m.recoverMtx.Lock()
+	defer m.recoverMtx.Unlock()
+	if !slices.Contains(m.recoveryFailedList, task.GetObjectInfo().ObjectName) {
+		m.recoveryFailedList = append(m.recoveryFailedList, task.GetObjectInfo().ObjectName)
+	}
+	delete(m.recoveryTaskMap, task.Key().String())
 }
 
 func (m *ManageModular) GCMigrateGVGQueue(qTask task.Task) bool {
@@ -1000,7 +1016,7 @@ func (m *ManageModular) backUpTask() {
 			"task_limit", targetTask.EstimateLimit().String())
 		backupTasks = append(backupTasks, targetTask)
 	}
-	targetTask = m.recoveryQueue.PopByLimit(limit)
+	targetTask = m.recoveryQueuePopByLimit(limit)
 	if targetTask != nil {
 		log.CtxDebugw(ctx, "add confirm recovery piece to backup set", "task_key", targetTask.Key().String(),
 			"task_limit", targetTask.EstimateLimit().String())
@@ -1042,7 +1058,8 @@ func (m *ManageModular) backUpTask() {
 	}
 }
 
-func (m *ManageModular) repushTask(reserved task.Task) {
+// repushTask puts a task back in its queue. It reports false for a recovery task that was dropped while it was handed out.
+func (m *ManageModular) repushTask(reserved task.Task) bool {
 	switch t := reserved.(type) {
 	case *gfsptask.GfSpReplicatePieceTask:
 		err := m.replicateQueue.Push(t)
@@ -1063,8 +1080,9 @@ func (m *ManageModular) repushTask(reserved task.Task) {
 		err := m.gcMetaQueue.Push(t)
 		log.Infow("retry push gc meta task to queue after dispatching", "error", err)
 	case *gfsptask.GfSpRecoverPieceTask:
-		err := m.recoveryQueue.Push(t)
+		err := m.recoveryQueueReturn(t)
 		log.Infow("retry push recovery task to queue after dispatching", "error", err)
+		return !errors.Is(err, ErrCanceledTask)
 	case *gfsptask.GfSpMigrateGVGTask:
 		err := m.migrateGVGQueuePush(t)
 		log.Infow("retry push migration gvg task to queue after dispatching", "error", err)
@@ -1074,6 +1092,110 @@ func (m *ManageModular) repushTask(reserved task.Task) {
 	case *gfsptask.GfSpGCStaleVersionObjectTask:
 		err := m.gcStaleVersionObjectQueue.Push(t)
 		log.Infow("retry push gc stale version object task to queue after dispatching", "error", err)
+	}
+	return true
+}
+
+// recoveryQueueHas reports whether the recovery queue has the task or a place for it while it is handed out.
+func (m *ManageModular) recoveryQueueHas(key task.TKey) bool {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	_, handedOut := m.recoveryHandedOut[key]
+	return handedOut || m.recoveryQueue.Has(key)
+}
+
+// recoveryQueueLen returns the number of recovery tasks in the queue, with those that are handed out.
+func (m *ManageModular) recoveryQueueLen() int {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	return m.recoveryQueue.Len() + len(m.recoveryHandedOut)
+}
+
+// recoveryQueuePush puts a new task in the recovery queue. A task that is handed out keeps its place.
+func (m *ManageModular) recoveryQueuePush(task task.Task) error {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	if _, handedOut := m.recoveryHandedOut[task.Key()]; handedOut {
+		return gfsptqueue.ErrTaskRepeated
+	}
+	if n := len(m.recoveryHandedOut); n > 0 && m.recoveryQueue.Len()+n >= m.recoveryQueue.Cap() {
+		return gfsptqueue.ErrTaskQueueExceed
+	}
+	return m.recoveryQueue.Push(task)
+}
+
+// recoveryQueuePopByLimit takes a task out of the recovery queue to hand it out. recoveryQueueReturn puts it back.
+func (m *ManageModular) recoveryQueuePopByLimit(limit rcmgr.Limit) task.Task {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	popped := m.recoveryQueue.PopByLimit(limit)
+	if popped != nil {
+		if m.recoveryHandedOut == nil {
+			m.recoveryHandedOut = make(map[task.TKey]task.Task)
+		}
+		m.recoveryHandedOut[popped.Key()] = popped
+	}
+	return popped
+}
+
+// recoveryQueueReturn puts a task that is handed out back in the recovery queue, unless it was dropped meanwhile.
+func (m *ManageModular) recoveryQueueReturn(task task.Task) error {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	if _, dropped := m.recoveryDropped[task]; dropped {
+		delete(m.recoveryDropped, task)
+		return ErrCanceledTask
+	}
+	delete(m.recoveryHandedOut, task.Key())
+	return m.recoveryQueue.Push(task)
+}
+
+// recoveryQueueRetry returns the task after a failed run, or nil if the recovery queue does not have it. The task stays
+// in the queue if it has another run.
+func (m *ManageModular) recoveryQueueRetry(key task.TKey) (task.Task, error) {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	failed := m.recoveryQueue.PopByKey(key)
+	if failed == nil || failed.ExceedRetry() {
+		return failed, nil
+	}
+	failed.SetUpdateTime(time.Now().Unix())
+	return failed, m.recoveryQueue.Push(failed)
+}
+
+// dropRecoveryTasks drops the tasks that recover pieces of the GVG for this SP as its successor, in the recovery queue and
+// handed out. The report of a run that has not ended yet finds no task and is refused.
+func (m *ManageModular) dropRecoveryTasks(gvgID uint32) {
+	m.recoveryQueueMux.Lock()
+	defer m.recoveryQueueMux.Unlock()
+	var dropped []task.TKey
+	isOfGVG := func(qTask task.Task) bool {
+		recovery, ok := qTask.(task.RecoveryPieceTask)
+		return ok && recovery.BySuccessorSP() && recovery.GetGVGID() == gvgID
+	}
+	m.recoveryQueue.ScanTask(func(qTask task.Task) {
+		if isOfGVG(qTask) {
+			dropped = append(dropped, qTask.Key())
+		}
+	})
+	for _, key := range dropped {
+		m.recoveryQueue.PopByKey(key)
+	}
+	for key, handedOut := range m.recoveryHandedOut {
+		if !isOfGVG(handedOut) {
+			continue
+		}
+		if m.recoveryDropped == nil {
+			m.recoveryDropped = make(map[task.Task]struct{})
+		}
+		m.recoveryDropped[handedOut] = struct{}{}
+		delete(m.recoveryHandedOut, key)
+		dropped = append(dropped, key)
+	}
+	m.recoverMtx.Lock()
+	defer m.recoverMtx.Unlock()
+	for _, key := range dropped {
+		delete(m.recoveryTaskMap, key.String())
 	}
 }
 
@@ -1133,8 +1255,10 @@ func (m *ManageModular) QueryTasksStats(_ context.Context) (uploadTasks int,
 	resumableUploadCount = m.resumableUploadQueue.Len()
 	maxUploadCount = m.maxUploadObjectNumber
 	migrateGVGCount = m.migrateGVGQueue.Len()
+	m.recoverMtx.RLock()
+	defer m.recoverMtx.RUnlock()
 	recoveryProcessCount = len(m.recoveryTaskMap)
-	recoveryFailedList = m.recoveryFailedList
+	recoveryFailedList = slices.Clone(m.recoveryFailedList)
 	return
 }
 
@@ -1170,50 +1294,67 @@ func (m *ManageModular) QueryBucketMigrationProgress(_ context.Context, bucketID
 }
 
 func (m *ManageModular) ResetRecoveryFailedList(_ context.Context) []string {
-	m.recoveryFailedList = m.recoveryFailedList[:0]
-	return m.recoveryFailedList
+	m.recoverMtx.Lock()
+	defer m.recoverMtx.Unlock()
+	m.recoveryFailedList = nil
+	return nil
 }
 
 func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID, gvgID uint32, redundancyIndex int32) error {
-	return m.startRecoverSchedulers(vgfID, gvgID, redundancyIndex)
+	gvgStats, err := m.newRecoverGVGStats(vgfID, gvgID, redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if len(gvgStats) == 0 {
+		_, err = m.baseApp.GfSpClient().CompleteSwapIn(context.Background(), &virtualgrouptypes.MsgCompleteSwapIn{
+			GlobalVirtualGroupFamilyId: vgfID,
+			StorageProvider:            m.baseApp.OperatorAddress(),
+		})
+		return err
+	}
+	for _, g := range gvgStats {
+		if err = m.releaseGVGRecovery(g.VirtualGroupID); err != nil {
+			log.Errorw("failed to delete the previous recover gvg stats", "gvg_id", g.VirtualGroupID, "error", err)
+			return err
+		}
+	}
+	if err = m.baseApp.GfSpDB().SetRecoverGVGStats(gvgStats); err != nil {
+		log.Errorw("failed to set recover gvg stats", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
+		return err
+	}
+	m.startRecoverSchedulers(vgfID, gvgID, gvgStats)
+	return nil
 }
 
-// start the loop, failed object will be
-func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, redundancyIndex int32) (err error) {
-	m.verifyTerminationSignal.Store(0)
-	if vgfID != 0 {
-		recoverVGFScheduler, err := NewRecoverVGFScheduler(m, vgfID)
-		if err != nil {
-			log.Errorw("failed to NewRecoverVGFScheduler", "error", err)
-			return err
-		}
-		if recoverVGFScheduler == nil {
-			return nil
-		}
-		recoverFailedObjectScheduler := NewRecoverFailedObjectScheduler(m, vgfID, gvgID)
-		m.recoverProcessCount.Store(int64(len(recoverVGFScheduler.RecoverSchedulers)))
-		m.verifyTerminationSignal.Add(int64(len(recoverVGFScheduler.VerifySchedulers)))
-		go recoverVGFScheduler.Start()
-		go recoverFailedObjectScheduler.Start()
-	} else {
-		recoverGVGScheduler, err := NewRecoverGVGScheduler(m, vgfID, gvgID, redundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create RecoverGVGScheduler", "error", err)
-			return err
-		}
-		recoverFailedObjectScheduler := NewRecoverFailedObjectScheduler(m, vgfID, gvgID)
-		verifyScheduler, err := NewVerifyGVGScheduler(m, gvgID, redundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create VerifyGVGScheduler", "error", err)
-			return err
-		}
-		m.recoverProcessCount.Store(1)
-		m.verifyTerminationSignal.Add(1)
-		go recoverGVGScheduler.Start()
-		go recoverFailedObjectScheduler.Start()
-		go verifyScheduler.Start()
+// resumeRecoveries starts the schedulers of every slot that has recovery progress records in the DB.
+func (m *ManageModular) resumeRecoveries() error {
+	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
+	if err != nil {
+		return err
+	}
+	slots := make(map[recoverySlot][]*spdb.RecoverGVGStats)
+	for _, g := range all {
+		slots[slotOf(g)] = append(slots[slotOf(g)], g)
+	}
+	for slot, gvgStats := range slots {
+		log.Infow("resume the swap in recovery", "vgf_id", slot.vgfID, "gvg_id", slot.gvgID)
+		m.startRecoverSchedulers(slot.vgfID, slot.gvgID, gvgStats)
 	}
 	return nil
+}
+
+// startRecoverSchedulers starts the recovery of a family or a GVG from its progress records: a recover and
+// a verify scheduler for each GVG, and one failed object scheduler.
+func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, gvgStats []*spdb.RecoverGVGStats) {
+	m.recoverProcessCount.Add(int64(len(gvgStats)) + 1)
+	m.verifyTerminationSignal.Add(int64(len(gvgStats)))
+	verified := new(atomic.Uint64)
+	for _, g := range gvgStats {
+		log.Infow("started recover and verify gvg schedulers", "gvg_id", g.VirtualGroupID)
+		go NewRecoverGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
+		go NewVerifyGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex, verified).Start()
+	}
+	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID, verified).Start()
 }
 
 func (m *ManageModular) QueryRecoverProcess(ctx context.Context, vgfID, gvgID uint32) ([]*gfspserver.RecoverProcess, bool, error) {

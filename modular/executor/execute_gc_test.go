@@ -8,6 +8,7 @@ import (
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
+	"gorm.io/gorm"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
@@ -35,6 +36,8 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		chainErr   error
 		swapIn     *virtualgrouptypes.SwapInInfo
 		swapInErr  error
+		recovering *corespdb.RecoverGVGStats // nil if the recovery progress must not be read
+		statsErr   error
 		wantDelete bool
 	}{
 		{name: "primary, held here", index: -1, local: group(self, other)},
@@ -49,8 +52,12 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		{name: "primary, swap in pending", index: -1, local: group(other), chain: group(other), swapIn: &virtualgrouptypes.SwapInInfo{SuccessorSpId: self, TargetSpId: other}},
 		{name: "secondary, swap in pending", index: 0, local: group(8, other), chain: group(8, other), swapIn: &virtualgrouptypes.SwapInInfo{SuccessorSpId: self, TargetSpId: other}},
 		{name: "swap in of another sp", index: 0, local: group(8, other), chain: group(8, other), swapIn: &virtualgrouptypes.SwapInInfo{SuccessorSpId: 7, TargetSpId: other}, wantDelete: true},
-		{name: "primary, held by another sp", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, wantDelete: true},
-		{name: "secondary, held by another sp", index: 0, local: group(0), chain: group(self, other), swapInErr: noSwapIn, wantDelete: true},
+		{name: "primary, held by another sp", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, wantDelete: true},
+		{name: "secondary, held by another sp", index: 0, local: group(0), chain: group(self, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, wantDelete: true},
+		{name: "primary, in recovery", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: -1}},
+		{name: "secondary, in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 0}},
+		{name: "another slot in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 1}, wantDelete: true},
+		{name: "recovery progress not readable", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: mockErr},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -74,6 +81,11 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 				chain.EXPECT().QuerySwapInInfo(gomock.Any(), familyID, gvgID).Return(tt.swapIn, tt.swapInErr)
 			}
 			e.baseApp.SetConsensus(chain)
+			db := corespdb.NewMockSPDB(ctrl)
+			if tt.recovering != nil || tt.statsErr != nil {
+				db.EXPECT().GetRecoverGVGStats(uint32(3)).Return(tt.recovering, tt.statsErr)
+			}
+			e.baseApp.SetGfSpDB(db)
 
 			err := NewGCWorker(e).checkGVGMatchSP(context.Background(),
 				&storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}, tt.index)
@@ -143,6 +155,7 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			e.baseApp.SetPieceStore(store)
 			db := corespdb.NewMockSPDB(ctrl)
 			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).AnyTimes()
+			db.EXPECT().GetRecoverGVGStats(group.Id).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
 			e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: bucketID})

@@ -60,6 +60,10 @@ const (
 	SPDBSuccessGetAllReplicatePieceChecksum = "get_all_replicate_piece_checksum_success"
 	// SPDBFailureGetAllReplicatePieceChecksum defines the metrics label of unsuccessfully get all replicate piece checksum
 	SPDBFailureGetAllReplicatePieceChecksum = "get_all_replicate_piece_checksum_failure"
+	// SPDBSuccessListReplicatePieceSegments defines the metrics label of successfully list the segments with a replicate piece checksum
+	SPDBSuccessListReplicatePieceSegments = "list_replicate_piece_segments_success"
+	// SPDBFailureListReplicatePieceSegments defines the metrics label of unsuccessfully list the segments with a replicate piece checksum
+	SPDBFailureListReplicatePieceSegments = "list_replicate_piece_segments_failure"
 	// SPDBSuccessDelAllReplicatePieceChecksum defines the metrics label of successfully del all replicate piece checksum
 	SPDBSuccessDelAllReplicatePieceChecksum = "del_all_replicate_piece_checksum_success"
 	// SPDBFailureDelAllReplicatePieceChecksum defines the metrics label of unsuccessfully del all replicate piece checksum
@@ -528,6 +532,34 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksumOptimized(objectID uint64, redund
 	}
 
 	return pieceChecksums, nil
+}
+
+// ListReplicatePieceSegments lists the segments that have a piece checksum of the version of the object, in order.
+func (s *SpDBImpl) ListReplicatePieceSegments(objectID uint64, redundancyIdx int32, version int64) ([]uint32, error) {
+	var (
+		err      error
+		segments []uint32
+	)
+	startTime := time.Now()
+	defer func() {
+		if err != nil {
+			metrics.SPDBCounter.WithLabelValues(SPDBFailureListReplicatePieceSegments).Inc()
+			metrics.SPDBTime.WithLabelValues(SPDBFailureListReplicatePieceSegments).Observe(
+				time.Since(startTime).Seconds())
+			return
+		}
+		metrics.SPDBCounter.WithLabelValues(SPDBSuccessListReplicatePieceSegments).Inc()
+		metrics.SPDBTime.WithLabelValues(SPDBSuccessListReplicatePieceSegments).Observe(
+			time.Since(startTime).Seconds())
+	}()
+
+	if err = s.db.Model(&PieceHashTable{}).
+		Where("object_id = ? and redundancy_index = ? and version = ?", objectID, redundancyIdx, version).
+		Order("segment_index").
+		Pluck("segment_index", &segments).Error; err != nil {
+		return nil, err
+	}
+	return segments, nil
 }
 
 // DeleteAllReplicatePieceChecksum deletes all the piece checksum.

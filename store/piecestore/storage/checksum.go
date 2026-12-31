@@ -45,7 +45,7 @@ func (c *checksumReader) Read(buf []byte) (n int, err error) {
 	n, err = c.ReadCloser.Read(buf)
 	c.checksum = crc32.Update(c.checksum, crc32c, buf[:n])
 	if err == io.EOF && c.checksum != c.expected {
-		return 0, fmt.Errorf("failed to verify checksum: %d != %d", c.checksum, c.expected)
+		return 0, fmt.Errorf("%w: %d != %d", ErrChecksumMismatch, c.checksum, c.expected)
 	}
 	return
 }

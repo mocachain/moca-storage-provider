@@ -63,7 +63,7 @@ var signRequestSenders = map[string][]string{
 	"CompleteSpExit":                 {coremodule.ManageModularName, signSenderCommand},
 	"SpExit":                         {signSenderCommand},
 	"SpStoragePrice":                 {signSenderCommand},
-	"ReserveSwapIn":                  {signSenderCommand},
+	"ReserveSwapIn":                  {coremodule.ManageModularName, signSenderCommand},
 	"CancelSwapIn":                   {signSenderCommand},
 }
 

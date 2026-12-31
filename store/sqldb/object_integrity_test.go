@@ -543,6 +543,21 @@ func TestSpDBImpl_GetAllReplicatePieceChecksumOptimizedFailure(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestSpDBImpl_ListReplicatePieceSegments(t *testing.T) {
+	const query = "SELECT `segment_index` FROM `piece_hash` WHERE object_id = ? and redundancy_index = ? and version = ? ORDER BY segment_index"
+	s, mock := setupDB(t)
+	mock.ExpectQuery(query).WithArgs(uint64(9), int32(5), int64(2)).
+		WillReturnRows(sqlmock.NewRows([]string{"segment_index"}).AddRow(0).AddRow(3))
+	segments, err := s.ListReplicatePieceSegments(9, 5, 2)
+	assert.Nil(t, err)
+	assert.Equal(t, []uint32{0, 3}, segments)
+
+	mock.ExpectQuery(query).WillReturnError(mockDBInternalError)
+	segments, err = s.ListReplicatePieceSegments(9, 5, 2)
+	assert.Equal(t, mockDBInternalError, err)
+	assert.Nil(t, segments)
+}
+
 func TestSpDBImpl_DeleteAllReplicatePieceChecksumSuccess(t *testing.T) {
 	var (
 		objectID      = uint64(9)

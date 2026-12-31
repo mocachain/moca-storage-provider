@@ -5,19 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
+	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
-	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/x/storage/types"
 	types2 "github.com/mocachain/moca/v2/x/virtualgroup/types"
 	"gorm.io/gorm"
@@ -34,82 +36,131 @@ const (
 
 	recoverFailedObjectInterval = 20 * time.Second
 
+	// maxReserveTries is how often the reservation of an expired swap-in is sent again before its recovery ends
+	maxReserveTries = 5
+
+	// maxNotReserved is how many checks in a row find no reservation of the slot before its recovery ends. So the
+	// recovery goes on when the reservation is cancelled and sent again.
+	maxNotReserved = 3
+
 	monitorRecoverTimeOut = float64(2) // 2 minute
+
+	// swapInNotExist is the error of a swap-in query for a slot without a reservation.
+	swapInNotExist = "swap in info not exist"
 )
 
-type RecoverVGFScheduler struct {
-	manager           *ManageModular
-	RecoverSchedulers []*RecoverGVGScheduler
-	VerifySchedulers  []*VerifyGVGScheduler
-}
-
-func NewRecoverVGFScheduler(m *ManageModular, vgfID uint32) (*RecoverVGFScheduler, error) {
-	vgf, err := m.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), vgfID)
-	if err != nil {
-		log.Errorw("failed to query virtual group family", "vgf_id", vgfID, "error", err)
-		return nil, err
+// newRecoverGVGStats returns the recovery progress records a swap-in starts with: one for each GVG of
+// the family, or one for the GVG.
+func (m *ManageModular) newRecoverGVGStats(vgfID, gvgID uint32, redundancyIndex int32) ([]*spdb.RecoverGVGStats, error) {
+	gvgIDs := []uint32{gvgID}
+	if vgfID != 0 {
+		vgf, err := m.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), vgfID)
+		if err != nil {
+			log.Errorw("failed to query virtual group family", "vgf_id", vgfID, "error", err)
+			return nil, err
+		}
+		if vgf == nil {
+			log.Errorw("vgf not exist")
+			return nil, fmt.Errorf("vgf not exist")
+		}
+		gvgIDs, redundancyIndex = vgf.GetGlobalVirtualGroupIds(), piecestore.PrimarySPRedundancyIndex
 	}
-	if vgf == nil {
-		log.Errorw("vgf not exist")
-		return nil, fmt.Errorf("vgf not exist")
-	}
-	if len(vgf.GetGlobalVirtualGroupIds()) == 0 {
-		_, err = m.baseApp.GfSpClient().CompleteSwapIn(context.Background(), &types2.MsgCompleteSwapIn{
-			GlobalVirtualGroupFamilyId: vgfID,
-			GlobalVirtualGroupId:       0,
-			StorageProvider:            m.baseApp.OperatorAddress(),
-		})
-		return nil, err
-	}
-	recoveryGVG := make([]*spdb.RecoverGVGStats, 0, len(vgf.GetGlobalVirtualGroupIds()))
-	gvgSchedulers := make([]*RecoverGVGScheduler, 0, len(vgf.GetGlobalVirtualGroupIds()))
-	verifySchedulers := make([]*VerifyGVGScheduler, 0, len(vgf.GetGlobalVirtualGroupIds()))
-
-	for _, gvgID := range vgf.GetGlobalVirtualGroupIds() {
-		recoveryGVG = append(recoveryGVG, &spdb.RecoverGVGStats{
+	gvgStats := make([]*spdb.RecoverGVGStats, 0, len(gvgIDs))
+	for _, id := range gvgIDs {
+		gvgStats = append(gvgStats, &spdb.RecoverGVGStats{
 			VirtualGroupFamilyID: vgfID,
-			VirtualGroupID:       gvgID,
-			RedundancyIndex:      piecestore.PrimarySPRedundancyIndex,
-			StartAfter:           0,
-			NextStartAfter:       0,
+			VirtualGroupID:       id,
+			RedundancyIndex:      redundancyIndex,
 			Limit:                recoverBatchSize,
-			ObjectCount:          0,
 		})
-		gvgScheduler, err := NewRecoverGVGScheduler(m, vgfID, gvgID, piecestore.PrimarySPRedundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create RecoverGVGScheduler", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
-			return nil, err
-		}
-		gvgSchedulers = append(gvgSchedulers, gvgScheduler)
-
-		verifyScheduler, err := NewVerifyGVGScheduler(m, gvgID, piecestore.PrimarySPRedundancyIndex)
-		if err != nil {
-			log.Errorw("failed to create VerifyGVGScheduler", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
-			return nil, err
-		}
-		verifySchedulers = append(verifySchedulers, verifyScheduler)
 	}
-	err = m.baseApp.GfSpDB().SetRecoverGVGStats(recoveryGVG)
-	if err != nil {
-		log.Errorw("failed to set recover gvg stats", "vgf_id", vgfID, "error", err)
-		return nil, err
-	}
-	return &RecoverVGFScheduler{
-		manager:           m,
-		RecoverSchedulers: gvgSchedulers,
-		VerifySchedulers:  verifySchedulers,
-	}, nil
+	return gvgStats, nil
 }
 
-func (s *RecoverVGFScheduler) Start() {
-	for _, g := range s.RecoverSchedulers {
-		log.Infow("started recover scheduler for %d", "gvg_id", g.gvgID)
-		go g.Start()
+// recoverySlot is what a swap-in recovers: the primary slot of a family or, without a family, a
+// secondary slot of a GVG.
+type recoverySlot struct {
+	vgfID uint32
+	gvgID uint32
+}
+
+// slotOf returns the slot that the recovery progress record belongs to.
+func slotOf(g *spdb.RecoverGVGStats) recoverySlot {
+	if g.VirtualGroupFamilyID != 0 {
+		return recoverySlot{vgfID: g.VirtualGroupFamilyID}
 	}
-	for _, v := range s.VerifySchedulers {
-		log.Infow("started verify gvg scheduler for %d", "gvg_id", v.gvgID)
-		go v.Start()
+	return recoverySlot{gvgID: g.VirtualGroupID}
+}
+
+// listRecoverGVGStats returns the recovery progress records of the slot.
+func (m *ManageModular) listRecoverGVGStats(vgfID, gvgID uint32) ([]*spdb.RecoverGVGStats, error) {
+	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
+	if err != nil {
+		return nil, err
 	}
+	return slices.DeleteFunc(all, func(g *spdb.RecoverGVGStats) bool {
+		return slotOf(g) != recoverySlot{vgfID: vgfID, gvgID: gvgID}
+	}), nil
+}
+
+// releaseRecovery deletes the recovery progress records of the slot and their failed objects. The
+// schedulers of these GVGs stop, and the GC no longer keeps the pieces recovered for them.
+func (m *ManageModular) releaseRecovery(vgfID, gvgID uint32) error {
+	gvgStats, err := m.listRecoverGVGStats(vgfID, gvgID)
+	if err != nil {
+		return err
+	}
+	for _, g := range gvgStats {
+		if err = m.releaseGVGRecovery(g.VirtualGroupID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *ManageModular) releaseGVGRecovery(gvgID uint32) error {
+	m.recoverRecordMux.Lock()
+	defer m.recoverRecordMux.Unlock()
+	if err := m.baseApp.GfSpDB().DeleteRecoverFailedObjectsByGVG(gvgID); err != nil {
+		return err
+	}
+	if err := m.baseApp.GfSpDB().DeleteRecoverGVGStats(gvgID); err != nil {
+		return err
+	}
+	m.dropRecoveryTasks(gvgID)
+	return nil
+}
+
+// recordFailedObject notes that the recovery of an object failed, while the GVG of the object has a recovery.
+func (m *ManageModular) recordFailedObject(object *spdb.RecoverFailedObject) error {
+	m.recoverRecordMux.Lock()
+	defer m.recoverRecordMux.Unlock()
+	_, err := m.baseApp.GfSpDB().GetRecoverGVGStats(object.VirtualGroupID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Infow("the recovery of the gvg is released", "gvg_id", object.VirtualGroupID, "object_id", object.ObjectID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return m.baseApp.GfSpDB().InsertRecoverFailedObject(object)
+}
+
+// holdsSlot reports whether the SP is, on chain, the primary SP of the family or, when no family is
+// given, a secondary SP of the GVG. No SP holds a slot of a GVG that the chain no longer has.
+func (m *ManageModular) holdsSlot(ctx context.Context, vgfID, gvgID, spID uint32) (bool, error) {
+	if vgfID != types2.NoSpecifiedFamilyID {
+		vgf, err := m.baseApp.Consensus().QueryVirtualGroupFamily(ctx, vgfID)
+		if err != nil {
+			return false, err
+		}
+		return vgf.GetPrimarySpId() == spID, nil
+	}
+	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvgID)
+	if err != nil && !strings.Contains(err.Error(), "global virtual group not exist") {
+		return false, err
+	}
+	return slices.Contains(gvg.GetSecondarySpIds(), spID), nil
 }
 
 // ObjectSegmentsStats is used to record the object's segments piece recovery progress. used by the
@@ -217,54 +268,29 @@ type RecoverGVGScheduler struct {
 	redundancyIndex       int32
 }
 
-func NewRecoverGVGScheduler(m *ManageModular, vgfID, gvgID uint32, redundancyIndex int32) (*RecoverGVGScheduler, error) {
-	if vgfID == 0 {
-		err := m.baseApp.GfSpDB().SetRecoverGVGStats([]*spdb.RecoverGVGStats{{
-			VirtualGroupFamilyID: vgfID,
-			VirtualGroupID:       gvgID,
-			RedundancyIndex:      redundancyIndex,
-			StartAfter:           0,
-			NextStartAfter:       0,
-			Limit:                recoverBatchSize,
-		}})
-		if err != nil {
-			return nil, err
-		}
-	}
+func NewRecoverGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32) *RecoverGVGScheduler {
 	return &RecoverGVGScheduler{
 		manager:               m,
 		currentBatchObjectIDs: make(map[objectVersion]struct{}),
 		gvgID:                 gvgID,
 		redundancyIndex:       redundancyIndex,
-	}, nil
+	}
 }
 
 func (s *RecoverGVGScheduler) Start() {
 	defer s.manager.recoverProcessCount.Add(-1)
-	storageParams, err := s.manager.baseApp.Consensus().QueryStorageParams(context.Background())
-	if err != nil {
-		log.Errorw("failed to get storage params", "err", err)
-		return
-	}
-	maxSegmentSize := storageParams.GetMaxSegmentSize()
-
-	gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
-	if err != nil {
-		log.Errorw("failed to get gvg stats", "err", err)
-		return
-	}
-	if gvgStats.Status != spdb.Processing {
-		log.Infow("the gvg is already processed")
-		return
-	}
 	recoverTicker := time.NewTicker(recoverInterval)
 	defer recoverTicker.Stop()
-	limit := gvgStats.Limit
 
 	recoveryCompacity := s.manager.recoveryQueue.Cap()
 
 	for range recoverTicker.C {
-		gvgStats, err = s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
+		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Infow("the gvg recovery is released", "gvg_id", s.gvgID)
+			s.manager.dropRecoveryTasks(s.gvgID) // those of a batch that was being queued during the release
+			return
+		}
 		if err != nil {
 			log.Errorw("failed to get gvg stats", "err", err)
 			continue
@@ -274,6 +300,7 @@ func (s *RecoverGVGScheduler) Start() {
 			return
 		}
 
+		limit := gvgStats.Limit
 		objects, err := s.manager.baseApp.GfSpClient().ListObjectsInGVG(context.Background(), gvgStats.VirtualGroupID, gvgStats.StartAfter, uint32(limit))
 		if err != nil {
 			log.Errorw("failed to list objects in gvg", "start_after_object_id", gvgStats.StartAfter, "limit", limit)
@@ -309,29 +336,31 @@ func (s *RecoverGVGScheduler) Start() {
 		for _, object := range objects {
 			objectInfo := object.Object.ObjectInfo
 			objectID := objectInfo.Id.Uint64()
-			segmentCount, err := segmentPieceCount(objectInfo.PayloadSize, maxSegmentSize)
-			if err != nil {
-				log.Errorw("invalid max segment size from storage params", "object_id", objectID, "max_segment_size", maxSegmentSize, "err", err)
-				continue
-			}
 			_, ok := s.currentBatchObjectIDs[objectVersion{objectID: objectID, version: objectInfo.Version}]
 			if ok {
-				log.Infow("the object is in processing", "object_id", objectID, "segment_count", segmentCount)
+				log.Infow("the object is in processing", "object_id", objectID)
 				continue
+			}
+			storageParams, segmentCount, err := s.manager.recoveryParams(objectInfo)
+			if err != nil {
+				log.Errorw("failed to get the storage params of the object", "object_id", objectID, "err", err)
+				exceedLimit = true
+				break
 			}
 
 			log.Infow("starting to recover object", "object_id", objectID, "segment_count", segmentCount)
 
-			curRecoveryTaskNum := s.manager.recoveryQueue.Len()
+			curRecoveryTaskNum := s.manager.recoveryQueueLen()
 			if int(segmentCount) >= recoveryCompacity {
 				o := &spdb.RecoverFailedObject{
 					ObjectID:        objectID,
 					VirtualGroupID:  object.Gvg.Id,
 					RedundancyIndex: gvgStats.RedundancyIndex,
 				}
-				err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(o)
+				err = s.manager.recordFailedObject(o)
 				if err != nil {
 					log.Errorw("failed to insert recover_failed_object", "object_id", objectID, "error", err)
+					exceedLimit = true
 					break
 				}
 				log.Infow("inserted recover failed object record to DB", "object_id", o.ObjectID)
@@ -344,13 +373,13 @@ func (s *RecoverGVGScheduler) Start() {
 				break
 			}
 
-			if !s.queueRecoveryObject(objectInfo, storageParams, maxSegmentSize, segmentCount) {
+			if !s.queueRecoveryObject(objectInfo, storageParams, storageParams.GetMaxSegmentSize(), segmentCount) {
 				failedObject := &spdb.RecoverFailedObject{
 					ObjectID:        objectID,
 					VirtualGroupID:  object.Gvg.Id,
 					RedundancyIndex: gvgStats.RedundancyIndex,
 				}
-				if err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
+				if err = s.manager.recordFailedObject(failedObject); err != nil {
 					log.Errorw("failed to record recovery enqueue failure", "object_id", objectID, "error", err)
 				}
 				exceedLimit = true
@@ -379,9 +408,9 @@ func (s *RecoverGVGScheduler) queueRecoveryObject(objectInfo *types.ObjectInfo, 
 		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, s.redundancyIndex, maxSegmentSize, MaxRecoveryTime, maxRecoveryRetry)
 		task.SetBySuccessorSP(true)
 		task.SetGVGID(s.gvgID)
-		if err := s.manager.recoveryQueue.Push(task); err != nil {
+		if err := s.manager.recoveryQueuePush(task); err != nil {
 			log.Errorw("failed to push to recovery queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			if errors.Is(err, ErrRepeatedTask) {
+			if errors.Is(err, gfsptqueue.ErrTaskRepeated) {
 				continue
 			}
 			return false
@@ -401,6 +430,13 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 
 	startTime := time.Now()
 	for range ticker.C {
+		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return
+		}
+		if err != nil {
+			continue
+		}
 		log.Infow("monitoring for current batch objects", "object_ids", s.currentBatchObjectIDs)
 		exceedTimeOut := time.Since(startTime).Minutes() > monitorRecoverTimeOut
 		processed := true
@@ -416,7 +452,7 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 					VirtualGroupID:  s.gvgID,
 					RedundancyIndex: s.redundancyIndex,
 				}
-				if err := s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
+				if err := s.manager.recordFailedObject(failedObject); err != nil {
 					log.Errorw("failed to insert recover_failed_object", "object_id", object.objectID, "error", err)
 					processed = false
 					break
@@ -431,10 +467,6 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 			continue
 		}
 		// all objects in the batch are processed.
-		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
-		if err != nil {
-			continue
-		}
 		gvgStats.StartAfter = gvgStats.NextStartAfter
 		err = s.manager.baseApp.GfSpDB().UpdateRecoverGVGStats(gvgStats)
 		if err != nil {
@@ -446,7 +478,8 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 	}
 }
 
-// RecoverFailedObjectScheduler is used to scan the failed_object table for failed object entries, and retry the object recovery
+// RecoverFailedObjectScheduler is used to scan the failed_object table for failed object entries of its slot, and retry the
+// object recovery
 // the entries are inserted from
 // (1) RecoverGVGScheduler: Objects failed to recover.
 // (2) VerifyGVGScheduler: Objects are found to be missed when re-verify by calling api ListObjectsInGVG that verifying the object existence by querying integrate
@@ -456,97 +489,74 @@ type RecoverFailedObjectScheduler struct {
 	manager *ManageModular
 	vgfID   uint32
 	gvgID   uint32
+	// reservation is this SP's swap-in record of the slot as last read from the chain. It is dropped once
+	// its expiration time is more than one check behind.
+	reservation *types2.SwapInInfo
+	// reserveTries counts the tries to reserve the slot again since the chain last had a reservation of this SP.
+	reserveTries int
+	// notReserved counts the checks that found no reservation of the slot since the chain last had one of this SP.
+	notReserved int
+	// verified counts the objects that the verify schedulers of the slot have verified.
+	verified *atomic.Uint64
+	// reservedAt and verifiedAt are the recovery progress of the slot when this scheduler started or last
+	// reserved the slot again.
+	reservedAt []*spdb.RecoverGVGStats
+	verifiedAt uint64
+	// tries has the last try of each failed object: the number of segments that it was to recover.
+	tries map[objectVersion]int
 }
 
-func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32) *RecoverFailedObjectScheduler {
+func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32, verified *atomic.Uint64) *RecoverFailedObjectScheduler {
 	return &RecoverFailedObjectScheduler{
-		manager: m,
-		vgfID:   vgfID,
-		gvgID:   gvgID,
+		manager:  m,
+		vgfID:    vgfID,
+		gvgID:    gvgID,
+		verified: verified,
 	}
 }
 
 func (s *RecoverFailedObjectScheduler) Start() {
-	storageParams, err := s.manager.baseApp.Consensus().QueryStorageParams(context.Background())
-	if err != nil {
-		return
+	defer s.manager.recoverProcessCount.Add(-1)
+	var err error
+	if s.reservedAt, err = s.manager.listRecoverGVGStats(s.vgfID, s.gvgID); err != nil {
+		log.Errorw("failed to list recover gvg stats", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
 	}
-	maxSegmentSize := storageParams.GetMaxSegmentSize()
 
+	s.tries = make(map[objectVersion]int)
 	ticker := time.NewTicker(recoverFailedObjectInterval)
 	defer func() {
 		ticker.Stop()
 	}()
 
 	for range ticker.C {
-		if s.manager.verifyTerminationSignal.Load() == 0 {
-			log.Infow("all Verify process exited")
-			if s.vgfID != 0 {
-				_, err = s.manager.baseApp.Consensus().QuerySwapInInfo(context.Background(), s.vgfID, 0)
-			} else {
-				_, err = s.manager.baseApp.Consensus().QuerySwapInInfo(context.Background(), 0, s.gvgID)
-			}
-			log.Debugw("query swapIn info", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
-			if err != nil {
-				if strings.Contains(err.Error(), "swap in info not exist") {
-					log.Infow("SwapIn is already completed", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
-					return
-				}
-				continue
-			}
-
-			var msgCompleteSwapIn *types2.MsgCompleteSwapIn
-			// confirmed vgf or gvg are all completed.
-			if s.vgfID != 0 {
-				vgf, err := s.manager.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), s.vgfID)
-				if err != nil {
-					log.Errorw("failed to query virtual group family", "vgf_id", s.vgfID, "error", err)
-					continue
-				}
-				gvgIDs := vgf.GetGlobalVirtualGroupIds()
-				if len(gvgIDs) == 0 {
-					log.Debugw("there is no gvg in family", "vgf", s.vgfID)
-					return
-				}
-				for _, gvgID := range gvgIDs {
-					gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(gvgID)
-					if err != nil {
-						log.Errorw("failed to get gvg stats", "err", err)
-						return
-					}
-					// if there is gvg not completed yet, should not send the complete swap in tx for vgf
-					if gvgStats.Status != spdb.Completed {
-						log.Errorw("the gvg is not completed yet", "gvg_id", gvgID)
-						return
-					}
-				}
-				msgCompleteSwapIn = &types2.MsgCompleteSwapIn{
-					GlobalVirtualGroupFamilyId: s.vgfID,
-				}
-			} else {
-				gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
-				if err != nil {
-					log.Errorw("failed to get gvg stats", "err", err)
-					return
-				}
-				if gvgStats.Status != spdb.Completed {
-					log.Errorw("the gvg is not completed yet", "gvg_id", s.gvgID)
-					return
-				}
-				msgCompleteSwapIn = &types2.MsgCompleteSwapIn{
-					GlobalVirtualGroupId: s.gvgID,
-				}
-			}
-			log.Infow("start to send complete swap in tx", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
-			err := SendAndConfirmCompleteSwapInTx(s.manager.baseApp, msgCompleteSwapIn)
-			if err != nil {
-				log.Errorw("failed to send complete swap in", "complete_swap_in_msg", msgCompleteSwapIn, "error", err)
-				continue
-			}
-			log.Infow("succeed to complete swap in tx", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+		reserved, ended := s.checkSwapIn()
+		if ended {
 			return
 		}
-		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(maxRecoveryRetry, recoverBatchSize)
+		if !reserved {
+			continue
+		}
+		progress, err := s.manager.listRecoverGVGStats(s.vgfID, s.gvgID)
+		if err != nil {
+			log.Errorw("failed to list recover gvg stats", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+			continue
+		}
+		if s.reservedAt == nil { // it could not be read at the start
+			s.reservedAt = progress
+		}
+		if s.recovered() {
+			msgCompleteSwapIn := &types2.MsgCompleteSwapIn{GlobalVirtualGroupFamilyId: s.vgfID, GlobalVirtualGroupId: s.gvgID}
+			log.Infow("start to send complete swap in tx", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+			if err = SendAndConfirmCompleteSwapInTx(s.manager.baseApp, msgCompleteSwapIn); err != nil {
+				log.Errorw("failed to send complete swap in", "complete_swap_in_msg", msgCompleteSwapIn, "error", err)
+			}
+			continue
+		}
+		gvgIDs := make([]uint32, 0, len(progress))
+		for _, g := range progress {
+			gvgIDs = append(gvgIDs, g.VirtualGroupID)
+		}
+		recoverFailedObjects, err := s.manager.baseApp.GfSpDB().GetRecoverFailedObjects(gvgIDs, maxRecoveryRetry-1, recoverBatchSize)
 		if err != nil {
 			log.Errorw("failed to get recover failed object from DB")
 			continue
@@ -558,14 +568,21 @@ func (s *RecoverFailedObjectScheduler) Start() {
 		log.Debugw("retrieved recover failed object", "recoverFailedObjects", recoverFailedObjects)
 	out:
 		for _, o := range recoverFailedObjects {
-			objectInfo, err := s.manager.baseApp.GfSpClient().GetObjectByID(context.Background(), o.ObjectID)
+			objectInfo, err := s.manager.queryRecoveryObject(o.ObjectID)
+			if errors.Is(err, errNothingToRecover) {
+				log.Infow("the object is deleted, discontinued or empty on chain", "object_id", o.ObjectID)
+				if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(o.ObjectID); err != nil {
+					log.Errorw("failed to delete recover failed object entry", "object_id", o.ObjectID, "error", err)
+				}
+				continue
+			}
 			if err != nil {
 				log.Errorw("failed to get object info", "object_id", o.ObjectID, "err", err)
 				continue
 			}
-			segmentCount, err := segmentPieceCount(objectInfo.PayloadSize, maxSegmentSize)
+			storageParams, segmentCount, err := s.manager.recoveryParams(objectInfo)
 			if err != nil {
-				log.Errorw("invalid max segment size from storage params", "object_id", o.ObjectID, "max_segment_size", maxSegmentSize, "err", err)
+				log.Errorw("failed to get the storage params of the object", "object_id", o.ObjectID, "err", err)
 				continue
 			}
 
@@ -577,6 +594,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 			if verified {
 				log.Infow("object has been recovered", "object", objectInfo)
 				s.manager.recoverObjectStats.remove(objectInfo.Id.Uint64(), objectInfo.Version)
+				delete(s.tries, objectVersion{objectID: o.ObjectID, version: objectInfo.GetVersion()})
 				err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(o.ObjectID)
 				if err != nil {
 					log.Errorw("failed to delete recover failed object entry", "object_id", o.ObjectID)
@@ -587,49 +605,207 @@ func (s *RecoverFailedObjectScheduler) Start() {
 
 			s.seedFailedObjectStats(objectInfo, segmentCount)
 
-			if !s.queueFailedObjectRecovery(objectInfo, storageParams, o, maxSegmentSize, segmentCount) {
+			if err = s.retryFailedObject(objectInfo, storageParams, o, segmentCount); err != nil {
+				log.Errorw("failed to queue the recovery of the object", "object_id", o.ObjectID, "error", err)
 				break out
-			}
-			o.RetryTime++
-			err = s.manager.baseApp.GfSpDB().UpdateRecoverFailedObject(o)
-			if err != nil {
-				log.Errorw("failed to update the recover failed object", "object_id", objectInfo.Id)
-				break
 			}
 		}
 	}
 }
 
-// queueFailedObjectRecovery re-queues the recovery tasks for a previously failed
-// object's segments that have not been recovered yet. It returns false if any
-// segment could not be verified or enqueued, so the caller leaves the object's
-// retry count untouched and re-attempts the whole object again on the next pass,
-// instead of treating a partial, failed attempt as a completed one.
-func (s *RecoverFailedObjectScheduler) queueFailedObjectRecovery(objectInfo *types.ObjectInfo, storageParams *types.Params, o *spdb.RecoverFailedObject, maxSegmentSize uint64, segmentCount uint32) bool {
-	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
-		_, err := s.manager.baseApp.GfSpDB().GetReplicatePieceChecksum(objectInfo.Id.Uint64(), segmentIdx, o.RedundancyIndex)
-		if err == nil {
-			log.Infow("piece is already recovered,", "object_id", objectInfo.Id, "segmentIdx", segmentIdx)
-			continue
+// checkSwapIn reads the swap-in of the slot from the chain. reserved reports that this SP's reservation
+// is there. ended reports that the swap-in is over, completed or not, and its recovery progress is deleted.
+func (s *RecoverFailedObjectScheduler) checkSwapIn() (reserved, ended bool) {
+	ctx := context.Background()
+	spID, err := s.manager.getSPID()
+	if err != nil {
+		log.Errorw("failed to get self sp id", "error", err)
+		return false, false
+	}
+	swapIn, err := s.manager.baseApp.Consensus().QuerySwapInInfo(ctx, s.vgfID, s.gvgID)
+	if err == nil && swapIn.GetSuccessorSpId() == spID {
+		s.reservation, s.reserveTries, s.notReserved = swapIn, 0, 0
+		if time.Now().Add(-recoverFailedObjectInterval).Unix() >= int64(swapIn.GetExpirationTime()) {
+			s.reservation = nil
 		}
-		if err != gorm.ErrRecordNotFound {
-			log.Infow("failed to get piece hash from DB", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			return false
-		}
-		task := &gfsptask.GfSpRecoverPieceTask{}
-		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, o.RedundancyIndex, maxSegmentSize, MaxRecoveryTime, maxRecoveryRetry)
-		task.SetBySuccessorSP(true)
-		task.SetGVGID(o.VirtualGroupID)
-		if err := s.manager.recoveryQueue.Push(task); err != nil {
-			log.Errorw("failed to push to recovery queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx, "error", err)
-			if errors.Is(err, ErrRepeatedTask) {
-				continue
-			}
-			return false
-		}
-		log.Infow("pushed piece to recover queue", "object_id", objectInfo.Id, "segmentIdx", segmentIdx)
+		return true, false
+	}
+	if err == nil {
+		log.Errorw("the slot is reserved by another sp, stop the recovery", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "swap_in", swapIn)
+		return false, s.release()
+	}
+	if !strings.Contains(err.Error(), swapInNotExist) {
+		log.Errorw("failed to query swap in info", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+		return false, false
+	}
+	holds, err := s.manager.holdsSlot(ctx, s.vgfID, s.gvgID, spID)
+	if err != nil {
+		log.Errorw("failed to query the swap in slot", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+		return false, false
+	}
+	if holds {
+		log.Infow("swap in is completed", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+		return false, s.release()
+	}
+	reserved, err = s.reserveAgain()
+	if err != nil {
+		log.Errorw("failed to reserve the swap in slot again", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+		return false, false
+	}
+	if reserved {
+		return true, false
+	}
+	if s.notReserved++; s.notReserved < maxNotReserved {
+		log.Warnw("this sp neither reserves nor holds the slot, check again", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+		return false, false
+	}
+	log.Errorw("this sp neither reserves nor holds the slot, stop the recovery", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+	return false, s.release()
+}
+
+// reserveAgain sends a new reservation of the slot if the one of this SP ran its full time and the
+// recovery made progress since the last one. It reports whether the slot is reserved. After an error
+// it is not known whether it is, and the next check reads the chain and tries again, up to
+// maxReserveTries times.
+func (s *RecoverFailedObjectScheduler) reserveAgain() (bool, error) {
+	expired := s.reservation
+	s.reservation = nil
+	if expired == nil || time.Now().Add(recoverFailedObjectInterval).Unix() < int64(expired.GetExpirationTime()) {
+		return false, nil
+	}
+	if s.reserveTries >= maxReserveTries {
+		log.Errorw("the swap in slot could not be reserved again", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "tries", s.reserveTries)
+		return false, nil
+	}
+	progress, err := s.manager.listRecoverGVGStats(s.vgfID, s.gvgID)
+	if err != nil {
+		s.reservation = expired
+		return false, err
+	}
+	verified := s.verified.Load()
+	if s.reserveTries == 0 && verified == s.verifiedAt && slices.EqualFunc(progress, s.reservedAt, func(a, b *spdb.RecoverGVGStats) bool { return *a == *b }) {
+		log.Errorw("the swap in reservation expired and the recovery made no progress during it", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+		return false, nil
+	}
+	msgReserveSwapIn := &types2.MsgReserveSwapIn{
+		StorageProvider:            s.manager.baseApp.OperatorAddress(),
+		TargetSpId:                 expired.GetTargetSpId(),
+		GlobalVirtualGroupFamilyId: s.vgfID,
+		GlobalVirtualGroupId:       s.gvgID,
+	}
+	err = SendAndConfirmTx(s.manager.baseApp.Consensus(), func() (string, error) {
+		return s.manager.baseApp.GfSpClient().ReserveSwapIn(context.Background(), msgReserveSwapIn)
+	})
+	s.reservedAt, s.verifiedAt = progress, verified
+	if err != nil {
+		s.reservation = expired
+		s.reserveTries++
+		return false, err
+	}
+	log.Warnw("the swap in reservation expired, reserved the slot again", "vgf_id", s.vgfID, "gvg_id", s.gvgID)
+	s.reserveTries = 0
+	return true, nil
+}
+
+// release deletes the recovery progress of the slot. It reports whether that is done.
+func (s *RecoverFailedObjectScheduler) release() bool {
+	if err := s.manager.releaseRecovery(s.vgfID, s.gvgID); err != nil {
+		log.Errorw("failed to release the recovery", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+		return false
 	}
 	return true
+}
+
+// recovered reports whether the recovery of every GVG of the slot, as the chain lists them now, is completed.
+func (s *RecoverFailedObjectScheduler) recovered() bool {
+	gvgIDs := []uint32{s.gvgID}
+	if s.vgfID != 0 {
+		vgf, err := s.manager.baseApp.Consensus().QueryVirtualGroupFamily(context.Background(), s.vgfID)
+		if err != nil {
+			log.Errorw("failed to query virtual group family", "vgf_id", s.vgfID, "error", err)
+			return false
+		}
+		gvgIDs = vgf.GetGlobalVirtualGroupIds()
+	}
+	for _, gvgID := range gvgIDs {
+		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(gvgID)
+		if err != nil || gvgStats.Status != spdb.Completed {
+			log.Debugw("the gvg is not completed yet", "gvg_id", gvgID, "error", err)
+			return false
+		}
+	}
+	return true
+}
+
+// retryFailedObject starts the next try of a previously failed object once no segment of its last try is in the queue
+// or handed out. The checksum records are read after that, so that they include those of the last try.
+// A try that ended without a new checksum record counts as a retry, and the last retry is not followed by another try.
+// After an error the object is tried again on the next pass.
+func (s *RecoverFailedObjectScheduler) retryFailedObject(objectInfo *types.ObjectInfo, storageParams *types.Params, o *spdb.RecoverFailedObject, segmentCount uint32) error {
+	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
+		if s.manager.recoveryQueueHas(gfsptask.GfSpRecoverPieceTaskKey(objectInfo.GetBucketName(), objectInfo.GetObjectName(),
+			objectInfo.Id.String(), segmentIdx, o.RedundancyIndex)) {
+			log.Debugw("the last try of the object is still running", "object_id", o.ObjectID, "segment_idx", segmentIdx)
+			return nil
+		}
+	}
+	missing, err := s.missingSegments(objectInfo, o.RedundancyIndex, segmentCount)
+	if err != nil {
+		return err
+	}
+	tasks := make([]*gfsptask.GfSpRecoverPieceTask, 0, len(missing))
+	for _, segmentIdx := range missing {
+		task := &gfsptask.GfSpRecoverPieceTask{}
+		task.InitRecoverPieceTask(objectInfo, storageParams, coretask.DefaultSmallerPriority, segmentIdx, o.RedundancyIndex, storageParams.GetMaxSegmentSize(), MaxRecoveryTime, maxRecoveryRetry)
+		task.SetBySuccessorSP(true)
+		task.SetGVGID(o.VirtualGroupID)
+		tasks = append(tasks, task)
+	}
+
+	version := objectVersion{objectID: o.ObjectID, version: objectInfo.GetVersion()}
+	if last, ok := s.tries[version]; ok && len(missing) >= last {
+		o.RetryTime++
+		if err = s.manager.baseApp.GfSpDB().UpdateRecoverFailedObject(o); err != nil {
+			return err
+		}
+		delete(s.tries, version)
+		if o.RetryTime >= maxRecoveryRetry {
+			log.Errorw("the object could not be recovered", "object_id", o.ObjectID, "missing_segments", len(missing))
+			return nil
+		}
+	}
+
+	for i, task := range tasks {
+		if err = s.manager.recoveryQueuePush(task); err != nil {
+			if i == 0 {
+				return err
+			}
+			log.Infow("the rest of the object waits for the next try", "object_id", o.ObjectID, "queued", i, "missing_segments", len(missing), "error", err)
+			break
+		}
+	}
+	s.tries[version] = len(missing)
+	log.Infow("started a try of the object", "object_id", o.ObjectID, "retry", o.RetryTime, "missing_segments", len(missing))
+	return nil
+}
+
+// missingSegments returns the segments of the object that have no checksum record of its version yet. If every segment
+// has one, it returns the last segment, whose task writes the integrity record of the object.
+func (s *RecoverFailedObjectScheduler) missingSegments(objectInfo *types.ObjectInfo, redundancyIndex int32, segmentCount uint32) ([]uint32, error) {
+	recorded, err := s.manager.baseApp.GfSpDB().ListReplicatePieceSegments(objectInfo.Id.Uint64(), redundancyIndex, objectInfo.GetVersion())
+	if err != nil {
+		return nil, err
+	}
+	missing := make([]uint32, 0, segmentCount)
+	for segmentIdx := uint32(0); segmentIdx < segmentCount; segmentIdx++ {
+		if _, ok := slices.BinarySearch(recorded, segmentIdx); !ok {
+			missing = append(missing, segmentIdx)
+		}
+	}
+	if len(missing) == 0 && segmentCount > 0 {
+		missing = append(missing, segmentCount-1)
+	}
+	return missing, nil
 }
 
 // seedFailedObjectStats registers stats for objectInfo's current version if it
@@ -656,18 +832,21 @@ type VerifyGVGScheduler struct {
 	gvgID                uint32
 	redundancyIndex      int32
 	curStartAfter        uint64
-	verifyFailedObjects  map[uint64]struct{}
-	verifySuccessObjects map[uint64]struct{} // cache
+	chainHeight          uint64                     // of the current pass, 0 before its start
+	verifyFailedObjects  map[uint64]struct{}        // of the current pass
+	verifySuccessObjects map[objectVersion]struct{} // cache
+	verified             *atomic.Uint64             // counts verifySuccessObjects over all GVGs of the slot
 }
 
-func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32) (*VerifyGVGScheduler, error) {
+func NewVerifyGVGScheduler(m *ManageModular, gvgID uint32, redundancyIndex int32, verified *atomic.Uint64) *VerifyGVGScheduler {
 	return &VerifyGVGScheduler{
 		manager:              m,
 		gvgID:                gvgID,
 		redundancyIndex:      redundancyIndex,
 		verifyFailedObjects:  make(map[uint64]struct{}),
-		verifySuccessObjects: make(map[uint64]struct{}),
-	}, nil
+		verifySuccessObjects: make(map[objectVersion]struct{}),
+		verified:             verified,
+	}
 }
 
 func (s *VerifyGVGScheduler) Start() {
@@ -681,6 +860,10 @@ func (s *VerifyGVGScheduler) Start() {
 	for range verifyTicker.C {
 		log.Infow("verify gvg scheduler")
 		gvgStats, err := s.manager.baseApp.GfSpDB().GetRecoverGVGStats(s.gvgID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Infow("the gvg recovery is released", "gvg_id", s.gvgID)
+			return
+		}
 		if err != nil {
 			log.Errorw("failed to get recover gvg stats", "err", err)
 			continue
@@ -691,6 +874,9 @@ func (s *VerifyGVGScheduler) Start() {
 		}
 		if gvgStats.Status != spdb.Processed {
 			log.Infow("Wait for all objects in GVG to be processed")
+			continue
+		}
+		if s.curStartAfter == 0 && !s.indexCaughtUp() {
 			continue
 		}
 		objects, err := s.manager.baseApp.GfSpClient().ListObjectsInGVG(context.Background(), gvgStats.VirtualGroupID, s.curStartAfter, verifyGVGQueryLimit)
@@ -720,18 +906,19 @@ func (s *VerifyGVGScheduler) Start() {
 					continue
 				}
 				// the object might have been deleted or discontinued
-				_, err = s.manager.baseApp.Consensus().QueryObjectInfoByID(context.Background(), util.Uint64ToString(objectID))
+				objectInfo, err := s.manager.queryRecoveryObject(objectID)
+				if errors.Is(err, errNothingToRecover) {
+					log.Infow("the object is deleted, discontinued or empty on chain", "object_id", objectID)
+					if err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID); err != nil {
+						log.Errorw("failed to delete recover failed object record from DB", "object_id", objectID, "error", err)
+						continue
+					}
+					delete(s.verifyFailedObjects, objectID)
+					recoverFailedObjectsCount--
+					continue
+				}
 				if err != nil {
 					log.Errorw("failed to get object info from chain", "object_id", objectID, "error", err)
-					if strings.Contains(err.Error(), "No such object") {
-						log.Infow("the object has been deleted from chain")
-						err = s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID)
-						if err != nil {
-							log.Errorw("failed to delete recover failed object record from DB", "error", err)
-						}
-						delete(s.verifyFailedObjects, objectID)
-						recoverFailedObjectsCount--
-					}
 					continue
 				}
 
@@ -740,16 +927,10 @@ func (s *VerifyGVGScheduler) Start() {
 					continue
 				}
 				// if an object exceeds the max recover retry, will not process further, the SP should manually trigger the discontinue object tx.
-				objectMeta, err := s.manager.baseApp.GfSpClient().GetObjectByID(context.Background(), objectID)
-				if err != nil {
-					log.Errorw("failed to get object by id from meta", "object", objectMeta, "error", err)
-					continue
-				}
-
 				// confirm the object is not recovered.
-				verified, err := verifyIntegrity(s.manager, objectMeta, s.redundancyIndex)
+				verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
 				if err != nil {
-					log.Errorw("failed to verify integrity and piece hash", "object", objectMeta, "error", err)
+					log.Errorw("failed to verify integrity and piece hash", "object", objectInfo, "error", err)
 					continue
 				}
 				if verified {
@@ -774,45 +955,90 @@ func (s *VerifyGVGScheduler) Start() {
 				}
 				return
 			} else if recoverFailedObjectsCount == needDiscontinueCount {
-				log.Errorw("remaining objects need to be discontinue", "objects_count", needDiscontinueCount)
-				return
+				log.Errorw("remaining objects need to be discontinue", "gvg_id", s.gvgID, "objects_count", needDiscontinueCount)
 			}
-		} else {
-			s.curStartAfter = objects[len(objects)-1].Object.ObjectInfo.Id.Uint64()
+			// the next pass lists the objects that the GVG has by then
+			s.chainHeight = 0
+			clear(s.verifyFailedObjects)
 		}
 
 		for _, o := range objects {
-			objectInfo := o.Object.ObjectInfo
-			objectID := objectInfo.Id.Uint64()
-			_, ok := s.verifySuccessObjects[objectID]
-			if ok {
-				log.Debugw("the object has been verified previously", "object", objectID)
-				continue
-			}
-			verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
-			if err != nil {
-				log.Errorw("failed to verify integrity", "object", objectInfo, "error", err)
+			objectID := o.Object.ObjectInfo.Id.Uint64()
+			if err = s.verifyObject(o.Object.ObjectInfo); err != nil {
+				log.Errorw("failed to verify object", "object_id", objectID, "error", err)
 				break
 			}
-			if !verified {
-				s.verifyFailedObjects[objectID] = struct{}{}
-				log.Errorw("verified object has not been recovered yet", "object", objectInfo)
-				failedObject := &spdb.RecoverFailedObject{
-					ObjectID:        objectID,
-					VirtualGroupID:  s.gvgID,
-					RedundancyIndex: s.redundancyIndex,
-				}
-				if err = s.manager.baseApp.GfSpDB().InsertRecoverFailedObject(failedObject); err != nil {
-					log.Errorw("failed to insert recover_failed_object", "object_id", objectID, "error", err)
-					break
-				}
-				continue
-			}
-			s.verifySuccessObjects[o.Object.ObjectInfo.Id.Uint64()] = struct{}{}
+			s.curStartAfter = objectID
 		}
 	}
 }
 
+// indexCaughtUp reports whether the block index has reached the height that the chain had at the start of the pass, so
+// that the pass sees every object that was sealed before it.
+func (s *VerifyGVGScheduler) indexCaughtUp() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryObjectQueryTimeout)
+	defer cancel()
+	if s.chainHeight == 0 {
+		height, err := s.manager.baseApp.Consensus().CurrentHeight(ctx)
+		if err != nil {
+			log.Errorw("failed to get the chain height", "gvg_id", s.gvgID, "error", err)
+			return false
+		}
+		s.chainHeight = height
+	}
+	spID, err := s.manager.getSPID()
+	if err != nil {
+		log.Errorw("failed to get self sp id", "error", err)
+		return false
+	}
+	// the index refuses a height that it has not reached
+	if _, err = s.manager.baseApp.GfSpClient().ListSpExitEvents(ctx, s.chainHeight, spID); err != nil {
+		log.Infow("wait for the block index to reach the chain", "gvg_id", s.gvgID, "chain_height", s.chainHeight, "error", err)
+		return false
+	}
+	return true
+}
+
+// verifyObject checks one object of the GVG and records it as failed if this SP does not hold it.
+// An object that is gone from the chain, discontinued or empty only loses its failed record. A version that was held
+// before is not checked again.
+func (s *VerifyGVGScheduler) verifyObject(listed *types.ObjectInfo) error {
+	objectID := listed.Id.Uint64()
+	if _, ok := s.verifySuccessObjects[objectVersion{objectID: objectID, version: listed.GetVersion()}]; ok {
+		log.Debugw("the object has been verified previously", "object_id", objectID)
+		return nil
+	}
+	objectInfo, err := s.manager.queryRecoveryObject(objectID)
+	if errors.Is(err, errNothingToRecover) {
+		log.Infow("the object is deleted, discontinued or empty on chain", "object_id", objectID)
+		return s.manager.baseApp.GfSpDB().DeleteRecoverFailedObject(objectID)
+	}
+	if err != nil {
+		return err
+	}
+	verified, err := verifyIntegrity(s.manager, objectInfo, s.redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if verified {
+		version := objectVersion{objectID: objectID, version: objectInfo.GetVersion()}
+		if _, ok := s.verifySuccessObjects[version]; !ok {
+			s.verifySuccessObjects[version] = struct{}{}
+			s.verified.Add(1)
+		}
+		return nil
+	}
+	log.Errorw("verified object has not been recovered yet", "object", objectInfo)
+	s.verifyFailedObjects[objectID] = struct{}{}
+	return s.manager.recordFailedObject(&spdb.RecoverFailedObject{
+		ObjectID:        objectID,
+		VirtualGroupID:  s.gvgID,
+		RedundancyIndex: s.redundancyIndex,
+	})
+}
+
+// verifyIntegrity reports whether this SP holds the object, as read from the chain: the integrity
+// record matches the chain checksum and every stored piece matches the record.
 func verifyIntegrity(m *ManageModular, object *types.ObjectInfo, redundancyIndex int32) (bool, error) {
 	integrityMeta, err := m.baseApp.GfSpDB().GetObjectIntegrity(object.Id.Uint64(), redundancyIndex)
 	if err != nil {
@@ -833,7 +1059,29 @@ func verifyIntegrity(m *ManageModular, object *types.ObjectInfo, redundancyIndex
 		log.Errorw("failed to verify the integrity, checksum mismatch", "object_id", object.Id, "redundancy_index", redundancyIndex)
 		return false, nil
 	}
+	for segmentIdx, checksum := range integrityMeta.PieceChecksumList {
+		key := m.baseApp.PieceOp().ChallengePieceKey(object.Id.Uint64(), uint32(segmentIdx), redundancyIndex, object.GetVersion())
+		held, err := m.holdsPiece(key, checksum)
+		if err != nil {
+			log.Errorw("failed to read the stored piece", "object_id", object.Id, "piece_key", key, "error", err)
+			return false, err
+		}
+		if !held {
+			log.Errorw("failed to verify the integrity, stored piece missing or damaged", "object_id", object.Id, "piece_key", key)
+			return false, nil
+		}
+	}
 	return true, nil
+}
+
+// recoveryParams returns the storage params that the object was stored with and its number of segments.
+func (m *ManageModular) recoveryParams(object *types.ObjectInfo) (*types.Params, uint32, error) {
+	params, err := m.baseApp.Consensus().QueryStorageParamsByTimestamp(context.Background(), object.GetLatestUpdatedTime())
+	if err != nil {
+		return nil, 0, err
+	}
+	segmentCount, err := segmentPieceCount(object.GetPayloadSize(), params.GetMaxSegmentSize())
+	return params, segmentCount, err
 }
 
 func segmentPieceCount(payloadSize uint64, maxSegmentSize uint64) (uint32, error) {

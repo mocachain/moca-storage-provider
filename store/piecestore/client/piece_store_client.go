@@ -74,6 +74,7 @@ func (client *StoreClient) GetPiece(ctx context.Context, key string, offset, lim
 		log.Errorw("failed to get piece data from piece store", "piece_key", key, "error", err)
 		return nil, err
 	}
+	defer rc.Close()
 	buf := &bytes.Buffer{}
 	_, err = io.Copy(buf, rc)
 	if err != nil {

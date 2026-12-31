@@ -168,7 +168,7 @@ type; the table is `signRequestSenders` in `base/gfspapp/signer_auth.go`:
 | --- | --- |
 | `approver` | CreateBucketInfo, MigrateBucketInfo, CreateObjectInfo, GfspBucketMigrateInfo |
 | `gateway` | SignSecondarySpMigrationBucket, SignSwapOut, DelegateCreateObject, DelegateUpdateObjectContent |
-| `manager` | SealObjectInfo, SealObjectInfoV2, RejectObjectInfo, DiscontinueBucketInfo, CreateGlobalVirtualGroup, Deposit, DeleteGlobalVirtualGroup, CompleteMigrateBucket, RejectMigrateBucket, GfspBucketMigrateInfo, PeerApprovalRequest, SwapOut, CompleteSwapOut, CompleteSwapIn, CompleteSpExit |
+| `manager` | SealObjectInfo, SealObjectInfoV2, RejectObjectInfo, DiscontinueBucketInfo, CreateGlobalVirtualGroup, Deposit, DeleteGlobalVirtualGroup, CompleteMigrateBucket, RejectMigrateBucket, GfspBucketMigrateInfo, PeerApprovalRequest, SwapOut, CompleteSwapOut, ReserveSwapIn, CompleteSwapIn, CompleteSpExit |
 | `p2p` | PingMsg, PongMsg, GfspReplicatePieceApprovalTask |
 | `receiver` | SignSecondarySealBls |
 | `taskexecutor` | SealObjectInfo, SealObjectInfoV2, GfspReceivePieceTask, GfspRecoverPieceTask, GfspMigrateGvgTask |

@@ -109,6 +109,7 @@ func TestExecuteModular_StartSuccess(t *testing.T) {
 	manage.baseApp.SetGfSpDB(m4)
 	m4.EXPECT().UpdateAllSp(gomock.Any()).Return(nil).AnyTimes()
 	m4.EXPECT().SetOwnSpInfo(gomock.Any()).Return(nil).AnyTimes()
+	m4.EXPECT().ListRecoverGVGStats().Return(nil, nil)
 
 	m5 := vgmgr.NewMockVirtualGroupManager(ctrl)
 	manage.virtualGroupManager = m5
