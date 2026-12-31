@@ -74,6 +74,10 @@ type GCObjectProgressDB interface {
 	// GetGCMetasToGC queries the latest gc meta to continue gc.
 	// It is only used in startup.
 	GetGCMetasToGC(limit int) ([]*GCObjectMeta, error)
+	// SetGCObjectBlockHeight saves the block height after the last block range that was handed out to gc.
+	SetGCObjectBlockHeight(blockHeight uint64) error
+	// GetGCObjectBlockHeight returns the saved block height, or 0 if none is saved.
+	GetGCObjectBlockHeight() (uint64, error)
 }
 
 // SignatureDB abstract object integrity interface.
@@ -85,7 +89,7 @@ type SignatureDB interface {
 	GetObjectIntegrity(objectID uint64, redundancyIndex int32) (*IntegrityMeta, error)
 	// SetObjectIntegrity sets(maybe overwrite) integrity hash info to db.
 	SetObjectIntegrity(integrity *IntegrityMeta) error
-	// DeleteObjectIntegrity deletes the integrity hash.
+	// DeleteObjectIntegrity deletes the integrity hash of the redundancy index, or of AllRedundancyIndexes.
 	DeleteObjectIntegrity(objectID uint64, redundancyIndex int32) error
 	// UpdateIntegrityMeta update both piece checksum and integrity
 	UpdateIntegrityMeta(integrity *IntegrityMeta) error

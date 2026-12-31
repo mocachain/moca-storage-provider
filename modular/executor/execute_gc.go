@@ -10,6 +10,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
@@ -23,6 +24,9 @@ import (
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
+
+// errBucketMigrating says that nobody can tell yet which SP holds a slot, because the bucket of the object is migrating.
+var errBucketMigrating = errors.New("the bucket is migrating")
 
 type GCWorker struct {
 	e *ExecuteModular
@@ -107,20 +111,32 @@ func (gc *GCWorker) deletePieceAndPieceChecksum(ctx context.Context, piece *spdb
 	return nil
 }
 
-// isAllowGCCheck
-func (gc *GCWorker) isAllowGCCheck(objectInfo *storagetypes.ObjectInfo, bucketInfo *metadatatypes.Bucket) bool {
-	// the object is not in a sealed status
-	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED {
-		log.Infow("the object isn't sealed, do not need to gc check")
-		return false
+// gvgOnChain returns the gvg that the chain has for the object of the index. It returns nil if a piece of the slot may
+// still be needed: the chain doesn't have the object, the object is not sealed, or the slot is a secondary one and the
+// object is being updated or has another version. All versions of an object have the same primary SP, the one of the
+// bucket's family. It returns errBucketMigrating while the bucket is migrating.
+func (gc *GCWorker) gvgOnChain(ctx context.Context, indexed *storagetypes.ObjectInfo, redundancyIndex int32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
+	// the bucket comes first: a migration that ends between the two queries has moved the object by the second one
+	bucketInfo, err := gc.e.baseApp.Consensus().QueryBucketInfo(ctx, indexed.GetBucketName())
+	if err != nil {
+		return nil, err
 	}
-	// the bucket is in the process of migration
-	if bucketInfo.GetBucketInfo().GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
-		log.Infow("bucket is migrating, do not need to gc check")
-		return false
+	objectInfo, gvg, err := gc.e.baseApp.Consensus().QueryObjectInfoAndGVG(ctx, indexed.GetBucketName(), indexed.GetObjectName())
+	if err != nil {
+		if strings.Contains(err.Error(), "No such object") { // the gc of deleted objects deletes the pieces
+			return nil, nil
+		}
+		return nil, err
 	}
-	log.Debugw("the object is sealed and the bucket is not migrating, the object can gc", "object", objectInfo, "bucket", bucketInfo)
-	return true
+	if bucketInfo.GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
+		return nil, errBucketMigrating
+	}
+	otherVersion := objectInfo.GetIsUpdating() || objectInfo.GetVersion() != indexed.GetVersion()
+	if !objectInfo.Id.Equal(indexed.Id) || (otherVersion && redundancyIndex != piecestore.PrimarySPRedundancyIndex) {
+		log.CtxInfow(ctx, "keep the piece, the chain has the object in another state", "indexed", indexed, "on_chain", objectInfo)
+		return nil, nil
+	}
+	return gvg, nil
 }
 
 func (gc *GCWorker) getGvgAndSpId(ctx context.Context, objectInfo *storagetypes.ObjectInfo) (*metadatatypes.Bucket, *virtualgrouptypes.GlobalVirtualGroup, uint32, error) {
@@ -147,7 +163,9 @@ func (gc *GCWorker) getGvgAndSpId(ctx context.Context, objectInfo *storagetypes.
 	return bucketInfo, gvg, spID, nil
 }
 
-// checkGVGMatchSP only return ErrInvalidRedundancyIndex means the piece was dislocation
+// checkGVGMatchSP returns ErrInvalidRedundancyIndex if another SP holds the slot that the pieces of the object are
+// for, so this SP doesn't need them. The index only selects the objects to look at, the chain decides. Another error
+// means that nothing is decided yet.
 func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetypes.ObjectInfo, redundancyIndex int32) error {
 	bucketInfo, gvg, spID, err := gc.getGvgAndSpId(ctx, objectInfo)
 	if err != nil || bucketInfo == nil || gvg == nil {
@@ -155,21 +173,24 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 		return err
 	}
 
-	if !gc.isAllowGCCheck(objectInfo, bucketInfo) {
+	if objectInfo.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED {
 		return nil
+	}
+	if bucketInfo.GetBucketInfo().GetBucketStatus() == storagetypes.BUCKET_STATUS_MIGRATING {
+		return errBucketMigrating
 	}
 
 	if slotHolder(gvg, redundancyIndex) == spID {
 		return nil
 	}
-	chainGVG, err := gc.e.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, gvg.GetId())
+	chainGVG, err := gc.gvgOnChain(ctx, objectInfo, redundancyIndex)
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to query gvg from chain", "gvg", gvg, "error", err)
+		log.CtxErrorw(ctx, "failed to get the gvg of the object from chain", "object", objectInfo, "error", err)
 		return err
 	}
 	holder := slotHolder(chainGVG, redundancyIndex)
 	if holder == 0 || holder == spID {
-		log.CtxInfow(ctx, "keep the piece, the local gvg differs from the chain or the slot is unknown",
+		log.CtxInfow(ctx, "keep the piece, the chain has no other holder of the slot",
 			"redundancy_index", redundancyIndex, "gvg", gvg, "chain_gvg", chainGVG)
 		return nil
 	}
@@ -186,6 +207,9 @@ func (gc *GCWorker) checkGVGMatchSP(ctx context.Context, objectInfo *storagetype
 		return nil
 	}
 	if err != nil && gc.isRecovering(chainGVG.GetId(), redundancyIndex) {
+		return nil
+	}
+	if gc.isTakingOver(chainGVG, redundancyIndex, holder, spID) {
 		return nil
 	}
 	log.CtxInfow(ctx, "the piece isn't in correct location, will be delete",
@@ -214,127 +238,95 @@ func (gc *GCWorker) isRecovering(gvgID uint32, redundancyIndex int32) bool {
 	return gvgStats.RedundancyIndex == redundancyIndex
 }
 
-func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {
-	var (
-		err                error
-		waitingGCObjects   []*metadatatypes.Object
-		currentGCBlockID   uint64
-		currentGCObjectID  uint64
-		responseEndBlockID uint64
-		gcObjectNumber     int
-		tryAgainLater      bool
-		taskIsCanceled     bool
-		hasNoObject        bool
-		isSucceed          bool
-	)
-
-	reportProgress := func() bool {
-		reportErr := e.ReportTask(ctx, task)
-		log.CtxDebugw(ctx, "gc object task report progress", "task_info", task.Info(), "error", reportErr)
-		return errors.Is(reportErr, manager.ErrCanceledTask)
-	}
-
-	defer func() {
-		if err == nil && (isSucceed || hasNoObject) { // succeed
-			task.SetCurrentBlockNumber(task.GetEndBlockNumber() + 1)
-			reportProgress()
-		} else { // failed
-			task.SetError(err)
-			reportProgress()
-		}
-		log.CtxDebugw(ctx, "gc object task", "task_info", task.Info(), "is_succeed", isSucceed,
-			"response_end_block_id", responseEndBlockID, "waiting_gc_object_number", len(waitingGCObjects),
-			"has_gc_object_number", gcObjectNumber, "try_again_later", tryAgainLater,
-			"task_is_canceled", taskIsCanceled, "has_no_object", hasNoObject, "error", err)
-	}()
-
-	if waitingGCObjects, responseEndBlockID, err = e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
-		e.baseApp.OperatorAddress(), task.GetStartBlockNumber(), task.GetEndBlockNumber(), true); err != nil {
-		log.CtxErrorw(ctx, "failed to query deleted object list", "task_info", task.Info(), "error", err)
-		return
-	}
-	if responseEndBlockID < task.GetStartBlockNumber() || responseEndBlockID < task.GetEndBlockNumber() {
-		tryAgainLater = true
-		log.CtxInfow(ctx, "metadata is not latest, try again later", "response_end_block_id",
-			responseEndBlockID, "task_info", task.Info())
-		return
-	}
-	if len(waitingGCObjects) == 0 {
-		log.Info("no waiting gc objects")
-		hasNoObject = true
-		return
-	}
-
-	// TODO get sp id from config
-	spId, err := e.getSPID()
+// isTakingOver reports whether this SP has a migrate unit of the slot from the SP that holds it: this SP is the successor
+// of a swap-out, and copies the pieces before it completes the swap-out. It also reports true when the unit cannot be
+// read.
+func (gc *GCWorker) isTakingOver(gvg *virtualgrouptypes.GlobalVirtualGroup, redundancyIndex int32, holder, spID uint32) bool {
+	unit, err := gc.e.baseApp.GfSpDB().QueryMigrateGVGUnit(
+		manager.MakeGVGMigrateKey(gvg.GetId(), gvg.GetFamilyId(), redundancyIndex))
 	if err != nil {
-		log.Errorw("failed to get sp id", "error", err)
-		return
+		return !errors.Is(err, gorm.ErrRecordNotFound)
 	}
+	return unit.SrcSPID == holder && unit.DestSPID == spID
+}
 
-	for _, object := range waitingGCObjects {
-		currentGCBlockID = uint64(object.GetDeleteAt())
-		objectInfo := object.GetObjectInfo()
-		currentGCObjectID = objectInfo.Id.Uint64()
-		if currentGCBlockID < task.GetCurrentBlockNumber() {
-			log.Errorw("skip gc object", "object_info", objectInfo,
-				"task_current_gc_block_id", task.GetCurrentBlockNumber())
-			continue
-		}
-		if _, queryErr := e.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(currentGCObjectID)); queryErr == nil {
-			log.CtxInfow(ctx, "skip gc object that still exists on chain", "object_id", currentGCObjectID)
-			continue
-		} else if !strings.Contains(queryErr.Error(), "No such object") {
-			err = queryErr
-			log.CtxErrorw(ctx, "failed to confirm object deletion on chain", "object_id", currentGCObjectID, "error", queryErr)
-			return
-		}
-		segmentPieceKeyPrefix := fmt.Sprintf("s%d_", currentGCObjectID)
-		deletedSize, deleteErr := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, segmentPieceKeyPrefix)
-		log.CtxDebugw(ctx, "delete the primary sp pieces", "object_info", objectInfo,
-			"piece_key_prefix", segmentPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-		bucketInfo, err := e.baseApp.GfSpClient().GetBucketInfoByBucketName(ctx, objectInfo.BucketName)
-		if err != nil || bucketInfo == nil {
-			log.Errorw("failed to get bucket by bucket name", "bucket_name", objectInfo.BucketName, "error", err)
-			return
-		}
-		gvg, err := e.baseApp.GfSpClient().GetGlobalVirtualGroup(ctx, bucketInfo.BucketInfo.Id.Uint64(), objectInfo.LocalVirtualGroupId)
+// isCanceled reports whether the manager has answered a report with ErrCanceledTask. The error comes with the
+// response, so it is another value with the same code.
+func isCanceled(err error) bool {
+	return gfsperrors.MakeGfSpError(err).GetInnerCode() == manager.ErrCanceledTask.GetInnerCode()
+}
+
+func (e *ExecuteModular) HandleGCObjectTask(ctx context.Context, task coretask.GCObjectTask) {
+	done, err := e.gcDeletedObjects(ctx, task)
+	if done {
+		task.SetCurrentBlockNumber(task.GetEndBlockNumber() + 1)
+	} else {
+		task.SetError(err)
+	}
+	reportErr := e.ReportTask(ctx, task)
+	log.CtxDebugw(ctx, "gc object task", "task_info", task.Info(), "done", done, "error", err, "report_error", reportErr)
+}
+
+// gcDeletedObjects deletes what the SP stores of the objects that were deleted in the block range of the task. The
+// metadata lists them in parts and returns the block that each part ends with. The current block of the task is the
+// block that the list starts with if the task runs again. It returns whether the range is done.
+func (e *ExecuteModular) gcDeletedObjects(ctx context.Context, task coretask.GCObjectTask) (bool, error) {
+	for start := max(task.GetStartBlockNumber(), task.GetCurrentBlockNumber()); start <= task.GetEndBlockNumber(); {
+		objects, listedBlock, err := e.baseApp.GfSpClient().ListDeletedObjectsByBlockNumberRange(ctx,
+			e.baseApp.OperatorAddress(), start, task.GetEndBlockNumber(), true)
 		if err != nil {
-			log.Errorw("failed to get global virtual group", "error", err)
-			return
+			log.CtxErrorw(ctx, "failed to query deleted object list", "task_info", task.Info(), "error", err)
+			return false, err
 		}
-
-		var redundancyIndex int32 = -1
-		// since in GC the object will be completely deleted, simply find all pieces with the piece key prefix and remove them
-		ECPieceKeyPrefix := fmt.Sprintf("e%d_", currentGCObjectID)
-		if len(gvg.GetSecondarySpIds()) != 0 {
-			for rIdx, sspId := range gvg.GetSecondarySpIds() {
-				if spId == sspId {
-					redundancyIndex = int32(rIdx)
-					// ignore this delete api error, TODO: refine gc workflow by enrich metadata index.
-					deletedSize, deleteErr = e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, ECPieceKeyPrefix)
-					log.CtxDebugw(ctx, "delete the secondary sp pieces by prefix",
-						"object_info", objectInfo, "piece_key_prefix", ECPieceKeyPrefix, "deletedSize", deletedSize, "error", deleteErr)
-				}
+		if listedBlock < start {
+			log.CtxInfow(ctx, "metadata is not latest, try again later", "listed_block", listedBlock, "task_info", task.Info())
+			return false, nil
+		}
+		for _, object := range objects {
+			objectInfo := object.GetObjectInfo()
+			deleted, err := e.gcDeletedObject(ctx, objectInfo.Id.Uint64())
+			if err != nil {
+				return false, err
 			}
-		} else {
-			log.CtxErrorw(ctx, "skip gc ec pieces because the secondary sp list is empty", "object_id", currentGCObjectID)
+			if !deleted {
+				continue
+			}
+			task.SetCurrentBlockNumber(uint64(object.GetUpdateAt()))
+			metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
+			if isCanceled(e.ReportTask(ctx, task)) {
+				log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
+				return false, nil
+			}
+			log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", object.GetUpdateAt())
 		}
-
-		// ignore this delete api error, TODO: refine gc workflow by enrich metadata index
-		deleteErr = e.baseApp.GfSpDB().DeleteObjectIntegrity(objectInfo.Id.Uint64(), redundancyIndex)
-		log.CtxDebugw(ctx, "delete the object integrity meta", "object_info", objectInfo, "error", deleteErr)
-		task.SetCurrentBlockNumber(currentGCBlockID)
-		task.SetLastDeletedObjectId(currentGCObjectID)
-		metrics.GCObjectCounter.WithLabelValues(e.Name()).Inc()
-		if taskIsCanceled = reportProgress(); taskIsCanceled {
-			log.CtxErrorw(ctx, "gc object task has been canceled", "current_gc_object_info", objectInfo, "task_info", task.Info())
-			return
-		}
-		log.CtxDebugw(ctx, "succeed to gc an object", "object_info", objectInfo, "deleted_at_block_id", currentGCBlockID)
-		gcObjectNumber++
+		start = listedBlock + 1
+		task.SetCurrentBlockNumber(start)
 	}
-	isSucceed = true
+	return true, nil
+}
+
+// gcDeletedObject deletes the pieces and the integrity metas that the SP stores of an object, if the chain no longer
+// has the object. It returns whether it deleted them.
+func (e *ExecuteModular) gcDeletedObject(ctx context.Context, objectID uint64) (bool, error) {
+	if _, err := e.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(objectID)); err == nil {
+		log.CtxInfow(ctx, "skip gc object that still exists on chain", "object_id", objectID)
+		return false, nil
+	} else if !strings.Contains(err.Error(), "No such object") {
+		log.CtxErrorw(ctx, "failed to confirm object deletion on chain", "object_id", objectID, "error", err)
+		return false, err
+	}
+	for _, prefix := range []string{fmt.Sprintf("s%d_", objectID), fmt.Sprintf("e%d_", objectID)} {
+		deletedSize, err := e.baseApp.PieceStore().DeletePiecesByPrefix(ctx, prefix)
+		log.CtxDebugw(ctx, "delete the pieces of a deleted object", "piece_key_prefix", prefix, "deleted_size", deletedSize, "error", err)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := e.baseApp.GfSpDB().DeleteObjectIntegrity(objectID, corespdb.AllRedundancyIndexes); err != nil {
+		log.CtxErrorw(ctx, "failed to delete the integrity metas of a deleted object", "object_id", objectID, "error", err)
+		return false, err
+	}
+	return true, nil
 }
 
 func (e *ExecuteModular) HandleGCZombiePieceTask(ctx context.Context, task coretask.GCZombiePieceTask) {
@@ -424,7 +416,6 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 		gvgList         []*virtualgrouptypes.GlobalVirtualGroup
 		err             error
 		objectErr       error  // the first error of an object, the other objects are still handled
-		startAfter      uint64 = 0
 		limit           uint32 = 100
 		objectList      []*metadatatypes.ObjectDetails
 		gcNum           uint64 = 0
@@ -437,7 +428,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 	reportProgress := func() bool {
 		reportErr := e.ReportTask(ctx, task)
 		log.CtxDebugw(ctx, "gc object task report progress", "task_info", task.Info(), "error", reportErr)
-		return errors.Is(reportErr, manager.ErrCanceledTask)
+		return isCanceled(reportErr)
 	}
 	defer func() {
 		task.SetTotalGvgNum(gvgTotalNum)
@@ -475,6 +466,7 @@ func (e *ExecuteModular) HandleGCBucketMigrationBucket(ctx context.Context, task
 			err = errors.New("gvg family id mismatch")
 			return
 		}
+		startAfter := uint64(0)
 		for {
 			if objectList, err = e.baseApp.GfSpClient().ListObjectsByGVGAndBucketForGC(ctx, gvg.GetId(), bucketID, startAfter, limit); err != nil {
 				log.CtxErrorw(ctx, "failed to list objectList by gvg and bucket for gc", "bucket_id", bucketID, "gvg", gvg, "error", err)
@@ -530,7 +522,8 @@ func (e *ExecuteModular) gcZombiePieceFromIntegrityMeta(ctx context.Context, tas
 		objInfoFromChain               *storagetypes.ObjectInfo
 	)
 
-	if waitingVerifyGCIntegrityPieces, err = e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetStartObjectId()), int64(task.GetEndObjectId()), true); err != nil {
+	// the list ends before its end object id, and the task includes it
+	if waitingVerifyGCIntegrityPieces, err = e.baseApp.GfSpDB().ListIntegrityMetaByObjectIDRange(int64(task.GetStartObjectId()), int64(task.GetEndObjectId())+1, true); err != nil {
 		log.CtxErrorw(ctx, "failed to query gc integrity pieces list", "task_info", task.Info(), "error", err)
 		return err
 	}
@@ -615,7 +608,7 @@ func (e *ExecuteModular) gcZombiePieceFromPieceHash(ctx context.Context, task co
 					// from the prev one(onchain or metadata still have it until the object is sealed).
 					// Need to make sure these updated pieces will not be GC.
 					if objInfoFromChain.IsUpdating {
-						return nil
+						continue
 					}
 					// 2) If there is an error querying metadata but the chain contains object information, recheck the meta.
 					if e.gcWorker.checkGVGMatchSP(ctx, objInfoFromChain, piece.RedundancyIndex) == ErrInvalidRedundancyIndex {
@@ -629,7 +622,7 @@ func (e *ExecuteModular) gcZombiePieceFromPieceHash(ctx context.Context, task co
 			// from the prev one(onchain or metadata still have it until the object is sealed).
 			// Need to make sure these updated pieces will not be GC.
 			if objectInfoFromMetadata.IsUpdating {
-				return nil
+				continue
 			}
 			// 3) Validate using Metadata information.
 			if e.gcWorker.checkGVGMatchSP(ctx, objectInfoFromMetadata, piece.RedundancyIndex) == ErrInvalidRedundancyIndex {

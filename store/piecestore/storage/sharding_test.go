@@ -3,12 +3,15 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 func TestNewSharded(t *testing.T) {
@@ -233,6 +236,42 @@ func TestSharded_DeleteObject(t *testing.T) {
 			assert.Equal(t, tt.wantedErr, err)
 		})
 	}
+}
+
+func TestSharded_DeleteObjectsByPrefix(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSharded(PieceStoreConfig{
+		Shards: 3,
+		Store:  ObjectStorageConfig{Storage: MemoryStore, BucketURL: "test%d", IAMType: AKSKIAMType},
+	})
+	require.NoError(t, err)
+	for i := 0; i < 5000; i++ {
+		require.NoError(t, store.PutObject(ctx, fmt.Sprintf("s1_s%d", i), strings.NewReader("a")))
+	}
+	require.NoError(t, store.PutObject(ctx, "s10_s0", strings.NewReader("a")))
+	shards := store.(*sharded)
+	left := func() (n int) {
+		for _, o := range shards.stores {
+			if m, ok := o.(*memoryStore); ok {
+				n += len(m.objects)
+			}
+		}
+		return n
+	}
+
+	size, err := store.DeleteObjectsByPrefix(ctx, "s1_")
+	assert.NoError(t, err)
+	assert.Equal(t, uint64(5000), size)
+	assert.Equal(t, 1, left())
+
+	// a shard that fails does not stop the others
+	failing := NewMockObjectStorage(gomock.NewController(t))
+	failing.EXPECT().DeleteObjectsByPrefix(gomock.Any(), "s10_").Return(uint64(7), ErrNoSuchBucket)
+	shards.stores = append([]ObjectStorage{failing}, shards.stores...)
+	size, err = store.DeleteObjectsByPrefix(ctx, "s10_")
+	assert.ErrorIs(t, err, ErrNoSuchBucket)
+	assert.Equal(t, uint64(8), size)
+	assert.Equal(t, 0, left())
 }
 
 func TestSharded_HeadBucket(t *testing.T) {

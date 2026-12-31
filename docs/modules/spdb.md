@@ -101,6 +101,10 @@ type GCObjectProgressDB interface {
     // GetGCMetasToGC queries the latest gc meta to continue gc.
     // It is only used in startup.
     GetGCMetasToGC(limit int) ([]*GCObjectMeta, error)
+    // SetGCObjectBlockHeight saves the block height after the last block range that was handed out to gc.
+    SetGCObjectBlockHeight(blockHeight uint64) error
+    // GetGCObjectBlockHeight returns the saved block height, or 0 if none is saved.
+    GetGCObjectBlockHeight() (uint64, error)
 }
 
 // GCObjectMeta defines the gc object range progress info.

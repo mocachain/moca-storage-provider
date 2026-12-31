@@ -10,6 +10,7 @@ import (
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/mocachain/moca-storage-provider/core/vgmgr"
@@ -20,6 +21,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/gfsptqueue"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
@@ -109,6 +111,8 @@ func TestExecuteModular_StartSuccess(t *testing.T) {
 	manage.baseApp.SetGfSpDB(m4)
 	m4.EXPECT().UpdateAllSp(gomock.Any()).Return(nil).AnyTimes()
 	m4.EXPECT().SetOwnSpInfo(gomock.Any()).Return(nil).AnyTimes()
+	m4.EXPECT().GetGCObjectBlockHeight().Return(uint64(0), nil)
+	m4.EXPECT().GetGCMetasToGC(-1).Return(nil, nil)
 	m4.EXPECT().ListRecoverGVGStats().Return(nil, nil)
 
 	m5 := vgmgr.NewMockVirtualGroupManager(ctrl)
@@ -118,7 +122,7 @@ func TestExecuteModular_StartSuccess(t *testing.T) {
 		PrimarySPID: 1,
 	}, nil).AnyTimes()
 
-	err := manage.Start(context.TODO())
+	err := manage.Start(t.Context())
 	assert.Nil(t, err)
 	ctrl.Finish()
 }
@@ -277,17 +281,130 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 		},
 	}, nil).AnyTimes()
 
-	m1.EXPECT().GetGCMetasToGC(gomock.Any()).Return([]*spdb.GCObjectMeta{
-		{
-			StartBlockHeight:    1,
-			EndBlockHeight:      2,
-			CurrentBlockHeight:  1,
-			LastDeletedObjectID: 0,
-		},
-	}, nil).AnyTimes()
-	manage.gcBlockHeight = 3
+	m1.EXPECT().GetGCObjectBlockHeight().Return(uint64(0), nil)
+	m1.EXPECT().GetGCMetasToGC(-1).Return(nil, nil)
 	err := manage.LoadTaskFromDB()
 	assert.Equal(t, nil, err)
+}
+
+// After a start the gc of deleted objects continues from the first block of the oldest block range that was handed
+// out and is not done, or else from the saved block. It does so whether the other tasks are loaded from the db or not.
+func TestManageModular_LoadTaskFromDBContinuesGCObject(t *testing.T) {
+	cases := []struct {
+		name    string
+		saved   uint64
+		notDone []*spdb.GCObjectMeta
+		want    uint64
+	}{
+		{name: "nothing saved, as at the first start with this version", want: 0},
+		{
+			name:    "nothing saved, block ranges that are not done",
+			notDone: []*spdb.GCObjectMeta{{TaskKey: "a", StartBlockHeight: 2002, EndBlockHeight: 3002}},
+			want:    0,
+		},
+		{name: "every block range that was handed out is done", saved: 5005, want: 5005},
+		{
+			name:  "two block ranges are not done",
+			saved: 5005,
+			notDone: []*spdb.GCObjectMeta{
+				{TaskKey: "b", StartBlockHeight: 4004, EndBlockHeight: 5004},
+				{TaskKey: "a", StartBlockHeight: 3003, EndBlockHeight: 4003, CurrentBlockHeight: 3500},
+			},
+			want: 3003,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			manage := setup(t)
+			db := spdb.NewMockSPDB(gomock.NewController(t))
+			manage.baseApp.SetGfSpDB(db)
+			db.EXPECT().GetGCObjectBlockHeight().Return(c.saved, nil)
+			db.EXPECT().GetGCMetasToGC(-1).Return(c.notDone, nil)
+			if len(c.notDone) > 0 {
+				saved := db.EXPECT().SetGCObjectBlockHeight(c.want).Return(nil)
+				for _, meta := range c.notDone {
+					db.EXPECT().DeleteGCObjectProgress(meta.TaskKey).Return(nil).After(saved)
+				}
+			}
+			manage.gcBlockHeight = 77
+
+			assert.NoError(t, manage.LoadTaskFromDB())
+			assert.Equal(t, c.want, manage.gcBlockHeight)
+		})
+	}
+}
+
+// The rows of the block ranges that are not done are the only record of them until their first block is saved. If
+// it cannot be saved, the rows stay and the start fails.
+func TestManageModular_LoadTaskFromDBKeepsGCObjectRowsIfTheBlockIsNotSaved(t *testing.T) {
+	manage := setup(t)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manage.baseApp.SetGfSpDB(db)
+	db.EXPECT().GetGCObjectBlockHeight().Return(uint64(5005), nil)
+	db.EXPECT().GetGCMetasToGC(-1).Return([]*spdb.GCObjectMeta{{TaskKey: "a", StartBlockHeight: 3003, EndBlockHeight: 4003}}, nil)
+	db.EXPECT().SetGCObjectBlockHeight(uint64(3003)).Return(mockErr)
+	manage.gcBlockHeight = 77
+
+	assert.Equal(t, mockErr, manage.LoadTaskFromDB())
+	assert.Equal(t, uint64(77), manage.gcBlockHeight)
+}
+
+// A block range is handed out together with its row of ranges that are not done, and then the block after it is saved.
+func TestManageModular_pushGCObjectTask(t *testing.T) {
+	cases := []struct {
+		name          string
+		currentHeight uint64
+		insertErr     error
+		queued        int // tasks in the queue, which has room for four
+		wantHeight    uint64
+		wantTasks     int
+	}{
+		{name: "hands out the next block range", currentHeight: 10000, wantHeight: 4004, wantTasks: 1},
+		{name: "waits for the safe distance to the current block", currentHeight: 5002, wantHeight: 3003},
+		{name: "keeps the block range if it cannot be saved as not done", currentHeight: 10000, insertErr: mockErr, wantHeight: 3003},
+		{name: "keeps the block range if the queue is full", currentHeight: 10000, queued: 4, wantHeight: 3003, wantTasks: 4},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			manage := setup(t)
+			manage.gcObjectQueue = gfsptqueue.NewGfSpTQueueWithLimit("test", 4)
+			manage.gcBlockHeight, manage.gcObjectBlockInterval, manage.gcSafeBlockDistance = 3003, 1000, 1000
+			ctrl := gomock.NewController(t)
+			chain := consensus.NewMockConsensus(ctrl)
+			chain.EXPECT().CurrentHeight(gomock.Any()).Return(c.currentHeight, nil)
+			manage.baseApp.SetConsensus(chain)
+			db := spdb.NewMockSPDB(ctrl)
+			manage.baseApp.SetGfSpDB(db)
+			for i := range c.queued {
+				queued := &gfsptask.GfSpGCObjectTask{}
+				queued.InitGCObjectTask(0, uint64(i), uint64(i), 60)
+				require.NoError(t, manage.gcObjectQueue.Push(queued))
+			}
+			var inserted string
+			if c.wantTasks > 0 || c.insertErr != nil {
+				db.EXPECT().InsertGCObjectProgress(gomock.Any()).DoAndReturn(func(meta *spdb.GCObjectMeta) error {
+					assert.Equal(t, [2]uint64{3003, 4003}, [2]uint64{meta.StartBlockHeight, meta.EndBlockHeight})
+					assert.Equal(t, c.queued, manage.gcObjectQueue.Len())
+					inserted = meta.TaskKey
+					return c.insertErr
+				})
+			}
+			if c.wantHeight == 4004 {
+				db.EXPECT().SetGCObjectBlockHeight(uint64(4004)).Return(nil)
+			}
+			if c.queued == 4 {
+				db.EXPECT().DeleteGCObjectProgress(gomock.Any()).DoAndReturn(func(key string) error {
+					assert.Equal(t, inserted, key)
+					return nil
+				})
+			}
+
+			manage.pushGCObjectTask(context.Background())
+
+			assert.Equal(t, c.wantHeight, manage.gcBlockHeight)
+			assert.Equal(t, c.wantTasks, manage.gcObjectQueue.Len())
+		})
+	}
 }
 
 func TestManageModular_QueryRecoverProcessVGF(t *testing.T) {

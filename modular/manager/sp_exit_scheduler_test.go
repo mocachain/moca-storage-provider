@@ -165,6 +165,23 @@ func TestSPExitSchedulerUpdateMigrateProgressPersistsCompletedMigration(t *testi
 	require.Equal(t, Migrated, unit.MigrateStatus)
 }
 
+// A gvg unit is scheduled when it is in the db. A notice that couldn't store it is followed by another one.
+func TestDestSPTaskRunnerStoresAUnitBeforeItIsScheduled(t *testing.T) {
+	manager := setup(t)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	manager.baseApp.SetGfSpDB(db)
+	runner := NewDestSPTaskRunner(manager, nil)
+	unit := &SPExitGVGExecuteUnit{BasicGVGMigrateExecuteUnit: BasicGVGMigrateExecuteUnit{SrcGVG: &virtualgrouptypes.GlobalVirtualGroup{Id: 18, FamilyId: 7}}}
+	failed := db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(mockErr)
+	db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).Return(nil).After(failed)
+
+	require.ErrorIs(t, runner.AddNewMigrateGVGUnit(unit), mockErr)
+	require.Empty(t, runner.gvgUnits)
+	require.NoError(t, runner.AddNewMigrateGVGUnit(unit))
+	require.NoError(t, runner.AddNewMigrateGVGUnit(unit))
+	require.Len(t, runner.gvgUnits, 1)
+}
+
 // A family swap out is completed once, after every gvg that the family has on chain is copied.
 func TestDestSPTaskRunnerCompletesFamilySwapOutAfterLastGVG(t *testing.T) {
 	const familyID = uint32(7)
@@ -311,21 +328,23 @@ func TestSPExitSchedulerCountsGVGsThatFinishEarly(t *testing.T) {
 			db.EXPECT().UpdateSwapOutUnitCompletedGVGList(makeSwapOutKey(swapOut), gomock.Any()).Return(nil).AnyTimes()
 			db.EXPECT().UpdateMigrateGVGUnitStatus(gomock.Any(), int(Migrated)).Return(nil).AnyTimes()
 			db.EXPECT().InsertMigrateGVGUnit(gomock.Any()).DoAndReturn(func(meta *spdb.MigrateGVGUnitMeta) error {
-				if meta.GlobalVirtualGroupID == gvgs[1].GetId() && failedInserts > 0 {
+				if meta.GlobalVirtualGroupID == gvgs[0].GetId() {
+					return nil
+				}
+				if failedInserts > 0 {
 					failedInserts--
 					return insertErr
 				}
-				return finish(meta.GlobalVirtualGroupID)
-			}).Times(len(gvgs))
+				// the first gvg finishes before the second one is added
+				return finish(gvgs[0].GetId())
+			}).Times(len(gvgs) + failedInserts)
 			client.EXPECT().CompleteSwapOut(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
 
 			if failedInserts > 0 {
 				require.ErrorIs(t, scheduler.AddSwapOutToTaskRunner(swapOut), insertErr)
-				require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
-				require.NoError(t, finish(gvgs[1].GetId()))
-				return
 			}
 			require.NoError(t, scheduler.AddSwapOutToTaskRunner(swapOut))
+			require.NoError(t, finish(gvgs[1].GetId()))
 		})
 	}
 }

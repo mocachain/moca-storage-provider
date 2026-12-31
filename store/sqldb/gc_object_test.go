@@ -134,3 +134,39 @@ func TestSpDBImpl_GetGCMetasToGCFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), mockDBInternalError.Error())
 	assert.Equal(t, 0, len(data))
 }
+
+func TestSpDBImpl_SetGCObjectBlockHeight(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO `migrate_subscribe_progress` (`event_name`,`last_subscribed_block_height`) VALUES (?,?) ON DUPLICATE KEY UPDATE `last_subscribed_block_height`=VALUES(`last_subscribed_block_height`)").
+		WithArgs(GCObjectBlockHeightKey, 4004).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	assert.NoError(t, s.SetGCObjectBlockHeight(4004))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSpDBImpl_GetGCObjectBlockHeight(t *testing.T) {
+	const query = "SELECT * FROM `migrate_subscribe_progress` WHERE event_name = ? ORDER BY `migrate_subscribe_progress`.`event_name` LIMIT 1"
+	t.Run("saved", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectQuery(query).WithArgs(GCObjectBlockHeightKey).WillReturnRows(
+			sqlmock.NewRows([]string{"event_name", "last_subscribed_block_height"}).AddRow(GCObjectBlockHeightKey, 4004))
+		height, err := s.GetGCObjectBlockHeight()
+		assert.NoError(t, err)
+		assert.Equal(t, uint64(4004), height)
+	})
+	t.Run("nothing saved", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectQuery(query).WithArgs(GCObjectBlockHeightKey).WillReturnRows(
+			sqlmock.NewRows([]string{"event_name", "last_subscribed_block_height"}))
+		height, err := s.GetGCObjectBlockHeight()
+		assert.NoError(t, err)
+		assert.Equal(t, uint64(0), height)
+	})
+	t.Run("db error", func(t *testing.T) {
+		s, mock := setupDB(t)
+		mock.ExpectQuery(query).WillReturnError(mockDBInternalError)
+		_, err := s.GetGCObjectBlockHeight()
+		assert.ErrorIs(t, err, mockDBInternalError)
+	})
+}

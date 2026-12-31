@@ -1,6 +1,7 @@
 package spdb
 
 import (
+	"math"
 	"time"
 
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
@@ -49,6 +50,9 @@ type GCPieceMeta struct {
 
 // UnknownVersion is the version of an integrity meta that the SP stored without one.
 const UnknownVersion = int64(-1)
+
+// AllRedundancyIndexes as the redundancy index of DeleteObjectIntegrity stands for every integrity meta of the object.
+const AllRedundancyIndexes int32 = math.MaxInt32
 
 // IntegrityMeta defines the payload integrity hash and piece checksum with objectID, and the version of the object that
 // they are of.

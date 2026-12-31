@@ -86,36 +86,14 @@ func (m *memoryStore) DeleteObject(ctx context.Context, key string) error {
 }
 
 func (m *memoryStore) DeleteObjectsByPrefix(ctx context.Context, key string) (uint64, error) {
-	var (
-		continueDeleteObject = true
-		batchSize            = int64(1000)
-		size                 uint64
-	)
-
-	for continueDeleteObject {
-		// batch list and delete objects
-		objs, err := m.ListObjects(ctx, key, "", "", batchSize)
-		if err != nil {
-			log.Errorw("DeleteObjectsByPrefix read directory error", "error", err)
-			return size, err
-		}
-
-		// if the object listed here is less than required batch size, meaning it is the last page
-		if int64(len(objs)) < batchSize {
-			continueDeleteObject = false
-		}
-
-		for _, obj := range objs {
-			deleteErr := m.DeleteObject(ctx, obj.Key())
-			if deleteErr != nil {
-				log.Errorw("remove single file by prefix error", "error", err)
-			} else {
-				size += uint64(obj.Size())
+	return deleteByPrefix(ctx, key, m.ListObjects, func(ctx context.Context, keys []string) ([]string, error) {
+		for i, k := range keys {
+			if err := m.DeleteObject(ctx, k); err != nil {
+				return keys[:i], err
 			}
 		}
-	}
-
-	return size, nil
+		return keys, nil
+	})
 }
 
 func (m *memoryStore) HeadBucket(ctx context.Context) error {

@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -472,6 +473,78 @@ func TestMetadataModular_GfSpListDeletedObjectsByBlockNumberRange_Failed2(t *tes
 		IncludePrivate:   false,
 	})
 	assert.NotNil(t, err)
+}
+
+// deletedObjectsAt returns one deleted object for each block number.
+func deletedObjectsAt(blockNumbers ...int64) []*bsdb.Object {
+	objects := make([]*bsdb.Object, 0, len(blockNumbers))
+	for i, blockNumber := range blockNumbers {
+		objects = append(objects, &bsdb.Object{ObjectID: common.BigToHash(big.NewInt(int64(i))), Removed: true, UpdateAt: blockNumber})
+	}
+	return objects
+}
+
+// A full list may end in the middle of a block. The reply leaves that block to the next request.
+func TestMetadataModular_GfSpListDeletedObjectsByBlockNumberRange_FullListEndsAtWholeBlock(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	blockNumbers := make([]int64, bsdb.DeletedObjectsDefaultSize)
+	for i := range blockNumbers {
+		blockNumbers[i] = 5
+		if i >= 600 {
+			blockNumbers[i] = 7
+		}
+	}
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(10), nil)
+	m.EXPECT().ListDeletedObjectsByBlockNumberRange(uint64(1), uint64(8), true).Return(deletedObjectsAt(blockNumbers...), nil)
+
+	resp, err := a.GfSpListDeletedObjectsByBlockNumberRange(context.Background(), &types.GfSpListDeletedObjectsByBlockNumberRangeRequest{
+		StartBlockNumber: 1, EndBlockNumber: 8, IncludePrivate: true,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 600, len(resp.Objects))
+	assert.Equal(t, uint64(6), resp.EndBlockNumber)
+}
+
+// A block with more deleted objects than a list holds is returned whole.
+func TestMetadataModular_GfSpListDeletedObjectsByBlockNumberRange_FullListOfOneBlock(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	block := func(count int) []*bsdb.Object {
+		blockNumbers := make([]int64, count)
+		for i := range blockNumbers {
+			blockNumbers[i] = 5
+		}
+		return deletedObjectsAt(blockNumbers...)
+	}
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(10), nil)
+	m.EXPECT().ListDeletedObjectsByBlockNumberRange(uint64(1), uint64(8), true).Return(block(bsdb.DeletedObjectsDefaultSize), nil)
+	m.EXPECT().ListDeletedObjectsByBlockNumberRange(uint64(5), uint64(5), true).Return(block(2500), nil)
+
+	resp, err := a.GfSpListDeletedObjectsByBlockNumberRange(context.Background(), &types.GfSpListDeletedObjectsByBlockNumberRangeRequest{
+		StartBlockNumber: 1, EndBlockNumber: 8, IncludePrivate: true,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 2500, len(resp.Objects))
+	assert.Equal(t, uint64(5), resp.EndBlockNumber)
+}
+
+// A list that is not full covers the whole range.
+func TestMetadataModular_GfSpListDeletedObjectsByBlockNumberRange_ShortListCoversTheRange(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(10), nil)
+	m.EXPECT().ListDeletedObjectsByBlockNumberRange(uint64(1), uint64(8), true).Return(deletedObjectsAt(5, 5, 7), nil)
+
+	resp, err := a.GfSpListDeletedObjectsByBlockNumberRange(context.Background(), &types.GfSpListDeletedObjectsByBlockNumberRangeRequest{
+		StartBlockNumber: 1, EndBlockNumber: 8, IncludePrivate: true,
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 3, len(resp.Objects))
+	assert.Equal(t, uint64(8), resp.EndBlockNumber)
 }
 
 func TestMetadataModular_GfSpGetObjectMeta_Success(t *testing.T) {

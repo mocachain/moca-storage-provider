@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	sdkmath "cosmossdk.io/math"
@@ -17,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/modular/manager"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -38,6 +40,8 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		swapInErr  error
 		recovering *corespdb.RecoverGVGStats // nil if the recovery progress must not be read
 		statsErr   error
+		unit       *corespdb.MigrateGVGUnitMeta // the migrate unit of the slot, nil if there is none
+		unitErr    error
 		wantDelete bool
 	}{
 		{name: "primary, held here", index: -1, local: group(self, other)},
@@ -57,6 +61,10 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 		{name: "primary, in recovery", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: -1}},
 		{name: "secondary, in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 0}},
 		{name: "another slot in recovery", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, recovering: &corespdb.RecoverGVGStats{RedundancyIndex: 1}, wantDelete: true},
+		{name: "primary, swap out to this sp", index: -1, local: group(other), chain: group(other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: other, DestSPID: self}},
+		{name: "secondary, swap out to this sp", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: other, DestSPID: self}},
+		{name: "swap out of an sp that held the slot before", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unit: &corespdb.MigrateGVGUnitMeta{SrcSPID: 7, DestSPID: self}, wantDelete: true},
+		{name: "migrate unit not readable", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: gorm.ErrRecordNotFound, unitErr: mockErr},
 		{name: "recovery progress not readable", index: 0, local: group(8, other), chain: group(8, other), swapInErr: noSwapIn, statsErr: mockErr},
 	}
 	for _, tt := range cases {
@@ -70,8 +78,10 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(tt.local, nil)
 			e.baseApp.SetGfSpClient(client)
 			chain := consensus.NewMockConsensus(ctrl)
+			object := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}
 			if tt.chain != nil {
-				chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(3)).Return(tt.chain, tt.chainErr)
+				chain.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}, nil)
+				chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), gomock.Any(), gomock.Any()).Return(object, tt.chain, tt.chainErr)
 			}
 			if tt.swapIn != nil || tt.swapInErr != nil {
 				familyID, gvgID := uint32(0), uint32(3)
@@ -85,10 +95,13 @@ func TestGCWorker_checkGVGMatchSP(t *testing.T) {
 			if tt.recovering != nil || tt.statsErr != nil {
 				db.EXPECT().GetRecoverGVGStats(uint32(3)).Return(tt.recovering, tt.statsErr)
 			}
+			if tt.unit == nil && tt.unitErr == nil {
+				tt.unitErr = gorm.ErrRecordNotFound
+			}
+			db.EXPECT().QueryMigrateGVGUnit(manager.MakeGVGMigrateKey(3, 2, tt.index)).Return(tt.unit, tt.unitErr).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
-			err := NewGCWorker(e).checkGVGMatchSP(context.Background(),
-				&storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}, tt.index)
+			err := NewGCWorker(e).checkGVGMatchSP(context.Background(), object, tt.index)
 			assert.Equal(t, tt.wantDelete, err == ErrInvalidRedundancyIndex)
 		})
 	}
@@ -100,12 +113,18 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 		name         string
 		firstErr     error // result of the chain query for the first object
 		paramsErr    error // result of the first query for the storage params
+		updating     bool  // the chain has the first object as being updated
+		indexStatus  storagetypes.BucketStatus
+		chainStatus  storagetypes.BucketStatus
 		wantDeleted  []string
 		wantFinished bool
 	}{
 		{name: "all objects checked", wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
 		{name: "first object not checked", firstErr: mockErr, wantDeleted: []string{"s2_s0"}},
 		{name: "first object not deleted", paramsErr: mockErr, wantDeleted: []string{"s2_s0"}},
+		{name: "first object is being updated", updating: true, wantDeleted: []string{"s1_s0", "s2_s0"}, wantFinished: true},
+		{name: "bucket migrates again", indexStatus: storagetypes.BUCKET_STATUS_MIGRATING, chainStatus: storagetypes.BUCKET_STATUS_MIGRATING},
+		{name: "bucket migrates again, the index does not have it yet", chainStatus: storagetypes.BUCKET_STATUS_MIGRATING},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,12 +134,14 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			e.spID = self
 			e.gcWorker = NewGCWorker(e)
 			e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
-			bucket := &storagetypes.BucketInfo{Id: sdkmath.NewUint(bucketID), GlobalVirtualGroupFamilyId: familyID}
+			bucket := &storagetypes.BucketInfo{Id: sdkmath.NewUint(bucketID), GlobalVirtualGroupFamilyId: familyID, BucketStatus: tt.chainStatus}
+			indexBucket := *bucket
+			indexBucket.BucketStatus = tt.indexStatus
 			group := &virtualgrouptypes.GlobalVirtualGroup{Id: 3, FamilyId: familyID, PrimarySpId: other}
 			var objects []*metadatatypes.ObjectDetails
 			for id := uint64(1); id <= 2; id++ {
 				objects = append(objects, &metadatatypes.ObjectDetails{Object: &metadatatypes.Object{ObjectInfo: &storagetypes.ObjectInfo{
-					Id: sdkmath.NewUint(id), PayloadSize: 1, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED,
+					Id: sdkmath.NewUint(id), ObjectName: fmt.Sprint(id), PayloadSize: 1, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED,
 				}}})
 			}
 
@@ -132,18 +153,21 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			}).AnyTimes()
 			client.EXPECT().ListGlobalVirtualGroupsByBucket(gomock.Any(), bucketID).Return([]*virtualgrouptypes.GlobalVirtualGroup{group}, nil)
 			client.EXPECT().ListObjectsByGVGAndBucketForGC(gomock.Any(), group.Id, bucketID, uint64(0), gomock.Any()).Return(objects, nil)
-			client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{BucketInfo: bucket}, nil).Times(2)
+			client.EXPECT().GetBucketInfoByBucketName(gomock.Any(), gomock.Any()).Return(&metadatatypes.Bucket{BucketInfo: &indexBucket}, nil).Times(2)
 			client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), bucketID, gomock.Any()).Return(group, nil).Times(2)
 			e.baseApp.SetGfSpClient(client)
 
 			chain := consensus.NewMockConsensus(ctrl)
 			chain.EXPECT().QueryBucketInfoById(gomock.Any(), bucketID).Return(bucket, nil)
-			first := chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, tt.firstErr)
-			chain.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), group.Id).Return(group, nil).After(first)
+			chain.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(bucket, nil).AnyTimes()
+			first := *objects[0].Object.ObjectInfo
+			first.IsUpdating = tt.updating
+			chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), gomock.Any(), "1").Return(&first, group, tt.firstErr).AnyTimes()
+			chain.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), gomock.Any(), "2").Return(objects[1].Object.ObjectInfo, group, nil).AnyTimes()
 			chain.EXPECT().QuerySwapInInfo(gomock.Any(), familyID, uint32(0)).Return(nil, errors.New("swap in info not exist")).AnyTimes()
 			params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}}
-			first = chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, tt.paramsErr)
-			chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, nil).AnyTimes().After(first)
+			firstParams := chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, tt.paramsErr).MaxTimes(1)
+			chain.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, nil).AnyTimes().After(firstParams)
 			e.baseApp.SetConsensus(chain)
 
 			var deleted []string
@@ -156,6 +180,7 @@ func TestExecuteModular_HandleGCBucketMigrationBucket(t *testing.T) {
 			db := corespdb.NewMockSPDB(ctrl)
 			db.EXPECT().DeleteObjectIntegrity(gomock.Any(), int32(piecestore.PrimarySPRedundancyIndex)).Return(nil).AnyTimes()
 			db.EXPECT().GetRecoverGVGStats(group.Id).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+			db.EXPECT().QueryMigrateGVGUnit(gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 			e.baseApp.SetGfSpDB(db)
 
 			e.HandleGCBucketMigrationBucket(context.Background(), &gfsptask.GfSpGCBucketMigrationTask{Task: &gfsptask.GfSpTask{}, BucketId: bucketID})

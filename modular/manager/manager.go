@@ -72,7 +72,6 @@ type ManageModular struct {
 	enableLoadTask           bool
 	loadTaskLimitToReplicate int
 	loadTaskLimitToSeal      int
-	loadTaskLimitToGC        int
 
 	uploadMux                 sync.Mutex // makes one step of each change of the upload queues
 	uploadQueue               taskqueue.TQueueOnStrategy
@@ -81,6 +80,7 @@ type ManageModular struct {
 	sealQueue                 taskqueue.TQueueOnStrategyWithLimit
 	receiveQueue              taskqueue.TQueueOnStrategyWithLimit
 	gcObjectQueue             taskqueue.TQueueOnStrategyWithLimit
+	gcObjectQueueMux          sync.Mutex // makes one step of each report of a gc object task and each push of a new one
 	gcZombieQueue             taskqueue.TQueueOnStrategyWithLimit
 	gcMetaQueue               taskqueue.TQueueOnStrategyWithLimit
 	gcBucketMigrationQueue    taskqueue.TQueueOnStrategyWithLimit
@@ -288,38 +288,7 @@ func (m *ManageModular) eventLoop(ctx context.Context) {
 		case <-backupTaskTicker.C:
 			m.backUpTask()
 		case <-gcObjectTicker.C:
-			start := m.gcBlockHeight
-			end := m.gcBlockHeight + m.gcObjectBlockInterval
-			currentBlockHeight, err := m.baseApp.Consensus().CurrentHeight(ctx)
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to get current block height for gc object and try again later", "error", err)
-				continue
-			}
-			if end+m.gcSafeBlockDistance > currentBlockHeight {
-				log.CtxErrorw(ctx, "current block number less safe distance and try again later",
-					"start_gc_block_height", start,
-					"end_gc_block_height", end,
-					"safe_distance", m.gcSafeBlockDistance,
-					"current_block_height", currentBlockHeight)
-				continue
-			}
-			task := &gfsptask.GfSpGCObjectTask{}
-			task.InitGCObjectTask(m.baseApp.TaskPriority(task), start, end, m.baseApp.TaskTimeout(task, 0))
-			err = m.gcObjectQueue.Push(task)
-			if err == nil {
-				metrics.GCBlockNumberGauge.WithLabelValues(ManagerGCBlockNumber).Set(float64(m.gcBlockHeight))
-				m.gcBlockHeight = end + 1
-
-				if err = m.baseApp.GfSpDB().InsertGCObjectProgress(&spdb.GCObjectMeta{
-					TaskKey:          task.Key().String(),
-					StartBlockHeight: start,
-					EndBlockHeight:   end,
-				}); err != nil {
-					log.CtxErrorw(ctx, "failed to init the gc object task", "error", err)
-					continue
-				}
-			}
-			log.CtxErrorw(ctx, "generate a gc object task", "task_info", task.Info(), "error", err)
+			m.pushGCObjectTask(ctx)
 		case <-gcZombiePieceTicker.C:
 			if !m.gcZombiePieceEnabled {
 				continue
@@ -505,7 +474,87 @@ func (m *ManageModular) ReleaseResource(ctx context.Context, span rcmgr.Resource
 	span.Done()
 }
 
+// pushGCObjectTask hands out the gc of the deleted objects of the next block range. It saves the block that the range
+// after it starts with, and the range as one that is not done.
+func (m *ManageModular) pushGCObjectTask(ctx context.Context) {
+	start := m.gcBlockHeight
+	end := m.gcBlockHeight + m.gcObjectBlockInterval
+	currentBlockHeight, err := m.baseApp.Consensus().CurrentHeight(ctx)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get current block height for gc object and try again later", "error", err)
+		return
+	}
+	if end+m.gcSafeBlockDistance > currentBlockHeight {
+		log.CtxErrorw(ctx, "current block number less safe distance and try again later",
+			"start_gc_block_height", start,
+			"end_gc_block_height", end,
+			"safe_distance", m.gcSafeBlockDistance,
+			"current_block_height", currentBlockHeight)
+		return
+	}
+	task := &gfsptask.GfSpGCObjectTask{}
+	task.InitGCObjectTask(m.baseApp.TaskPriority(task), start, end, m.baseApp.TaskTimeout(task, 0))
+	// the row comes first: once the task is in the queue, a run may end and remove it
+	if err = m.baseApp.GfSpDB().InsertGCObjectProgress(&spdb.GCObjectMeta{
+		TaskKey:          task.Key().String(),
+		StartBlockHeight: start,
+		EndBlockHeight:   end,
+	}); err != nil {
+		log.CtxErrorw(ctx, "failed to init the gc object task", "error", err)
+		return
+	}
+	m.gcObjectQueueMux.Lock()
+	err = m.gcObjectQueue.Push(task)
+	m.gcObjectQueueMux.Unlock()
+	if err != nil {
+		deleteErr := m.baseApp.GfSpDB().DeleteGCObjectProgress(task.Key().String())
+		log.CtxErrorw(ctx, "failed to push gc object task", "task_info", task.Info(), "error", err, "delete_error", deleteErr)
+		return
+	}
+	metrics.GCBlockNumberGauge.WithLabelValues(ManagerGCBlockNumber).Set(float64(m.gcBlockHeight))
+	m.gcBlockHeight = end + 1
+	if err = m.baseApp.GfSpDB().SetGCObjectBlockHeight(m.gcBlockHeight); err != nil {
+		log.CtxErrorw(ctx, "failed to save the gc object block height", "error", err)
+	}
+	log.CtxInfow(ctx, "generate a gc object task", "task_info", task.Info())
+}
+
+// loadGCObjectBlockHeight sets the block that the gc of deleted objects continues from after a start: the first block
+// of the oldest block range that was handed out and is not done, or else the saved block after the last range that was
+// handed out. The ranges that are not done are handed out again from there: their first block is saved, and then
+// their rows are removed.
+func (m *ManageModular) loadGCObjectBlockHeight() error {
+	height, err := m.baseApp.GfSpDB().GetGCObjectBlockHeight()
+	if err != nil {
+		return err
+	}
+	notDone, err := m.baseApp.GfSpDB().GetGCMetasToGC(-1)
+	if err != nil {
+		return err
+	}
+	for _, meta := range notDone {
+		height = min(height, meta.StartBlockHeight)
+	}
+	if len(notDone) > 0 {
+		if err = m.baseApp.GfSpDB().SetGCObjectBlockHeight(height); err != nil {
+			return err
+		}
+	}
+	for _, meta := range notDone {
+		if err = m.baseApp.GfSpDB().DeleteGCObjectProgress(meta.TaskKey); err != nil {
+			return err
+		}
+	}
+	m.gcBlockHeight = height
+	log.Infow("continue the gc of deleted objects", "block_height", height, "not_done_ranges", len(notDone))
+	return nil
+}
+
 func (m *ManageModular) LoadTaskFromDB() error {
+	if err := m.loadGCObjectBlockHeight(); err != nil {
+		log.Errorw("failed to load the gc object block height from sp db", "error", err)
+		return err
+	}
 	if !m.enableLoadTask {
 		log.Info("skip load tasks from db")
 		return nil
@@ -517,8 +566,6 @@ func (m *ManageModular) LoadTaskFromDB() error {
 		generateReplicateTaskCounter int
 		sealMetas                    []*spdb.UploadObjectMeta
 		generateSealTaskCounter      int
-		gcObjectMetas                []*spdb.GCObjectMeta
-		generateGCObjectTaskCounter  int
 	)
 
 	assignShadowObjectInfo := func(objectInfo *storagetypes.ObjectInfo) error {
@@ -629,28 +676,8 @@ func (m *ManageModular) LoadTaskFromDB() error {
 		generateSealTaskCounter++
 	}
 
-	gcObjectMetas, err = m.baseApp.GfSpDB().GetGCMetasToGC(m.loadTaskLimitToGC)
-	if err != nil {
-		log.Errorw("failed to load gc task from sp db", "error", err)
-		return err
-	}
-	for _, meta := range gcObjectMetas {
-		gcObjectTask := &gfsptask.GfSpGCObjectTask{}
-		gcObjectTask.InitGCObjectTask(m.baseApp.TaskPriority(gcObjectTask), meta.StartBlockHeight, meta.EndBlockHeight, m.baseApp.TaskTimeout(gcObjectTask, 0))
-		gcObjectTask.SetGCObjectProgress(meta.CurrentBlockHeight, meta.LastDeletedObjectID)
-		pushErr := m.gcObjectQueue.Push(gcObjectTask)
-		if pushErr != nil {
-			log.Errorw("failed to push gc object task to queue", "gc_object_task_meta", meta, "error", pushErr)
-			continue
-		}
-		generateGCObjectTaskCounter++
-		if meta.EndBlockHeight >= m.gcBlockHeight {
-			m.gcBlockHeight = meta.EndBlockHeight + 1
-		}
-	}
-
 	log.Infow("end to load task from sp db", "replicate_task_number", generateReplicateTaskCounter,
-		"seal_task_number", generateSealTaskCounter, "gc_object_task_number", generateGCObjectTaskCounter)
+		"seal_task_number", generateSealTaskCounter)
 	return nil
 }
 

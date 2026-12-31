@@ -693,14 +693,21 @@ func (m *ManageModular) HandleGCObjectTask(ctx context.Context, gcTask task.GCOb
 		log.CtxErrorw(ctx, "failed to handle gc object due to task pointer dangling")
 		return ErrDanglingTask
 	}
+	m.gcObjectQueueMux.Lock()
+	defer m.gcObjectQueueMux.Unlock()
 	if !m.gcObjectQueue.Has(gcTask.Key()) {
 		log.CtxErrorw(ctx, "task is not in the gc queue", "task_info", gcTask.Info())
 		return ErrCanceledTask
 	}
 	if gcTask.GetCurrentBlockNumber() > gcTask.GetEndBlockNumber() {
-		log.CtxInfow(ctx, "succeed to finish the gc object task", "task_info", gcTask.Info())
+		// a range that keeps its row would be handed out again after a start, with every range after it
+		if err := m.baseApp.GfSpDB().DeleteGCObjectProgress(gcTask.Key().String()); err != nil {
+			log.CtxErrorw(ctx, "failed to delete the progress of a finished gc object task, it stays in the queue",
+				"task_info", gcTask.Info(), "error", err)
+			return err
+		}
 		m.gcObjectQueue.PopByKey(gcTask.Key())
-		m.baseApp.GfSpDB().DeleteGCObjectProgress(gcTask.Key().String())
+		log.CtxInfow(ctx, "succeed to finish the gc object task", "task_info", gcTask.Info())
 		return nil
 	}
 	gcTask.SetUpdateTime(time.Now().Unix())
@@ -709,8 +716,9 @@ func (m *ManageModular) HandleGCObjectTask(ctx context.Context, gcTask task.GCOb
 		if oldTask.(task.GCObjectTask).GetCurrentBlockNumber() > gcTask.GetCurrentBlockNumber() ||
 			(oldTask.(task.GCObjectTask).GetCurrentBlockNumber() == gcTask.GetCurrentBlockNumber() &&
 				oldTask.(task.GCObjectTask).GetLastDeletedObjectId() > gcTask.GetLastDeletedObjectId()) {
+			err := m.gcObjectQueue.Push(oldTask) // another run of the task is ahead
 			log.CtxErrorw(ctx, "the reported gc object task is expired", "report_info", gcTask.Info(),
-				"current_info", oldTask.Info())
+				"current_info", oldTask.Info(), "push_error", err)
 			return ErrCanceledTask
 		}
 	} else {

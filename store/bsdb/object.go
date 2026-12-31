@@ -100,13 +100,18 @@ func (a ByUpdateAtAndObjectID) Less(i, j int) bool {
 }
 func (a ByUpdateAtAndObjectID) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 
-// ListDeletedObjectsByBlockNumberRange list deleted objects info by a block number range
+// ListDeletedObjectsByBlockNumberRange lists the objects deleted in a block number range, in the order of their block
+// and object id. A range of more than one block is cut at DeletedObjectsDefaultSize objects.
 func (b *BsDBImpl) ListDeletedObjectsByBlockNumberRange(startBlockNumber uint64, endBlockNumber uint64, includePrivate bool) ([]*Object, error) {
 	var (
 		totalObjects []*Object
 		objects      []*Object
 		err          error
+		limit        = DeletedObjectsDefaultSize
 	)
+	if startBlockNumber == endBlockNumber {
+		limit = -1
+	}
 	startTime := time.Now()
 	methodName := currentFunction()
 	defer func() {
@@ -122,9 +127,12 @@ func (b *BsDBImpl) ListDeletedObjectsByBlockNumberRange(startBlockNumber uint64,
 			err = b.db.Table(GetObjectsTableNameByShardNumber(i)).
 				Select("*").
 				Where("update_at >= ? and update_at <= ? and removed = ?", startBlockNumber, endBlockNumber, true).
-				Limit(DeletedObjectsDefaultSize).
+				Limit(limit).
 				Order("update_at,object_id asc").
 				Find(&objects).Error
+			if err != nil {
+				return nil, err
+			}
 			totalObjects = append(totalObjects, objects...)
 		}
 	} else {
@@ -141,19 +149,22 @@ func (b *BsDBImpl) ListDeletedObjectsByBlockNumberRange(startBlockNumber uint64,
 				Select(objectTableName+".*").
 				Joins(joins).
 				Where(where, startBlockNumber, endBlockNumber, true).
-				Limit(DeletedObjectsDefaultSize).
+				Limit(limit).
 				Order(order).
 				Find(&objects).Error
+			if err != nil {
+				return nil, err
+			}
 			totalObjects = append(totalObjects, objects...)
 		}
 	}
 
 	sort.Sort(ByUpdateAtAndObjectID(totalObjects))
 
-	if len(totalObjects) > DeletedObjectsDefaultSize {
-		totalObjects = totalObjects[0:DeletedObjectsDefaultSize]
+	if limit > 0 && len(totalObjects) > limit {
+		totalObjects = totalObjects[0:limit]
 	}
-	return totalObjects, err
+	return totalObjects, nil
 }
 
 // GetObjectByName get object info by an object name

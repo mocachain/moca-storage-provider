@@ -156,6 +156,9 @@ func (r *MetadataModular) GfSpListDeletedObjectsByBlockNumberRange(ctx context.C
 	}
 
 	objects, err := r.baseApp.GfBsDB().ListDeletedObjectsByBlockNumberRange(req.StartBlockNumber, endBlockNumber, req.IncludePrivate)
+	if err == nil && len(objects) >= model.DeletedObjectsDefaultSize && req.StartBlockNumber < endBlockNumber {
+		objects, endBlockNumber, err = r.cutAtWholeBlock(objects, req.IncludePrivate)
+	}
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to list deleted objects by block number range", "error", err)
 		return nil, err
@@ -203,6 +206,21 @@ func (r *MetadataModular) GfSpListDeletedObjectsByBlockNumberRange(ctx context.C
 	}
 	log.CtxInfow(ctx, "succeed to list deleted objects by block number range")
 	return resp, nil
+}
+
+// cutAtWholeBlock takes a full list of deleted objects, which may end in the middle of a block. It returns the list
+// without the objects of its last block, and the block before that one. If the list is of one block, it returns all
+// deleted objects of that block.
+func (r *MetadataModular) cutAtWholeBlock(objects []*model.Object, includePrivate bool) ([]*model.Object, uint64, error) {
+	first, last := uint64(objects[0].UpdateAt), uint64(objects[len(objects)-1].UpdateAt)
+	if first == last {
+		objects, err := r.baseApp.GfBsDB().ListDeletedObjectsByBlockNumberRange(first, first, includePrivate)
+		return objects, first, err
+	}
+	for len(objects) > 0 && uint64(objects[len(objects)-1].UpdateAt) == last {
+		objects = objects[:len(objects)-1]
+	}
+	return objects, last - 1, nil
 }
 
 // GfSpGetObjectMeta get object metadata

@@ -237,6 +237,18 @@ func TestSpDBImpl_DeleteObjectIntegrityFailure(t *testing.T) {
 	assert.Equal(t, mockDBInternalError, err)
 }
 
+// With AllRedundancyIndexes the delete is by object id alone, so that it takes the integrity meta of every redundancy
+// index of the object.
+func TestSpDBImpl_DeleteObjectIntegrityOfAllRedundancyIndexes(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("DELETE FROM `integrity_meta_00` WHERE object_id = ?").WithArgs(9).
+		WillReturnResult(sqlmock.NewResult(0, 3))
+	mock.ExpectCommit()
+	assert.NoError(t, s.DeleteObjectIntegrity(9, corespdb.AllRedundancyIndexes))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSpDBImpl_ListIntegrityChecksumSuccess(t *testing.T) {
 	s, mock := setupDB(t)
 	for i := 0; i < IntegrityMetasNumberOfShards; i++ {

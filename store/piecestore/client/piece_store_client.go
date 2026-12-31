@@ -140,6 +140,7 @@ func (client *StoreClient) DeletePiecesByPrefix(ctx context.Context, key string)
 		valSize   uint64
 	)
 	defer func() {
+		metrics.PieceStoreUsageAmountGauge.WithLabelValues(PieceStoreSuccessDel).Add(0 - float64(valSize))
 		if err != nil {
 			metrics.PieceStoreCounter.WithLabelValues(PieceStoreFailureDel).Inc()
 			metrics.PieceStoreTime.WithLabelValues(PieceStoreFailureDel).Observe(
@@ -149,7 +150,6 @@ func (client *StoreClient) DeletePiecesByPrefix(ctx context.Context, key string)
 		metrics.PieceStoreCounter.WithLabelValues(PieceStoreSuccessDel).Inc()
 		metrics.PieceStoreTime.WithLabelValues(PieceStoreSuccessDel).Observe(
 			time.Since(startTime).Seconds())
-		metrics.PieceStoreUsageAmountGauge.WithLabelValues(PieceStoreSuccessDel).Add(0 - float64(valSize))
 	}()
 
 	valSize, err = client.ps.DeleteByPrefix(ctx, key)
