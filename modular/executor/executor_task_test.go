@@ -592,6 +592,58 @@ func TestExecuteModular_HandleReceivePieceTask_MismatchOfAnUpdateKeepsTheSealedI
 	assert.Equal(t, ErrSecondaryMismatch, task.Error())
 }
 
+// The object in the index is compared with the version that the task has received.
+func TestExecuteModular_HandleReceivePieceTask_ComparesTheVersion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sealed    int64
+		updating  bool
+		wantErr   error
+		wantGroup bool
+	}{
+		"update is not sealed":                {sealed: 0, updating: true, wantErr: ErrUnsealed},
+		"index has not seen the update":       {sealed: 0, wantErr: ErrUnsealed},
+		"sealed":                              {sealed: 1, wantGroup: true},
+		"sealed, the next update has started": {sealed: 1, updating: true, wantGroup: true},
+		"a later version is sealed":           {sealed: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			e.spID = 1
+			ctrl := gomock.NewController(t)
+			client := gfspclient.NewMockGfSpClientAPI(ctrl)
+			e.baseApp.SetGfSpClient(client)
+			// neither has an expectation: nothing is deleted
+			e.baseApp.SetGfSpDB(corespdb.NewMockSPDB(ctrl))
+			e.baseApp.SetPieceStore(piecestore.NewMockPieceStore(ctrl))
+			client.EXPECT().GetObjectByID(gomock.Any(), uint64(1)).Return(&storagetypes.ObjectInfo{
+				Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED,
+				Version: tc.sealed, IsUpdating: tc.updating, LocalVirtualGroupId: 5,
+			}, nil)
+			if tc.wantGroup {
+				client.EXPECT().GetBucketByBucketName(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&metadatatypes.Bucket{BucketInfo: &storagetypes.BucketInfo{Id: sdkmath.NewUint(1)}}, nil)
+				client.EXPECT().GetGlobalVirtualGroup(gomock.Any(), uint64(1), uint32(5)).Return(
+					&virtual_types.GlobalVirtualGroup{PrimarySpId: 3, SecondarySpIds: []uint32{1, 2}}, nil)
+			}
+
+			task := &gfsptask.GfSpReceivePieceTask{
+				Task: &gfsptask.GfSpTask{},
+				ObjectInfo: &storagetypes.ObjectInfo{
+					Id: sdkmath.NewUint(1), PayloadSize: 20, ObjectStatus: storagetypes.OBJECT_STATUS_SEALED, IsUpdating: true, Version: 1,
+				},
+				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 16}},
+			}
+			e.HandleReceivePieceTask(t.Context(), task)
+			if tc.wantErr != nil {
+				assert.Equal(t, tc.wantErr, task.Error())
+			} else {
+				assert.NoError(t, task.Error())
+			}
+			assert.Equal(t, tc.wantErr == nil, task.GetSealed())
+		})
+	}
+}
+
 func TestExecuteModular_HandleReceivePieceTask_DeletesEveryPieceOfAMismatch(t *testing.T) {
 	ecPieces, segments := []string{"e1_s0_p0", "e1_s1_p0", "e1_s2_p0"}, []string{"s1_s0", "s1_s1", "s1_s2"}
 	const ec, replica = storagetypes.REDUNDANCY_EC_TYPE, storagetypes.REDUNDANCY_REPLICA_TYPE

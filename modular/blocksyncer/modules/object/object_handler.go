@@ -49,6 +49,13 @@ var ObjectEvents = map[string]bool{
 	EventMirrorObjectResult:         true,
 }
 
+var (
+	// endedUpdateColumns are the columns that the end of a content update writes.
+	endedUpdateColumns = []string{"operator", "update_at", "update_tx_hash", "update_time", "is_updating"}
+	// sealedUpdateColumns are the columns that a content update writes when the object has its new content.
+	sealedUpdateColumns = append([]string{"content_updated_time", "updater", "payload_size", "checksums", "version"}, endedUpdateColumns...)
+)
+
 func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, event sdk.Event) (database.SQLStatements, error) {
 	if !ObjectEvents[event.Type] {
 		return nil, nil
@@ -123,7 +130,7 @@ func (m *Module) ExtractEventStatements(ctx context.Context, block *tmctypes.Res
 			log.Errorw("type assert error", "type", "EventUpdateObjectContent", "event", typedEvent)
 			return nil, errors.New("update object event assert error")
 		}
-		return m.handleUpdateObjectContent(ctx, block, txHash, updateObjectContent), nil
+		return m.handleUpdateObjectContent(ctx, block, txHash, updateObjectContent)
 	case EventUpdateObjectContentSuccess:
 		updateObjectContent, ok := typedEvent.(*storagetypes.EventUpdateObjectContentSuccess)
 		if !ok {
@@ -181,6 +188,7 @@ func (m *Module) handleCreateObject(ctx context.Context, block *tmctypes.ResultB
 		Removed:      false,
 	}
 
+	m.newObjects.add(block.Block.Height, object)
 	return database.OneStatement(m.db.SaveObjectToSQL(ctx, object))
 }
 
@@ -244,6 +252,7 @@ func (m *Module) handleCopyObject(ctx context.Context, block *tmctypes.ResultBlo
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 
+	m.newObjects.add(block.Block.Height, object)
 	var res database.SQLStatements
 	res.Add(m.db.SaveObjectToSQL(ctx, object))
 	res.Add(m.db.CompleteCopiedObjectToSQL(ctx, object, copyObject.SrcBucketName, common.BigToHash(copyObject.SrcObjectId.BigInt())))
@@ -284,10 +293,9 @@ func (m *Module) handleRejectSealObject(ctx context.Context, block *tmctypes.Res
 		UpdateTime:   block.Block.Time.UTC().Unix(),
 	}
 	if rejectSealObject.ForUpdate {
-		object.IsUpdating = false
-	} else {
-		object.Removed = true
+		return database.OneStatement(m.db.UpdateObjectColumnsToSQL(ctx, object, endedUpdateColumns...))
 	}
+	object.Removed = true
 	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
@@ -324,21 +332,52 @@ func (m *Module) handleUpdateObjectInfo(ctx context.Context, block *tmctypes.Res
 	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
 }
 
-func (m *Module) handleUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContent) database.SQLStatements {
+// handleUpdateObjectContent marks the object as updating until the seal, the rejection or the cancellation of the update.
+// The event of the chain names the object by its id only.
+func (m *Module) handleUpdateObjectContent(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, updateObject *storagetypes.EventUpdateObjectContent) (database.SQLStatements, error) {
+	objectID := common.BigToHash(updateObject.ObjectId.BigInt())
+	bucketName, err := m.bucketOfObject(ctx, block.Block.Height, objectID)
+	if err != nil {
+		log.Errorw("failed to get the bucket of an updated object", "object_id", updateObject.ObjectId, "error", err)
+		return nil, err
+	}
+	if bucketName == "" {
+		log.Errorw("skip the update of an object that is not in the index", "object_id", updateObject.ObjectId)
+		return nil, nil
+	}
 	object := &models.Object{
-		BucketName: updateObject.BucketName,
-		ObjectID:   common.BigToHash(updateObject.ObjectId.BigInt()),
-		ObjectName: updateObject.ObjectName,
+		BucketName: bucketName,
+		ObjectID:   objectID,
 		Operator:   common.HexToAddress(updateObject.Operator),
 
 		UpdateAt:     block.Block.Height,
 		UpdateTxHash: txHash,
 		UpdateTime:   block.Block.Time.UTC().Unix(),
-
-		IsUpdating: true,
+	}
+	if updateObject.PayloadSize != 0 {
+		object.IsUpdating = true
+		return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object)), nil
 	}
 
-	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
+	// an update to an empty object needs no seal, no other event follows
+	object.ContentUpdatedTime = object.UpdateTime
+	object.Updater = object.Operator
+	object.CheckSums = updateObject.Checksums
+	object.Version = updateObject.Version
+	var res database.SQLStatements
+	res.Add(m.db.UpdateStorageSizeToSQL(ctx, objectID, bucketName, "-"))
+	res.Add(m.db.UpdateChargeSizeToSQL(ctx, objectID, bucketName, "-"))
+	res.Add(m.db.UpdateObjectColumnsToSQL(ctx, object, append([]string{"local_virtual_group_id"}, sealedUpdateColumns...)...))
+	res.Add(m.db.UpdateChargeSizeToSQL(ctx, objectID, bucketName, "+"))
+	return res, nil
+}
+
+// bucketOfObject returns the name of the bucket of an object, or "" if the index does not have the object.
+func (m *Module) bucketOfObject(ctx context.Context, height int64, objectID common.Hash) (string, error) {
+	if bucketName := m.newObjects.bucketOf(height, objectID); bucketName != "" {
+		return bucketName, nil
+	}
+	return m.db.GetBucketNameByObjectID(ctx, objectID)
 }
 
 // handleUpdateObjectContentSuccess, when sealing an updated object, EventUpdateObjectContentSuccess will be emitted before EventSealObjet.
@@ -365,7 +404,7 @@ func (m *Module) handleUpdateObjectContentSuccess(ctx context.Context, block *tm
 	// deduct the charged size of previous object.
 	res.Add(m.db.UpdateStorageSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-"))
 	res.Add(m.db.UpdateChargeSizeToSQL(ctx, common.BigToHash(updateObject.ObjectId.BigInt()), updateObject.BucketName, "-"))
-	res.Add(m.db.UpdateObjectToSQL(ctx, object))
+	res.Add(m.db.UpdateObjectColumnsToSQL(ctx, object, append([]string{"content_type"}, sealedUpdateColumns...)...))
 	return res
 }
 
@@ -382,7 +421,7 @@ func (m *Module) handleCancelUpdateObjectContent(ctx context.Context, block *tmc
 
 		IsUpdating: false,
 	}
-	return database.OneStatement(m.db.UpdateObjectToSQL(ctx, object))
+	return database.OneStatement(m.db.UpdateObjectColumnsToSQL(ctx, object, endedUpdateColumns...))
 }
 
 func (m *Module) handleMirrorObject(ctx context.Context, block *tmctypes.ResultBlock, txHash common.Hash, mirrorObject *storagetypes.EventMirrorObject) database.SQLStatements {

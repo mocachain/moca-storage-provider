@@ -228,9 +228,16 @@ func (e *ExecuteModular) HandleReceivePieceTask(ctx context.Context, task coreta
 		task.SetError(err)
 		return
 	}
-	if offChainObject.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED || offChainObject.IsUpdating {
-		log.CtxError(ctx, "failed to confirm receive task, object is unsealed or still under updating")
+	version := task.GetObjectInfo().GetVersion()
+	if offChainObject.GetObjectStatus() != storagetypes.OBJECT_STATUS_SEALED || offChainObject.GetVersion() < version {
+		log.CtxErrorw(ctx, "failed to confirm receive task, the version of the object is unsealed",
+			"version", version, "sealed_version", offChainObject.GetVersion())
 		task.SetError(ErrUnsealed)
+		return
+	}
+	if offChainObject.GetVersion() > version {
+		// a later version is sealed, there is no group to compare this one with
+		task.SetSealed(true)
 		return
 	}
 
