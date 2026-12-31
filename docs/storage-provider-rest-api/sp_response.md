@@ -161,7 +161,6 @@ This list shows the error codes which returns for http display, and inner code t
 | 400              | 98093      | Metadata               | no such object from metadata                                                                                                                                           |
 | 400              | 110001     | Uploader               | OoooH... request lost, try again later                                                                                                                                 |
 | 403              | 110002     | Uploader               | object not created state                                                                                                                                               |
-| 406              | 110003     | Uploader               | put object request repeated                                                                                                                                            |
 | 406              | 110004     | Uploader               | invalid payload data integrity hash                                                                                                                                    |
 | 400              | 110005     | Uploader               | upload payload data stream exception                                                                                                                                   |
 | 400              | 120001     | Signer                 | sign message with private key failed                                                                                                                                   |
@@ -200,6 +199,7 @@ This list shows the error codes which returns for http display, and inner code t
 | 400              | 991101     | Base-Gfspapp-Upload    | OoooH... request lost                                                                                                                                                  |
 | 400              | 991102     | Base-Gfspapp-Upload    | server overload, try again later                                                                                                                                       |
 | 400              | 991103     | Base-Gfspapp-Upload    | stream closed abnormally                                                                                                                                               |                                                                                                                                                                   
+| 400              | 991104     | Base-Gfspapp-Upload    | the upload request has no payload data                                                                                                                                 |
 
 ## Rate limit response
 If your request exceed the rate limit, the server will return a 429 http code with no detailed description as of now.

@@ -225,7 +225,6 @@ func (g *GfSpBaseApp) GfSpReportTask(ctx context.Context, req *gfspserver.GfSpRe
 		task := t.UploadObjectTask
 		task.AppendLog(fmt.Sprintf("manager-receive-upload-task-retry:%d", task.GetRetry()))
 		ctx = log.WithValue(ctx, log.CtxKeyTask, task.Key().String())
-		task.SetAddress(util.GetRPCRemoteAddress(ctx))
 		_ = g.GfSpDB().InsertPutEvent(task)
 		log.CtxInfow(ctx, "begin to handle reported task", "task_info", task.Info())
 		err = g.manager.HandleDoneUploadObjectTask(ctx, t.UploadObjectTask)
@@ -234,7 +233,6 @@ func (g *GfSpBaseApp) GfSpReportTask(ctx context.Context, req *gfspserver.GfSpRe
 	case *gfspserver.GfSpReportTaskRequest_ResumableUploadObjectTask:
 		task := t.ResumableUploadObjectTask
 		ctx = log.WithValue(ctx, log.CtxKeyTask, task.Key().String())
-		task.SetAddress(util.GetRPCRemoteAddress(ctx))
 		log.CtxInfow(ctx, "begin to handle reported task", "task_info", task.Info())
 		err = g.manager.HandleDoneResumableUploadObjectTask(ctx, t.ResumableUploadObjectTask)
 	case *gfspserver.GfSpReportTaskRequest_ReplicatePieceTask:

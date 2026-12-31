@@ -68,11 +68,21 @@ The corresponding `protobuf` definition is shown below:
 
 ### Resuming interrupted requests
 
-For objects with a declared payload size, resume offsets must be at a segment boundary at or before persisted progress. Replayed segments must match their stored checksums and are not written or counted again. This lets a final request be retried if its pieces were saved but recording completion failed. Once all declared bytes are stored, a completed request at the payload end with an empty body can also retry finalization. A non-final request that ends partway through a segment returns a closed-stream error without storing that partial segment. Previously completed segments remain available; retry from the last complete segment boundary and resend the discarded bytes. A final request may store a short last segment, but completion requires the total stored size to match the declared payload for both agent and non-agent uploads.
+For objects with a declared payload size, resume offsets must be at a segment boundary at or before persisted progress. Replayed segments must match their stored checksums and are not written or counted again. This lets a final request be retried if its pieces were saved but recording completion failed. Once all declared bytes are stored, a completed request at the payload end with an empty body can also retry finalization. Any other upload request with an empty body is refused with code 991104 and leaves the object as it was. A non-final request that ends partway through a segment returns a closed-stream error without storing that partial segment. Previously completed segments remain available; retry from the last complete segment boundary and resend the discarded bytes. A final request may store a short last segment, but completion requires the total stored size to match the declared payload for both agent and non-agent uploads.
 
-The uploader checks upload state before validating the offset or notifying the manager. Requests for objects already uploaded or being replicated return the existing upload-state conflict error.
+The manager checks the upload state before the uploader validates the offset. Requests for objects already uploaded return the upload-state conflict error, code 110006.
 
-An object is reserved for one resumable request from its pre-check until its handler returns. A request for the same object that arrives in between is rejected with a conflict error (code 110010) before the manager is notified or anything is persisted; retry it once the in-flight request has finished. Each manager call made while the object is reserved is limited to 30 seconds; a registration that times out has the manager drop the task and releases the object, and the manager does not keep a registration that completes after the uploader gave up. Once registered, a reservation whose handler never starts expires after 30 seconds: the next request for the object, including a retry at the same offset, has the manager drop the abandoned task before registering its own, and a late handler that finds the object taken is refused. A registration that cannot be dropped stays on record, and the next request for the object retires it before registering its own. Dropped tasks are removed without marking the upload failed.
+## One upload per object
+
+The manager reserves an object for one upload, whether it comes at once or in parts and whichever uploader has it. A request for the same object that arrives in the meantime waits up to about two seconds and is then refused with code 60002; retry it once the other request has finished.
+
+The reservation ends with the request. The uploader renews it before it writes a piece. When a request brings no piece for 60 seconds, the next request for the object gets the reservation, and the earlier one is refused with code 60002 as soon as it goes on.
+
+A request with more data than the payload size of the object is refused with code 110008 at the first byte beyond it. When the checksum of an upload is wrong, its pieces are deleted and the object can be uploaded again. When an upload is complete but smaller than the payload size, the object is rejected on the chain, and it stays reserved until the chain has done so.
+
+An upload at once writes all pieces of the object. As soon as one of them differs from the piece that an earlier upload stored at its place, the checksums of the earlier upload are deleted, and with them its progress. The pieces and checksums of the whole object stay: once they match the checksum on the chain, a request with other data is refused as an upload with a wrong checksum, and nothing is deleted.
+
+The uploader and the manager have to agree on the reservation. When they run in separate processes, upgrade the manager first, and roll it back last.
 
 ## GfSp Framework Uploader Code
 

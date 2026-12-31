@@ -3,6 +3,7 @@ package uploader
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,126 +40,23 @@ var (
 var (
 	ErrDanglingUploadTask   = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110001, "OoooH... request lost, try again later")
 	ErrNotCreatedState      = gfsperrors.Register(module.UploadModularName, http.StatusForbidden, 110002, "object not created state")
-	ErrRepeatedTask         = gfsperrors.Register(module.UploadModularName, http.StatusNotAcceptable, 110003, "put object request repeated")
 	ErrInvalidIntegrity     = gfsperrors.Register(module.UploadModularName, http.StatusNotAcceptable, 110004, "invalid payload data integrity hash")
 	ErrClosedStream         = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110005, "upload payload data stream exception")
 	ErrInvalidUploadRequest = gfsperrors.Register(module.UploadModularName, http.StatusConflict, 110006, "the object had already been fully uploaded and any further uploading attempt is not allowed")
-	ErrGetObjectUploadState = gfsperrors.Register(module.UploadModularName, http.StatusInternalServerError, 110007, "failed to get upload object state")
 	ErrPayloadSize          = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110008, "The file payload size is inconsistent with the parameter payload size")
 	ErrInvalidResumeOffset  = gfsperrors.Register(module.UploadModularName, http.StatusBadRequest, 110009, "invalid resumable upload offset")
-	ErrResumableInFlight    = gfsperrors.Register(module.UploadModularName, http.StatusConflict, 110010, "another resumable upload request for this object is in flight")
 	ErrUploadInterrupted    = gfsperrors.Register(module.UploadModularName, http.StatusInternalServerError, 110011, "the upload was interrupted by an internal error, try again later")
 )
 
-var (
-	// resumableReserveTTL bounds how long a registered reservation may wait for its
-	// HandleResumableUploadObjectTask before another request can take the object.
-	resumableReserveTTL = 30 * time.Second
-	// resumableManagerTimeout bounds each manager call made while the object is reserved, so a
-	// stuck manager cannot hold the reservation.
-	resumableManagerTimeout = 30 * time.Second
-)
-
-type resumableState uint8
-
 const (
-	resumableRegistering resumableState = iota // pre-check in progress, the manager is being told
-	resumablePending                           // registered with the manager, waiting for the handler
-	resumableAdopted                           // the handler is running
+	// uploadReserveTime is how many seconds an upload keeps its object without a new piece.
+	uploadReserveTime = 60
+	// pieceTimeout bounds the renewal of the reservation and the write of one piece after it, so that the write ends
+	// before the object can go to another upload.
+	pieceTimeout = 45 * time.Second
+	// managerTimeout bounds one call to the manager.
+	managerTimeout = 30 * time.Second
 )
-
-// resumableReservation marks an object as taken by one resumable request, from its
-// pre-check until its handler returns. Only a pending reservation can go stale: a
-// registering one ends with its bounded manager call, and an adopted one is live.
-type resumableReservation struct {
-	task  coretask.ResumableUploadObjectTask // compared by pointer: the request's own task
-	state resumableState
-	at    int64 // unix nanoseconds the pending state began
-}
-
-func (r resumableReservation) stale(now time.Time) bool {
-	return r.state == resumablePending && now.Sub(time.Unix(0, r.at)) > resumableReserveTTL
-}
-
-// reserveResumableObject takes the object for task in the given state, unless a live
-// reservation by another request holds it. Adopting takes over the request's own pending
-// reservation. When a stale reservation is taken over, its task is returned as abandoned:
-// it is registered with the manager but its handler never started, and the caller retires it.
-func (u *UploadModular) reserveResumableObject(objectID uint64, task coretask.ResumableUploadObjectTask,
-	state resumableState,
-) (mine resumableReservation, abandoned coretask.ResumableUploadObjectTask, ok bool) {
-	now := time.Now()
-	mine = resumableReservation{task: task, state: state, at: now.UnixNano()}
-	for {
-		actual, loaded := u.resumableInflight.LoadOrStore(objectID, mine)
-		if !loaded {
-			return mine, nil, true
-		}
-		cur := actual.(resumableReservation)
-		abandoned = nil
-		switch {
-		case state == resumableAdopted && cur.task == task && cur.state == resumablePending:
-		case cur.stale(now):
-			abandoned = cur.task
-		default:
-			return resumableReservation{}, nil, false
-		}
-		if u.resumableInflight.CompareAndSwap(objectID, cur, mine) {
-			return mine, abandoned, true
-		}
-	}
-}
-
-// reportResumableTask tells the manager the task is done, with whatever error is set on it.
-// A positive attemptTimeout bounds each attempt.
-func (u *UploadModular) reportResumableTask(ctx context.Context, task coretask.ResumableUploadObjectTask, attemptTimeout time.Duration) error {
-	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_before_report_manager_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
-	if err := retry.Do(func() error {
-		reportCtx := context.Background()
-		if attemptTimeout > 0 {
-			var cancel context.CancelFunc
-			reportCtx, cancel = context.WithTimeout(reportCtx, attemptTimeout)
-			defer cancel()
-		}
-		return u.baseApp.GfSpClient().ReportTask(reportCtx, task)
-	}, rtyAttem,
-		rtyDelay,
-		rtyErr,
-		retry.OnRetry(func(n uint, err error) {
-			log.CtxErrorw(ctx, "failed to report upload object task", "error", err, "attempt", n, "max_attempts", rtyAttNum)
-		})); err != nil {
-		log.CtxErrorw(ctx, "failed to report upload object task", "error", err)
-		return err
-	}
-	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_after_report_manager_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
-	return nil
-}
-
-// dropResumableTask has the manager drop a registered task that will not run. It is reported
-// as an unfinished step with no error: an error would mark the object's upload as failed while
-// another request is uploading it, and a completed step would start replication. The caller
-// still holds the object, so the drop cannot reach a task registered later at the same offset.
-func (u *UploadModular) dropResumableTask(ctx context.Context, task coretask.ResumableUploadObjectTask) error {
-	t, ok := task.(*gfsptask.GfSpResumableUploadObjectTask)
-	if !ok {
-		log.CtxErrorw(ctx, "failed to drop resumable upload task, unexpected task type")
-		return ErrDanglingUploadTask
-	}
-	drop := *t // a copy: the request that owns the task may still be reading it
-	drop.Completed = false
-	if t.Task != nil {
-		inner := *t.Task
-		inner.Err = nil
-		drop.Task = &inner
-	}
-	return u.reportResumableTask(ctx, &drop, resumableManagerTimeout)
-}
-
-// keepForRetire replaces the caller's reservation with a stale one for task, whose registration
-// could not be dropped, so the next request for the object retires it before registering.
-func (u *UploadModular) keepForRetire(objectID uint64, held resumableReservation, task coretask.ResumableUploadObjectTask) {
-	u.resumableInflight.CompareAndSwap(objectID, held, resumableReservation{task: task, state: resumablePending})
-}
 
 func ErrPieceStoreWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.UploadModularName, http.StatusInternalServerError, 115101, detail)
@@ -166,6 +64,139 @@ func ErrPieceStoreWithDetail(detail string) *gfsperrors.GfSpError {
 
 func ErrGfSpDBWithDetail(detail string) *gfsperrors.GfSpError {
 	return gfsperrors.Register(module.UploadModularName, http.StatusInternalServerError, 115001, detail)
+}
+
+// beginUpload makes the task the only upload of its object. It waits a moment for an upload that has just ended.
+func (u *UploadModular) beginUpload(ctx context.Context, task coretask.ObjectTask) error {
+	task.SetAddress(rand.Text())
+	task.SetTimeout(uploadReserveTime)
+	task.SetUpdateTime(0)
+	return retry.Do(func() error { return u.reserveObject(ctx, task) }, rtyAttem, rtyDelay, rtyErr,
+		retry.RetryIf(func(err error) bool {
+			return gfsperrors.MakeGfSpError(err).GetHttpStatusCode() == http.StatusNotAcceptable
+		}))
+}
+
+// reserveObject reserves the object for the task at the manager, or prolongs the reservation that the task has. The
+// call does not end with the client, so that the manager always gets the report of the task after it. A prolongation is
+// sent again, unless the manager refuses it.
+func (u *UploadModular) reserveObject(ctx context.Context, task coretask.ObjectTask) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), managerTimeout)
+	defer cancel()
+	err := retry.Do(func() error {
+		if resumableTask, ok := task.(coretask.ResumableUploadObjectTask); ok {
+			return u.baseApp.GfSpClient().CreateResumableUploadObject(ctx, resumableTask)
+		}
+		return u.baseApp.GfSpClient().CreateUploadObject(ctx, task.(coretask.UploadObjectTask))
+	}, rtyAttem, rtyDelay, rtyErr, retry.Context(ctx), retry.RetryIf(func(err error) bool {
+		return task.GetUpdateTime() != 0 && !isRefused(err)
+	}))
+	if err == nil {
+		task.SetUpdateTime(time.Now().Unix())
+	}
+	return err
+}
+
+// isRefused reports whether the manager has given the object to another upload, or has no place for this one.
+func isRefused(err error) bool {
+	return err != nil && gfsperrors.MakeGfSpError(err).GetHttpStatusCode() == http.StatusNotAcceptable
+}
+
+// putPiece stores a piece while the object is reserved for the task. After a store that took longer than its time, it
+// returns without an error only if the object is still reserved.
+func (u *UploadModular) putPiece(ctx context.Context, task coretask.ObjectTask, pieceKey string, data []byte) error {
+	deadline := time.Now().Add(pieceTimeout)
+	if err := u.reserveObject(ctx, task); err != nil {
+		log.CtxErrorw(ctx, "failed to keep the object reserved", "piece_key", pieceKey, "error", err)
+		return err
+	}
+	putCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := u.baseApp.PieceStore().PutPiece(putCtx, pieceKey, data); err != nil {
+		log.CtxErrorw(ctx, "failed to put segment piece to piece store", "piece_key", pieceKey, "error", err)
+		return ErrPieceStoreWithDetail("failed to put segment piece to piece store, piece_key: " + pieceKey + ", error: " + err.Error())
+	}
+	if time.Now().After(deadline) {
+		return u.reserveObject(ctx, task)
+	}
+	return nil
+}
+
+// dropOtherChecksums deletes the checksums that the object has from an earlier upload, if the piece is not the one that
+// they have at its place. It returns the checksums that the object still has. The checksums of the whole object stay, and
+// another piece is an error.
+func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.UploadObjectTask, stored [][]byte, segIdx uint32, checksum []byte) ([][]byte, error) {
+	if int(segIdx) >= len(stored) || bytes.Equal(stored[segIdx], checksum) {
+		return stored, nil
+	}
+	if isWholeObject(task, stored) {
+		log.CtxErrorw(ctx, "failed to upload object, a piece differs from the stored object", "segment_idx", segIdx)
+		return stored, ErrInvalidIntegrity
+	}
+	if err := u.reserveObject(ctx, task); err != nil {
+		log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
+		return stored, err
+	}
+	if err := u.baseApp.GfSpDB().DropPendingIntegrity(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex); err != nil {
+		log.CtxErrorw(ctx, "failed to drop the checksums of an earlier upload", "error", err)
+		return stored, ErrGfSpDBWithDetail("failed to drop the checksums of an earlier upload, error: " + err.Error())
+	}
+	return nil, nil
+}
+
+// isWholeObject reports whether the checksums are the ones that the chain has for the object.
+func isWholeObject(task coretask.UploadObjectTask, checksums [][]byte) bool {
+	return !task.GetIsAgentUpload() && len(checksums) > 0 && bytes.Equal(hash.GenerateIntegrityHash(checksums),
+		util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex))
+}
+
+// discardPieces deletes the first pieces of the object and their checksums while the object is reserved for the task.
+func (u *UploadModular) discardPieces(ctx context.Context, task coretask.ObjectTask, count int) {
+	ctx = context.WithoutCancel(ctx)
+	object := task.GetObjectInfo()
+	err := u.reserveObject(ctx, task)
+	if err == nil {
+		err = u.baseApp.GfSpDB().DropPendingIntegrity(object, piecestore.PrimarySPRedundancyIndex)
+	}
+	for segIdx := 0; err == nil && segIdx < count; segIdx++ {
+		deadline := time.Now().Add(pieceTimeout)
+		if err = u.reserveObject(ctx, task); err != nil {
+			break
+		}
+		deleteCtx, cancel := context.WithDeadline(ctx, deadline)
+		err = u.baseApp.PieceStore().DeletePiece(deleteCtx, u.baseApp.PieceOp().SegmentPieceKey(object.Id.Uint64(), uint32(segIdx), object.GetVersion()))
+		cancel()
+	}
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to delete the pieces of a refused upload", "error", err)
+	}
+}
+
+// endUpload tells the manager how the upload ended, which frees the object. With wait, it returns when the manager knows.
+func (u *UploadModular) endUpload(ctx context.Context, task coretask.ObjectTask, wait bool) {
+	ctx = context.WithoutCancel(ctx)
+	if !wait {
+		go u.reportUpload(ctx, task)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, managerTimeout)
+	defer cancel()
+	u.reportUpload(ctx, task)
+}
+
+func (u *UploadModular) reportUpload(ctx context.Context, task coretask.ObjectTask) {
+	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_before_report_manager_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
+	if err := retry.Do(func() error {
+		return u.baseApp.GfSpClient().ReportTask(ctx, task)
+	}, rtyAttem,
+		rtyDelay,
+		rtyErr,
+		retry.OnRetry(func(n uint, err error) {
+			log.CtxErrorw(ctx, "failed to report upload object task", "error", err, "attempt", n, "max_attempts", rtyAttNum)
+		})); err != nil {
+		log.CtxErrorw(ctx, "failed to report upload object task", "error", err)
+	}
+	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_after_report_manager_end").Observe(time.Since(time.Unix(task.GetCreateTime(), 0)).Seconds())
 }
 
 func (u *UploadModular) PreUploadObject(ctx context.Context, uploadObjectTask coretask.UploadObjectTask) error {
@@ -179,47 +210,25 @@ func (u *UploadModular) PreUploadObject(ctx context.Context, uploadObjectTask co
 	}
 
 	startTime := time.Now()
-	has := u.uploadQueue.Has(uploadObjectTask.Key())
-	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_check_repeat_cost").Observe(time.Since(startTime).Seconds())
-	if has {
-		log.CtxErrorw(ctx, "failed to pre upload object, task repeated")
-		return ErrRepeatedTask
-	}
-	createUploadTime := time.Now()
-	err := u.baseApp.GfSpClient().CreateUploadObject(ctx, uploadObjectTask)
-	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_report_upload_manager_cost").Observe(time.Since(createUploadTime).Seconds())
+	err := u.beginUpload(ctx, uploadObjectTask)
+	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_report_upload_manager_cost").Observe(time.Since(startTime).Seconds())
 	metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_report_upload_manager_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 	if err != nil {
-		log.CtxErrorw(ctx, "failed to begin upload object task")
-		return err
+		log.CtxErrorw(ctx, "failed to begin upload object task", "error", err)
 	}
-
-	taskState, _, errGetUploadObjectState := u.baseApp.GfSpClient().GetUploadObjectState(ctx, uploadObjectTask.GetObjectInfo().Id.Uint64())
-	if errGetUploadObjectState != nil {
-		log.CtxErrorw(ctx, "failed to get upload object state")
-		return ErrGetObjectUploadState
-	}
-	if !types.CheckAllowUploadStatus(types.TaskState(taskState)) {
-		// It is not allowed to upload piece or object for an object id which had already been fully uploaded.
-		log.CtxErrorw(ctx, "failed to put object as the target object had already fully uploaded")
-		return ErrInvalidUploadRequest
-	}
-
-	return nil
+	return err
 }
 
 func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObjectTask coretask.UploadObjectTask, stream io.Reader) error {
-	if err := u.uploadQueue.Push(uploadObjectTask); err != nil {
-		log.CtxErrorw(ctx, "failed to push upload queue", "error", err)
-		return err
-	}
-	defer u.uploadQueue.PopByKey(uploadObjectTask.Key())
+	payloadSize := int64(uploadObjectTask.GetObjectInfo().GetPayloadSize())
 	var (
 		err       error
 		segIdx    uint32 = 0
 		pieceKey  string
 		integrity []byte
 		checksums [][]byte
+		stored    [][]byte // checksums of an earlier upload
+		reject    bool
 		readN     int
 		readSize  int
 	)
@@ -230,52 +239,65 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", uploadObjectTask.Info(),
 			"read_size", readSize, "error", err)
+		if (errors.Is(err, ErrPayloadSize) || errors.Is(err, ErrInvalidIntegrity)) && !isWholeObject(uploadObjectTask, stored) {
+			u.discardPieces(ctx, uploadObjectTask, len(checksums))
+		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_end_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
-		go func() {
-			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_before_report_manager_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
-			if err = retry.Do(func() error {
-				return u.baseApp.GfSpClient().ReportTask(context.Background(), uploadObjectTask)
-			}, rtyAttem,
-				rtyDelay,
-				rtyErr,
-				retry.OnRetry(func(n uint, err error) {
-					log.CtxErrorw(ctx, "failed to report upload object task", "error", err, "attempt", n, "max_attempts", rtyAttNum)
-				})); err != nil {
-				log.CtxErrorw(ctx, "failed to report upload object task", "error", err)
-			}
-			metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_after_report_manager_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
-		}()
+		if reject {
+			go u.rejectCreateObject(ctx, copyTask(uploadObjectTask))
+			return
+		}
+		u.endUpload(ctx, uploadObjectTask, err != nil)
 	}()
 	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
 	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(uploadObjectTask.GetObjectInfo().GetPayloadSize(),
 		uploadObjectTask.GetStorageParams().GetMaxSegmentSize())
 	data := make([]byte, segmentSize)
+	// an earlier upload that is still in the queue has lost the object
+	u.uploadQueue.PopByKey(uploadObjectTask.Key())
+	if err = u.uploadQueue.Push(uploadObjectTask); err != nil {
+		log.CtxErrorw(ctx, "failed to push upload queue", "error", err)
+		return err
+	}
+	defer u.uploadQueue.PopTask(uploadObjectTask)
+	if stored, _, err = u.getPieceCheckSumListAndPieceSize(uploadObjectTask); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		log.CtxErrorw(ctx, "failed to get the checksums of an earlier upload", "error", err)
+		return ErrGfSpDBWithDetail("failed to get the checksums of an earlier upload, error: " + err.Error())
+	}
+	err = nil
 	startTime := time.Now()
 	for {
 		if err != nil {
 			return err
 		}
-		data = data[0:segmentSize]
+		data = data[0:min(segmentSize, payloadSize-int64(readSize)+1)]
 		startReadFromGateway := time.Now()
 		readN, err = StreamReadAt(stream, data)
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_read_data_cost").Observe(time.Since(startReadFromGateway).Seconds())
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_read_data_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		readSize += readN
 		data = data[0:readN]
+		if int64(readSize) > payloadSize {
+			log.CtxErrorw(ctx, "failed to upload object, more data than the payload size", "payload_size", payloadSize)
+			err = ErrPayloadSize
+			return err
+		}
 
 		if err == io.EOF {
 			err = nil
 			if readN != 0 { // the last segment piece
 				pieceKey = u.baseApp.PieceOp().SegmentPieceKey(uploadObjectTask.GetObjectInfo().Id.Uint64(), segIdx, uploadObjectTask.GetObjectInfo().Version)
 				checksums = append(checksums, hash.GenerateChecksum(data))
+				if stored, err = u.dropOtherChecksums(ctx, uploadObjectTask, stored, segIdx, checksums[segIdx]); err != nil {
+					return err
+				}
 				startPutPiece := time.Now()
-				err = u.baseApp.PieceStore().PutPiece(ctx, pieceKey, data)
+				err = u.putPiece(ctx, uploadObjectTask, pieceKey, data)
 				metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_put_piece_cost").Observe(time.Since(startPutPiece).Seconds())
 				metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_put_piece_end").Observe(time.Since(startTime).Seconds())
 				if err != nil {
-					log.CtxErrorw(ctx, "failed to put segment piece to piece store", "piece_key", pieceKey, "error", err)
-					return ErrPieceStoreWithDetail("failed to put segment piece to piece store, piece_key: " + pieceKey + ", error: " + err.Error())
+					return err
 				}
 			}
 			integrity = hash.GenerateIntegrityHash(checksums)
@@ -291,8 +313,13 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			}
 			if uint64(readSize) != uploadObjectTask.GetObjectInfo().GetPayloadSize() {
 				log.CtxErrorw(ctx, "readSize is not equal payloadSize", "objectID", uploadObjectTask.GetObjectInfo().Id.Uint64(), "readSize", readSize, "payloadSize", uploadObjectTask.GetObjectInfo().GetPayloadSize())
-				go u.rejectCreateObject(ctx, uploadObjectTask.GetObjectInfo())
-				return ErrPayloadSize
+				reject = true
+				err = ErrPayloadSize
+				return err
+			}
+			if err = u.reserveObject(ctx, uploadObjectTask); err != nil {
+				log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
+				return err
 			}
 			startUpdateSignature := time.Now()
 			err = u.baseApp.GfSpDB().SetPendingIntegrity(uploadObjectTask.GetObjectInfo(), &corespdb.IntegrityMeta{
@@ -324,14 +351,16 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 			return ErrClosedStream
 		}
 		checksums = append(checksums, hash.GenerateChecksum(data))
+		if stored, err = u.dropOtherChecksums(ctx, uploadObjectTask, stored, segIdx, checksums[segIdx]); err != nil {
+			return err
+		}
 		startPutPiece := time.Now()
 		pieceKey = u.baseApp.PieceOp().SegmentPieceKey(uploadObjectTask.GetObjectInfo().Id.Uint64(), segIdx, uploadObjectTask.GetObjectInfo().Version)
-		err = u.baseApp.PieceStore().PutPiece(ctx, pieceKey, data)
+		err = u.putPiece(ctx, uploadObjectTask, pieceKey, data)
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_put_piece_cost").Observe(time.Since(startPutPiece).Seconds())
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_server_put_piece_end").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
 		if err != nil {
-			log.CtxErrorw(ctx, "failed to put segment piece to piece store", "error", err)
-			return ErrPieceStoreWithDetail("failed to put segment piece to piece store, error: " + err.Error())
+			return err
 		}
 		segIdx++
 	}
@@ -354,96 +383,23 @@ func (u *UploadModular) PreResumableUploadObject(ctx context.Context, task coret
 		log.CtxErrorw(ctx, "failed to pre upload object, object not created or under updating")
 		return ErrNotCreatedState
 	}
-	if u.resumeableUploadQueue.Has(task.Key()) {
-		log.CtxErrorw(ctx, "failed to pre upload object, task repeated")
-		return ErrRepeatedTask
-	}
-	taskState, _, errGetUploadObjectState := u.baseApp.GfSpClient().GetUploadObjectState(ctx, task.GetObjectInfo().Id.Uint64())
-	if errGetUploadObjectState != nil {
-		log.CtxErrorw(ctx, "failed to get upload object state")
-		return ErrGetObjectUploadState
-	}
-	log.CtxInfo(ctx, "taskState is ", taskState, "task is ", task)
-	if !types.CheckAllowUploadStatus(types.TaskState(taskState)) {
-		// It is not allowed to upload piece or object for an object id which had already been fully uploaded.
-		log.CtxErrorw(ctx, "failed to put object as the target object had already fully uploaded")
-		return ErrInvalidUploadRequest
-	}
-	if task.GetObjectInfo().GetPayloadSize() > 0 {
-		if err := u.validateResumableUploadOffset(task); err != nil {
-			log.CtxErrorw(ctx, "failed to pre upload object, invalid resume offset", "error", err)
-			return err
-		}
-	}
-	// Reserve the object before the manager learns of the task, so a request that loses to
-	// another one leaves no task behind in the manager. The reservation cannot go stale while
-	// the manager call is in progress; its deadline starts once the task is registered.
-	objectID := task.GetObjectInfo().Id.Uint64()
-	reservation, abandoned, ok := u.reserveResumableObject(objectID, task, resumableRegistering)
-	if !ok {
-		log.CtxErrorw(ctx, "failed to pre upload object, another resumable request for the object is in flight")
-		return ErrResumableInFlight
-	}
-	if abandoned != nil {
-		// Retire the abandoned registration first, or a retry at its offset is refused as repeated.
-		if err := u.dropResumableTask(ctx, abandoned); err != nil {
-			u.keepForRetire(objectID, reservation, abandoned)
-			return err
-		}
-	}
-	registerCtx, cancel := context.WithTimeout(ctx, resumableManagerTimeout)
-	err := u.baseApp.GfSpClient().CreateResumableUploadObject(registerCtx, task)
-	cutShort := registerCtx.Err() != nil
-	cancel()
-	if err != nil {
+	if err := u.beginUpload(ctx, task); err != nil {
 		log.CtxErrorw(ctx, "failed to begin upload object task", "error", err)
-		// The manager may have registered the task before the call was cut short.
-		if cutShort && u.dropResumableTask(ctx, task) != nil {
-			u.keepForRetire(objectID, reservation, task)
-			return err
-		}
-		u.resumableInflight.CompareAndDelete(objectID, reservation)
 		return err
 	}
-	// Nothing else replaces a registering reservation, so the object is still this request's.
-	u.resumableInflight.Store(objectID, resumableReservation{task: task, state: resumablePending, at: time.Now().UnixNano()})
-
 	return nil
 }
 
 func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, task coretask.ResumableUploadObjectTask,
 	stream io.Reader,
 ) error {
-	// Handle one resumable request per object at a time, so the persisted progress a request
-	// reads cannot be moved by another request appending to the same object.
-	objectID := task.GetObjectInfo().Id.Uint64()
-	reservation, abandoned, ok := u.reserveResumableObject(objectID, task, resumableAdopted)
-	if !ok {
-		// The request that took this task's stale reservation already retired its registration.
-		log.CtxErrorw(ctx, "failed to handle resumable upload, another request for the object is in flight")
-		return ErrResumableInFlight
-	}
-	defer u.resumableInflight.CompareAndDelete(objectID, reservation)
-	if abandoned != nil {
-		if err := u.dropResumableTask(ctx, abandoned); err != nil {
-			u.keepForRetire(objectID, reservation, abandoned)
-			return err
-		}
-	}
-	if err := u.resumeableUploadQueue.Push(task); err != nil {
-		log.CtxErrorw(ctx, "failed to push upload queue", "error", err)
-		if u.dropResumableTask(ctx, task) != nil {
-			u.keepForRetire(objectID, reservation, task)
-		}
-		return err
-	}
-	defer u.resumeableUploadQueue.PopByKey(task.Key())
 	var (
 		err       error
 		pieceKey  string
 		readN     int
 		readSize  int
 		pieceSize uint64
+		reject    bool
 	)
 	defer func() {
 		if err != nil {
@@ -451,22 +407,33 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", task.Info(),
 			"read_size", readSize, "error", err)
-		go u.reportResumableTask(ctx, task, 0)
+		if reject {
+			go u.rejectCreateObject(ctx, copyTask(task))
+			return
+		}
+		// the next request of the client comes right after the reply
+		u.endUpload(ctx, task, err != nil || !task.GetCompleted())
 	}()
 	defer utilgrpc.FailOnPanic(&err, ErrUploadInterrupted)
 	segmentSize := u.baseApp.PieceOp().MaxSegmentPieceSize(task.GetObjectInfo().GetPayloadSize(), task.GetStorageParams().GetMaxSegmentSize())
 	offset := task.GetResumeOffset()
 	segIdx := uint32(int64(offset) / segmentSize)
 	data := make([]byte, segmentSize)
+	// an earlier upload that is still in the queue has lost the object
+	u.resumeableUploadQueue.PopByKey(task.Key())
+	if err = u.resumeableUploadQueue.Push(task); err != nil {
+		log.CtxErrorw(ctx, "failed to push upload queue", "error", err)
+		return err
+	}
+	defer u.resumeableUploadQueue.PopTask(task)
 
 	// Snapshot the committed pieces so a retry can verify and skip them.
 	var persistedChecksums [][]byte
 	var persistedSize uint64
 	if task.GetObjectInfo().GetPayloadSize() > 0 {
-		persistedChecksums, persistedSize, err = u.getPieceCheckSumListAndPieceSize(task)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			err = nil
-		} else if err != nil {
+		persistedChecksums, persistedSize, err = u.validateResumableUploadOffset(task)
+		if err != nil {
+			log.CtxErrorw(ctx, "failed to upload object, invalid resume offset", "error", err)
 			return err
 		}
 	}
@@ -508,11 +475,9 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			err = nil
 			if readN != 0 {
 				pieceKey = u.baseApp.PieceOp().SegmentPieceKey(task.GetObjectInfo().Id.Uint64(), segIdx, task.GetObjectInfo().Version)
-				err = u.baseApp.PieceStore().PutPiece(ctx, pieceKey, data)
+				err = u.putPiece(ctx, task, pieceKey, data)
 				if err != nil {
-					log.CtxErrorw(ctx, "failed to put segment piece to piece store", "piece_key", pieceKey, "error", err)
-					return ErrPieceStoreWithDetail(fmt.Sprintf("failed to put segment piece to piece store, piece_key: %s, error: %s",
-						pieceKey, err.Error()))
+					return err
 				}
 				err = u.baseApp.GfSpDB().AppendPendingPieceChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), uint64(readN))
 				if err != nil {
@@ -529,7 +494,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				}
 				if task.GetObjectInfo().GetPayloadSize() > 0 && pieceSize != task.GetObjectInfo().GetPayloadSize() {
 					log.CtxErrorw(ctx, "payload size error", "expected", pieceSize, "actual", task.GetObjectInfo().GetPayloadSize())
-					go u.rejectCreateObject(ctx, task.GetObjectInfo())
+					reject = true
 					err = ErrPayloadSize
 					return ErrPayloadSize
 				}
@@ -538,8 +503,13 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				if !task.GetIsAgentUpload() && !bytes.Equal(integrityHash, expectedChecksum) {
 					log.CtxErrorw(ctx, "invalid integrity hash", "object_info", task.GetObjectInfo(),
 						"actual", hex.EncodeToString(integrityHash), "expected", hex.EncodeToString(expectedChecksum))
+					u.discardPieces(ctx, task, len(pieceChecksumList))
 					err = ErrInvalidIntegrity
 					return ErrInvalidIntegrity
+				}
+				if err = u.reserveObject(ctx, task); err != nil {
+					log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
+					return err
 				}
 				err = u.baseApp.GfSpDB().SetPendingIntegrityChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, integrityHash)
 				if err != nil {
@@ -564,10 +534,9 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 			return ErrClosedStream
 		}
 		pieceKey = u.baseApp.PieceOp().SegmentPieceKey(task.GetObjectInfo().Id.Uint64(), segIdx, task.GetObjectInfo().GetVersion())
-		err = u.baseApp.PieceStore().PutPiece(ctx, pieceKey, data)
+		err = u.putPiece(ctx, task, pieceKey, data)
 		if err != nil {
-			log.CtxErrorw(ctx, "failed to put segment piece to piece store", "error", err)
-			return ErrPieceStoreWithDetail("failed to put segment piece to piece store, error: " + err.Error())
+			return err
 		}
 		err = u.baseApp.GfSpDB().AppendPendingPieceChecksum(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex, hash.GenerateChecksum(data), uint64(readN))
 		if err != nil {
@@ -578,13 +547,14 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 	}
 }
 
-func (u *UploadModular) validateResumableUploadOffset(task coretask.ResumableUploadObjectTask) error {
+// validateResumableUploadOffset checks that the resume offset fits the stored pieces, and returns their checksums and size.
+func (u *UploadModular) validateResumableUploadOffset(task coretask.ResumableUploadObjectTask) ([][]byte, uint64, error) {
 	objectInfo := task.GetObjectInfo()
 	payloadSize := objectInfo.GetPayloadSize()
 	offset := task.GetResumeOffset()
 	maxSegmentSize := task.GetStorageParams().GetMaxSegmentSize()
 	if maxSegmentSize == 0 {
-		return ErrInvalidResumeOffset
+		return nil, 0, ErrInvalidResumeOffset
 	}
 	segmentSize := payloadSize
 	if payloadSize > maxSegmentSize {
@@ -592,23 +562,17 @@ func (u *UploadModular) validateResumableUploadOffset(task coretask.ResumableUpl
 	}
 	if offset > payloadSize || (offset == payloadSize && !task.GetCompleted()) ||
 		(offset < payloadSize && offset%segmentSize != 0) {
-		return ErrInvalidResumeOffset
+		return nil, 0, ErrInvalidResumeOffset
 	}
 
-	_, persistedSize, err := u.getPieceCheckSumListAndPieceSize(task)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if offset != 0 {
-			return ErrInvalidResumeOffset
-		}
-		return nil
-	}
-	if err != nil {
-		return ErrGfSpDBWithDetail("failed to get resumable upload progress, error: " + err.Error())
+	persistedChecksums, persistedSize, err := u.getPieceCheckSumListAndPieceSize(task)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, 0, ErrGfSpDBWithDetail("failed to get resumable upload progress, error: " + err.Error())
 	}
 	if offset > persistedSize {
-		return ErrInvalidResumeOffset
+		return nil, 0, ErrInvalidResumeOffset
 	}
-	return nil
+	return persistedChecksums, persistedSize, nil
 }
 
 func (*UploadModular) PostResumableUploadObject(ctx context.Context, task coretask.ResumableUploadObjectTask) {
@@ -634,7 +598,7 @@ func StreamReadAt(stream io.Reader, b []byte) (int, error) {
 	}
 }
 
-func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.ResumableUploadObjectTask) ([][]byte, uint64, error) {
+func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.ObjectTask) ([][]byte, uint64, error) {
 	integrityMeta, err := u.baseApp.GfSpDB().GetPendingIntegrity(task.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		return nil, 0, err
@@ -642,8 +606,27 @@ func (u *UploadModular) getPieceCheckSumListAndPieceSize(task coretask.Resumable
 	return integrityMeta.PieceChecksumList, integrityMeta.ObjectSize, nil
 }
 
-// rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload
-func (u *UploadModular) rejectCreateObject(ctx context.Context, objectInfo *storagetypes.ObjectInfo) {
+// copyTask returns a copy of the task that can be changed while the request still reads its own.
+func copyTask(task coretask.ObjectTask) coretask.ObjectTask {
+	switch t := task.(type) {
+	case *gfsptask.GfSpUploadObjectTask:
+		copied, base := *t, *t.Task
+		copied.Task = &base
+		return &copied
+	case *gfsptask.GfSpResumableUploadObjectTask:
+		copied, base := *t, *t.Task
+		copied.Task = &base
+		return &copied
+	}
+	return task
+}
+
+// rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload.
+// It goes on after the request has ended, and keeps the object reserved until the chain has rejected it.
+func (u *UploadModular) rejectCreateObject(ctx context.Context, task coretask.ObjectTask) {
+	ctx = context.WithoutCancel(ctx)
+	defer u.endUpload(ctx, task, true)
+	objectInfo := task.GetObjectInfo()
 	rejectUnSealObjectMsg := &storagetypes.MsgRejectSealObject{
 		BucketName: objectInfo.GetBucketName(),
 		ObjectName: objectInfo.GetObjectName(),
@@ -652,6 +635,11 @@ func (u *UploadModular) rejectCreateObject(ctx context.Context, objectInfo *stor
 	var err error
 
 	for i := 0; i < RejectUnSealObjectRetry; i++ {
+		if err = u.reserveObject(ctx, task); isRefused(err) {
+			break
+		} else if err != nil {
+			continue
+		}
 		_, err = u.baseApp.GfSpClient().RejectUnSealObject(ctx, rejectUnSealObjectMsg)
 		if err != nil {
 			time.Sleep(RejectUnSealObjectTimeout * time.Second)

@@ -74,6 +74,7 @@ type ManageModular struct {
 	loadTaskLimitToSeal      int
 	loadTaskLimitToGC        int
 
+	uploadMux                 sync.Mutex // makes one step of each change of the upload queues
 	uploadQueue               taskqueue.TQueueOnStrategy
 	resumableUploadQueue      taskqueue.TQueueOnStrategy
 	replicateQueue            taskqueue.TQueueOnStrategyWithLimit

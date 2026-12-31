@@ -199,6 +199,16 @@ func TestSpDBImpl_SetPendingIntegrityChecksum(t *testing.T) {
 	}
 }
 
+func TestSpDBImpl_DropPendingIntegrity(t *testing.T) {
+	s, mock := setupDB(t)
+	mock.ExpectBegin()
+	mock.ExpectExec("DELETE FROM `integrity_meta_00` WHERE (`integrity_meta_00`.`object_id`,`integrity_meta_00`.`redundancy_index`) IN ((?,?))").
+		WithArgs(10, -1).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	assert.NoError(t, s.DropPendingIntegrity(&storagetypes.ObjectInfo{Id: sdkmath.NewUint(10)}, -1))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSpDBImpl_GetSealedIntegrity(t *testing.T) {
 	sealedList := [][]byte{hash.GenerateChecksum([]byte("a")), hash.GenerateChecksum([]byte("b"))}
 	sealed := hash.GenerateIntegrityHash(sealedList)

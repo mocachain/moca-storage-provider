@@ -3,7 +3,6 @@ package gfsptask
 import (
 	"encoding/hex"
 	"fmt"
-	"strconv"
 
 	"github.com/mocachain/moca-storage-provider/core/task"
 )
@@ -20,7 +19,6 @@ const (
 	KeyPrefixGfSpUploadObjectTask           = "Uploading"
 	KeyPrefixGfSpReplicatePieceTask         = "Uploading"
 	KeyPrefixGfSpSealObjectTask             = "Uploading"
-	KeyPrefixGfSpResumableUploadObjectTask  = "ResumableUploading"
 	KeyPrefixGfSpRecoverPieceTask           = "Recovering"
 	KeyPrefixGfSpReceivePieceTask           = "ReceivePiece"
 	KeyPrefixGfSpGCObjectTask               = "GCObject"
@@ -74,10 +72,6 @@ func GfSpChallengePieceTaskKey(bucket, object, id string, sIdx uint32, rIdx int3
 func GfSpUploadObjectTaskKey(bucket, object, id string) task.TKey {
 	return task.TKey(KeyPrefixGfSpUploadObjectTask +
 		CombineKey("bucket:"+bucket, "object:"+object, "id:"+id))
-}
-
-func GfSpResumableUploadObjectTaskKey(bucket, object, id string, offset uint64) task.TKey {
-	return task.TKey(KeyPrefixGfSpResumableUploadObjectTask + CombineKey(bucket, object, id, strconv.FormatUint(offset, 10)))
 }
 
 func GfSpReplicatePieceTaskKey(bucket, object, id string) task.TKey {

@@ -26,7 +26,7 @@ const (
 	HTTPIdleConnTimout = 60 * time.Second
 
 	// DefaultStreamBufSize defines gateway stream forward payload buf size
-	DefaultStreamBufSize = 16 * 1024 * 1024
+	DefaultStreamBufSize = 64 * 1024
 )
 
 var (

@@ -181,7 +181,7 @@ func (t *GfSpTQueue) add(task coretask.Task) {
 }
 
 func (t *GfSpTQueue) delete(task coretask.Task) {
-	if task == nil || !t.has(task.Key()) {
+	if task == nil || t.tasks[task.Key()] == nil {
 		return
 	}
 	defer func() {

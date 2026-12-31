@@ -164,7 +164,7 @@ type SignatureDB interface {
 	// of earlier versions that it replaces as old versions. If the SP has the one of a later version, that one stays,
 	// and the given version is recorded as an old version.
 	SetSealedIntegrity(integrity *IntegrityMeta) error
-	// DropPendingIntegrity deletes the integrity meta info of the upload of an object that is being updated.
+	// DropPendingIntegrity deletes the integrity meta info of the upload of the object.
 	DropPendingIntegrity(object *storagetypes.ObjectInfo, redundancyIndex int32) error
 	// SetPendingIntegrityChecksum sets the integrity checksum of the upload of the object.
 	SetPendingIntegrityChecksum(object *storagetypes.ObjectInfo, redundancyIndex int32, integrityChecksum []byte) error
