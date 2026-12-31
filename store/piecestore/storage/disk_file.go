@@ -139,10 +139,17 @@ func (d *diskFileStore) PutObject(ctx context.Context, key string, reader io.Rea
 		return err
 	}
 
+	if err = ctx.Err(); err != nil {
+		log.Errorw("failed to put object due to the end of its context", "error", err)
+		return err
+	}
 	return os.Rename(tmp, p)
 }
 
 func (d *diskFileStore) DeleteObject(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := os.Remove(d.path(key))
 	if err != nil && os.IsNotExist(err) {
 		log.Errorw("failed to delete object due to remove file", "error", err)

@@ -58,14 +58,14 @@ func (o *ossStore) PutObject(ctx context.Context, key string, in io.Reader) erro
 	if rs, ok := in.(io.ReadSeeker); ok {
 		option = append(option, oss.Meta(ChecksumAlgo, generateChecksum(rs)))
 	}
-	option = append(option, oss.GetResponseHeader(&respHeader))
+	option = append(option, oss.GetResponseHeader(&respHeader), oss.WithContext(ctx))
 	err := o.bucket.PutObject(key, in, option...)
 	return err
 }
 
 func (o *ossStore) DeleteObject(ctx context.Context, key string) error {
 	var respHeader http.Header
-	return o.bucket.DeleteObject(key, oss.GetResponseHeader(&respHeader))
+	return o.bucket.DeleteObject(key, oss.GetResponseHeader(&respHeader), oss.WithContext(ctx))
 }
 
 func (o *ossStore) DeleteObjectsByPrefix(ctx context.Context, key string) (uint64, error) {
