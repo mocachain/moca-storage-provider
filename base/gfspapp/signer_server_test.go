@@ -13,6 +13,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/module"
+	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtual_types "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -787,4 +788,27 @@ func TestGfSpBaseApp_GfSpSignFailure23(t *testing.T) {
 	result, err := g.GfSpSign(context.TODO(), req)
 	assert.Nil(t, err)
 	assert.Equal(t, mockErr.Error(), result.GetErr().GetDescription())
+}
+
+func TestGfSpBaseApp_GfSpSignCountsDelegatedUpdates(t *testing.T) {
+	req := &gfspserver.GfSpSignRequest{Request: &gfspserver.GfSpSignRequest_DelegateUpdateObjectContent{
+		DelegateUpdateObjectContent: &storagetypes.MsgDelegateUpdateObjectContent{Updater: "mockUpdater"},
+	}}
+	for _, tc := range []struct {
+		err            error
+		counted, other string
+	}{
+		{nil, SignerSuccessDelegateUpdateObjectContent, SignerFailureDelegateUpdateObjectContent},
+		{mockErr, SignerFailureDelegateUpdateObjectContent, SignerSuccessDelegateUpdateObjectContent},
+	} {
+		g := setup(t)
+		m := module.NewMockSigner(gomock.NewController(t))
+		g.signer = m
+		m.EXPECT().DelegateUpdateObjectContentEvm(gomock.Any(), gomock.Any()).Return(mockTxHash, tc.err)
+		counted, other := countWithLabel(t, metrics.ReqCounter, tc.counted), countWithLabel(t, metrics.ReqCounter, tc.other)
+		_, err := g.GfSpSign(context.TODO(), req)
+		assert.NoError(t, err)
+		assert.Equal(t, counted+1, countWithLabel(t, metrics.ReqCounter, tc.counted))
+		assert.Equal(t, other, countWithLabel(t, metrics.ReqCounter, tc.other))
+	}
 }

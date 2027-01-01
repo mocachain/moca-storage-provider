@@ -37,6 +37,22 @@ const DefaultEvmSealsInFlight uint64 = 8
 // MaxEvmSealsInFlight bounds EvmSealsInFlight. Every open seal is checked before the account sends again after a stop.
 const MaxEvmSealsInFlight uint64 = 64
 
+// DefaultDelegatedTxWindowHours is the time in which the delegated creates and updates are counted.
+const DefaultDelegatedTxWindowHours uint64 = 24
+
+// MaxDelegatedTxWindowHours bounds DelegatedTxWindowHours.
+const MaxDelegatedTxWindowHours uint64 = 24
+
+// DefaultDelegatedTxPerAccount is how many delegated creates and updates an account gets in the window.
+const DefaultDelegatedTxPerAccount uint64 = 1000
+
+// DefaultDelegatedTxTotal is how many delegated creates and updates the operator account sends in the window: about one
+// in each block of a day.
+const DefaultDelegatedTxTotal uint64 = 100_000
+
+// MaxDelegatedTxTotal bounds DelegatedTxTotal. The signer keeps an entry in memory for each of them.
+const MaxDelegatedTxTotal uint64 = 200_000
+
 // MaxEvmGasMarginPercent bounds EvmGasMarginPercent. Above 100% the fee market's
 // minimum charge (half the gas limit) exceeds the gas the transaction uses.
 const MaxEvmGasMarginPercent uint64 = 100
@@ -178,6 +194,9 @@ type ChainConfig struct {
 	EvmGasMarginPercent                  uint64   `comment:"optional; percent added to each EVM transaction's gas estimate, at most 100, default 25"`
 	EvmReceiptPollIntervalMs             uint64   `comment:"optional; milliseconds between two queries for the receipt of a sent EVM transaction, at most 10000, default 300"`
 	EvmSealsInFlight                     uint64   `comment:"optional; how many seals may wait for their receipts at a time, at most 64, 1 sends a seal only after the receipt of the one before, default 8"`
+	DelegatedTxWindowHours               uint64   `comment:"optional; the hours in which DelegatedTxPerAccount and DelegatedTxTotal are counted, 1 for an hour, 24 for a day, at most 24, default 24"`
+	DelegatedTxPerAccount                uint64   `comment:"optional; how many delegated creates and updates of one account the operator account sends in the window, at most DelegatedTxTotal, default 1000"`
+	DelegatedTxTotal                     uint64   `comment:"optional; how many delegated creates and updates the operator account sends in the window, at most 200000, default 100000"`
 	SealGasLimit                         uint64   `comment:"optional; upper bound for the estimated gas limit"`
 	SealFeeAmount                        uint64   `comment:"optional"`
 	RejectSealGasLimit                   uint64   `comment:"optional; upper bound for the estimated gas limit"`
@@ -410,6 +429,9 @@ func DefaultConfig() *GfSpConfig {
 			EvmGasMarginPercent:      DefaultEvmGasMarginPercent,
 			EvmReceiptPollIntervalMs: DefaultEvmReceiptPollIntervalMs,
 			EvmSealsInFlight:         DefaultEvmSealsInFlight,
+			DelegatedTxWindowHours:   DefaultDelegatedTxWindowHours,
+			DelegatedTxPerAccount:    DefaultDelegatedTxPerAccount,
+			DelegatedTxTotal:         DefaultDelegatedTxTotal,
 		},
 		Log: LogConfig{
 			Path: "./logs",

@@ -184,6 +184,9 @@ If the request is successful, the service sends back an HTTP 200 response.
 
 If you failed to send request to get approval, you will get error response body in [XML](./sp_response.md#sp-error-response).
 
+The storage provider pays for the transaction and limits how many it sends for an account. Above the limit the status is 429, see
+[delegated creates and updates](/docs/modules/signer.md#delegated-creates-and-updates).
+
 ## Response Syntax
 
 ```HTTP
