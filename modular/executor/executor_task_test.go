@@ -3,10 +3,15 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sdkmath "cosmossdk.io/math"
@@ -902,7 +907,7 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				e.baseApp.SetGfSpDB(m4)
 
 				e.statisticsOutputInterval = 1
-				err := e.Start(context.TODO())
+				err := e.Start(t.Context())
 				assert.Equal(t, nil, err)
 
 				return e
@@ -982,7 +987,7 @@ func TestExecuteModular_HandleGCZombiePieceTask(t *testing.T) {
 				e.baseApp.SetGfSpDB(m4)
 
 				e.statisticsOutputInterval = 1
-				err := e.Start(context.TODO())
+				err := e.Start(t.Context())
 				assert.Equal(t, nil, err)
 
 				return e
@@ -1049,7 +1054,7 @@ func TestExecuteModular_HandleGCMetaTask(t *testing.T) {
 				e.baseApp.SetGfSpDB(m4)
 
 				e.statisticsOutputInterval = 1
-				err := e.Start(context.TODO())
+				err := e.Start(t.Context())
 				assert.Equal(t, nil, err)
 
 				return e
@@ -1153,7 +1158,7 @@ func TestExecuteModular_recoverByPrimarySPSuccess(t *testing.T) {
 
 // successorRecoverByPrimarySPFixture wires the mocks shared by the successor
 // recovery tests: piece download succeeds and the successor branch reaches
-// setPieceMetadata with the accumulated checksums returned by the SPDB mock.
+// completeRecoveredObject with the accumulated checksums returned by the SPDB mock.
 func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controller,
 	segmentCount uint32, accumulated [][]byte) (*corespdb.MockSPDB, *consensus.MockConsensus) {
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -1182,8 +1187,9 @@ func successorRecoverByPrimarySPFixture(e *ExecuteModular, ctrl *gomock.Controll
 
 	db := corespdb.NewMockSPDB(ctrl)
 	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(0)).Return(nil, gorm.ErrRecordNotFound).Times(1)
+	db.EXPECT().DeleteReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0)).Return(nil).Times(1)
 	db.EXPECT().SetReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0), gomock.Any(), gomock.Any()).Return(nil).Times(1)
-	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), gomock.Any(), segmentCount).Return(accumulated, nil).Times(1)
+	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), gomock.Any(), segmentCount).Return(accumulated, nil).MinTimes(1)
 	e.baseApp.SetGfSpDB(db)
 
 	return db, con
@@ -1253,6 +1259,7 @@ func TestExecuteModular_recoverByPrimarySPKeepsAVerifiedPiece(t *testing.T) {
 	e.baseApp.SetGfSpClient(client)
 	pieceOp := piecestore.NewMockPieceOp(ctrl)
 	pieceOp.EXPECT().ECPieceSize(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(len("other")))
+	pieceOp.EXPECT().ECPieceKey(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("test")
 	e.baseApp.SetPieceOp(pieceOp)
 	con := consensus.NewMockConsensus(ctrl)
 	con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&virtual_types.GlobalVirtualGroupFamily{PrimarySpId: 1}, nil)
@@ -1268,6 +1275,337 @@ func TestExecuteModular_recoverByPrimarySPKeepsAVerifiedPiece(t *testing.T) {
 	e.baseApp.SetPieceStore(piecestore.NewMockPieceStore(ctrl))
 
 	assert.Equal(t, ErrRecoveryPieceChecksum, e.recoverByPrimarySP(context.TODO(), task))
+}
+
+// successorStore is what a successor SP has of an object with two pieces.
+type successorStore struct {
+	sync.Mutex
+	good, pieces, rows [2]string
+	record             *corespdb.IntegrityMeta
+
+	putErr             error // after the piece is stored
+	saveErr, deleteErr error // for the checksum of a piece
+}
+
+func (s *successorStore) isComplete() bool {
+	s.Lock()
+	defer s.Unlock()
+	return s.record != nil
+}
+
+// newSuccessorStore connects the executor with a database and a piece store that keep their state. before runs before
+// each step that the executor takes after the check of a piece.
+func newSuccessorStore(t *testing.T, e *ExecuteModular, before func(step string)) *successorStore {
+	s := &successorStore{good: [2]string{"good-0", "good-1"}}
+	ctrl := gomock.NewController(t)
+	db, store, chain := corespdb.NewMockSPDB(ctrl), piecestore.NewMockPieceStore(ctrl), consensus.NewMockConsensus(ctrl)
+	e.baseApp.SetGfSpDB(db)
+	e.baseApp.SetPieceStore(store)
+	e.baseApp.SetConsensus(chain)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+
+	checksum := func(data string) []byte { return hash.GenerateChecksum([]byte(data)) }
+	chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").DoAndReturn(func(context.Context, string) (*storagetypes.ObjectInfo, error) {
+		before("ask the chain")
+		return &storagetypes.ObjectInfo{Checksums: [][]byte{
+			[]byte("primary"), hash.GenerateIntegrityHash([][]byte{checksum(s.good[0]), checksum(s.good[1])}),
+		}}, nil
+	}).AnyTimes()
+	store.EXPECT().PutPiece(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, key string, data []byte) error {
+		var segment int
+		_, err := fmt.Sscanf(key, "e1_s%d_p0", &segment)
+		assert.NoError(t, err)
+		before("write " + string(data))
+		s.Lock()
+		defer s.Unlock()
+		s.pieces[segment] = string(data)
+		return s.putErr
+	}).AnyTimes()
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(0)).DoAndReturn(func(*storagetypes.ObjectInfo, int32) (*corespdb.IntegrityMeta, error) {
+		s.Lock()
+		defer s.Unlock()
+		if s.record == nil {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return s.record, nil
+	}).AnyTimes()
+	db.EXPECT().SetReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0), gomock.Any(), int64(0)).
+		DoAndReturn(func(_ uint64, segment uint32, _ int32, checksum []byte, _ int64) error {
+			before("save the checksum")
+			s.Lock()
+			defer s.Unlock()
+			if s.saveErr == nil {
+				s.rows[segment] = string(checksum)
+			}
+			return s.saveErr
+		}).AnyTimes()
+	db.EXPECT().DeleteReplicatePieceChecksum(uint64(1), gomock.Any(), int32(0)).DoAndReturn(func(_ uint64, segment uint32, _ int32) error {
+		before("delete the checksum")
+		s.Lock()
+		defer s.Unlock()
+		if s.deleteErr == nil {
+			s.rows[segment] = ""
+		}
+		return s.deleteErr
+	}).AnyTimes()
+	db.EXPECT().GetAllReplicatePieceChecksumOptimized(uint64(1), int32(0), int64(0), uint32(2)).
+		DoAndReturn(func(uint64, int32, int64, uint32) (checksums [][]byte, _ error) {
+			s.Lock()
+			defer s.Unlock()
+			for _, row := range s.rows {
+				if row != "" {
+					checksums = append(checksums, []byte(row))
+				}
+			}
+			return checksums, nil
+		}).AnyTimes()
+	db.EXPECT().DeleteAllReplicatePieceChecksum(uint64(1), int32(0), uint32(2)).DoAndReturn(func(uint64, int32, uint32) error {
+		s.Lock()
+		defer s.Unlock()
+		s.rows = [2]string{}
+		return nil
+	}).AnyTimes()
+	db.EXPECT().SetSealedIntegrity(gomock.Any()).DoAndReturn(func(meta *corespdb.IntegrityMeta) error {
+		before("complete")
+		s.Lock()
+		defer s.Unlock()
+		assert.Equal(t, s.good, s.pieces, "the object is complete with other pieces")
+		s.record = meta
+		return nil
+	}).AnyTimes()
+	return s
+}
+
+func recoverPiece(e *ExecuteModular, segment int, data string) error {
+	task := successorRecoveryTask()
+	task.SegmentIdx = uint32(segment)
+	task.ObjectInfo.PayloadSize = 2
+	task.StorageParams.VersionedParams.MaxSegmentSize = 1
+	return e.storeRecoveredPiece(context.TODO(), task, e.baseApp.PieceOp().ECPieceKey(1, uint32(segment), 0, 0), []byte(data))
+}
+
+// recoverAll recovers the pieces again. The first round can end with other pieces of earlier runs.
+func (s *successorStore) recoverAll(e *ExecuteModular) {
+	for range 2 {
+		for i, data := range s.good {
+			_ = recoverPiece(e, i, data)
+		}
+	}
+}
+
+func TestExecuteModular_storeRecoveredPieceLateRun(t *testing.T) {
+	e := setup(t)
+	writing, goOn := make(chan struct{}), make(chan struct{})
+	s := newSuccessorStore(t, e, func(step string) {
+		if step == "write late" {
+			close(writing)
+			<-goOn
+		}
+	})
+
+	// an earlier run has stored the first piece
+	s.pieces[0], s.rows[0] = s.good[0], string(hash.GenerateChecksum([]byte(s.good[0])))
+
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = recoverPiece(e, 0, "late") }) // an error if it is the last one, its pieces don't match the chain
+	<-writing
+	for i, data := range s.good {
+		// the object can't be complete as long as the late piece is being written
+		wg.Go(func() { _ = recoverPiece(e, i, data) })
+	}
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, s.isComplete(), "the object is complete while a piece is being written")
+	close(goOn)
+	wg.Wait()
+
+	s.recoverAll(e)
+	assert.True(t, s.isComplete())
+	assert.Equal(t, ErrRecoveryPieceChecksum, recoverPiece(e, 0, "other"))
+	assert.Equal(t, s.good, s.pieces)
+}
+
+// An object is not completed between the check of a piece and its write.
+func TestExecuteModular_storeRecoveredPieceAfterItsCheck(t *testing.T) {
+	e := setup(t)
+	checked, goOn := make(chan struct{}), make(chan struct{})
+	var reached atomic.Bool
+	s := newSuccessorStore(t, e, func(step string) {
+		if step == "delete the checksum" && reached.CompareAndSwap(false, true) {
+			close(checked)
+			<-goOn
+		}
+	})
+	s.pieces = s.good
+	for i, data := range s.good {
+		s.rows[i] = string(hash.GenerateChecksum([]byte(data)))
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = recoverPiece(e, 0, "other") }) // an error if it is the last one, its pieces don't match the chain
+	<-checked
+	wg.Go(func() { _ = recoverPiece(e, 1, s.good[1]) })
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, s.isComplete(), "the object is complete while a piece is about to be written")
+	close(goOn)
+	wg.Wait()
+
+	s.recoverAll(e)
+	assert.True(t, s.isComplete())
+	assert.Equal(t, s.good, s.pieces)
+}
+
+func TestExecuteModular_storeRecoveredPieceOfAnotherSlot(t *testing.T) {
+	testPiecesOfAnotherSlot(t, func(e *ExecuteModular) error {
+		task := successorRecoveryTask()
+		task.EcIdx = 1
+		return e.storeRecoveredPiece(t.Context(), task, "key", []byte("piece"))
+	})
+}
+
+// testPiecesOfAnotherSlot lets run begin with the pieces of slot 1 while another run has the lock for slot 0.
+func testPiecesOfAnotherSlot(t *testing.T, run func(e *ExecuteModular) error) {
+	e := setup(t)
+	e.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
+	db := corespdb.NewMockSPDB(gomock.NewController(t))
+	e.baseApp.SetGfSpDB(db)
+	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(1)).Return(nil, mockErr).AnyTimes()
+
+	defer e.copiedObjects.Lock(copiedObject{objectID: 1, redundancyIdx: 0})()
+	done := make(chan error, 1)
+	go func() { done <- run(e) }()
+	select {
+	case err := <-done:
+		assert.ErrorContains(t, err, mockErr.Error())
+	case <-time.After(5 * time.Second):
+		t.Error("the piece waits for another slot of the object")
+	}
+}
+
+func TestExecuteModular_storeRecoveredPieceWithoutItsChecksum(t *testing.T) {
+	testPieceWithoutItsChecksum(t, func(_ *testing.T, e *ExecuteModular, _ *successorStore) error {
+		return recoverPiece(e, 0, "other")
+	})
+}
+
+// testPieceWithoutItsChecksum lets writeOther replace the first piece by "other" and fail before its checksum is saved.
+func testPieceWithoutItsChecksum(t *testing.T, writeOther func(t *testing.T, e *ExecuteModular, s *successorStore) error) {
+	for name, fail := range map[string]func(s *successorStore, err error){
+		"the store reports an error": func(s *successorStore, err error) { s.putErr = err },
+		"the checksum is not saved":  func(s *successorStore, err error) { s.saveErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			s := newSuccessorStore(t, e, func(string) {})
+			assert.NoError(t, recoverPiece(e, 0, s.good[0]))
+			fail(s, mockErr)
+			assert.ErrorContains(t, writeOther(t, e, s), mockErr.Error())
+			assert.Equal(t, "other", s.pieces[0])
+			fail(s, nil)
+			assert.NoError(t, recoverPiece(e, 1, s.good[1]))
+			assert.False(t, s.isComplete(), "the checksum of the first piece is not the one of the stored piece")
+			s.recoverAll(e)
+			assert.True(t, s.isComplete())
+			assert.Equal(t, s.good, s.pieces)
+		})
+	}
+}
+
+func TestExecuteModular_storeRecoveredPieceKeepsThePieceWithItsChecksum(t *testing.T) {
+	e := setup(t)
+	s := newSuccessorStore(t, e, func(string) {})
+	assert.NoError(t, recoverPiece(e, 0, s.good[0]))
+	s.deleteErr = mockErr
+	assert.ErrorContains(t, recoverPiece(e, 0, "other"), mockErr.Error())
+	s.deleteErr = nil
+	assert.NoError(t, recoverPiece(e, 1, s.good[1]))
+	assert.True(t, s.isComplete())
+}
+
+// Pieces of an object can be written while another run waits for the chain.
+func TestExecuteModular_storeRecoveredPieceWhileTheChainIsAsked(t *testing.T) {
+	e := setup(t)
+	var asked atomic.Bool
+	s := newSuccessorStore(t, e, func(step string) {
+		if step != "ask the chain" || !asked.CompareAndSwap(false, true) {
+			return
+		}
+		done := make(chan error, 1)
+		go func() { done <- recoverPiece(e, 0, "good-0") }()
+		select {
+		case err := <-done:
+			assert.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("the piece waits for the chain")
+		}
+	})
+	for i, data := range s.good {
+		assert.NoError(t, recoverPiece(e, i, data))
+	}
+	assert.True(t, s.isComplete())
+}
+
+func TestExecuteModular_storeRecoveredPieceStoreHangs(t *testing.T) {
+	for name, successor := range map[string]bool{"successor": true, "own piece": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := setup(t)
+				ctrl := gomock.NewController(t)
+				db, store := corespdb.NewMockSPDB(ctrl), piecestore.NewMockPieceStore(ctrl)
+				e.baseApp.SetGfSpDB(db)
+				e.baseApp.SetPieceStore(store)
+				db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(0)).
+					Return(&corespdb.IntegrityMeta{PieceChecksumList: [][]byte{hash.GenerateChecksum([]byte("piece"))}}, nil).AnyTimes()
+				if successor {
+					db.EXPECT().DeleteReplicatePieceChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				}
+				store.EXPECT().PutPiece(gomock.Any(), "key", []byte("piece")).DoAndReturn(func(ctx context.Context, _ string, _ []byte) error {
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				task := successorRecoveryTask()
+				task.SetBySuccessorSP(successor)
+				start := time.Now()
+				assert.ErrorIs(t, e.storeRecoveredPiece(context.Background(), task, "key", []byte("piece")), context.DeadlineExceeded)
+				assert.Equal(t, putPieceTimeout, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestExecuteModular_storeRecoveredPieceWhileTheObjectIsCompleted(t *testing.T) {
+	e := setup(t)
+	var wg sync.WaitGroup
+	s := newSuccessorStore(t, e, func(step string) {
+		if step == "complete" {
+			wg.Go(func() { assert.Equal(t, ErrRecoveryPieceChecksum, recoverPiece(e, 0, "other")) })
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	for i, data := range s.good {
+		assert.NoError(t, recoverPiece(e, i, data))
+	}
+	wg.Wait()
+	assert.True(t, s.isComplete())
+	assert.Equal(t, s.good, s.pieces)
+}
+
+func TestExecuteModular_storeRecoveredPieceRunsTogether(t *testing.T) {
+	for range 30 {
+		e := setup(t)
+		s := newSuccessorStore(t, e, func(string) { time.Sleep(time.Duration(rand.Intn(2000)) * time.Microsecond) })
+		var wg sync.WaitGroup
+		for run := range 12 {
+			data := s.good[run%2]
+			if run%3 == 0 {
+				data = "other"
+			}
+			wg.Go(func() { _ = recoverPiece(e, run%2, data) })
+		}
+		wg.Wait()
+		s.recoverAll(e)
+		require.True(t, s.isComplete())
+		require.Equal(t, s.good, s.pieces)
+	}
 }
 
 func TestExecuteModular_recoverByPrimarySPSuccessorCompletesAgainstSealedChecksums(t *testing.T) {

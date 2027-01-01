@@ -18,6 +18,7 @@ import (
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
+	"github.com/mocachain/moca-storage-provider/util"
 )
 
 var _ coremodule.TaskExecutor = &ExecuteModular{}
@@ -60,6 +61,10 @@ type ExecuteModular struct {
 	gcWorker *GCWorker
 
 	enableSkipFailedToMigrateObject bool // only for debugging, and online config can only be false
+
+	// the pieces that this SP gets from other SPs, to take over a slot
+	copiedObjects util.KeyedRWMutex[copiedObject]
+	copiedPieces  util.KeyedRWMutex[copiedPiece]
 
 	spID  uint32
 	spMap map[uint32]*sptypes.StorageProvider

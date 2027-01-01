@@ -402,25 +402,9 @@ func (e *ExecuteModular) recoverByPrimarySP(ctx context.Context, task coretask.R
 		log.CtxDebugw(ctx, "failed to recover secondary SP data from primary SP")
 		return err
 	}
-	if err = e.checkRecoveredPiece(ctx, task, pieceData); err != nil {
-		return err
-	}
 
 	recoveryKey := e.baseApp.PieceOp().ECPieceKey(objectId, segmentIdx, uint32(task.GetEcIdx()), task.GetObjectInfo().GetVersion())
-	// write the recovery segment key to keystore
-	err = e.baseApp.PieceStore().PutPiece(ctx, recoveryKey, pieceData)
-	if err != nil {
-		log.CtxErrorw(ctx, "EC recover data write piece fail", "pieceKey:", recoveryKey, "error", err)
-		return err
-	}
-	if task.BySuccessorSP() {
-		err = e.setPieceMetadata(ctx, task, pieceData)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to set piece meta data to DB", "object_name:", task.GetObjectInfo().GetObjectName(), "segment_idx", task.GetSegmentIdx(), "redundancy_idx", task.GetEcIdx(), "error", err)
-			return err
-		}
-	}
-	return nil
+	return e.storeRecoveredPiece(ctx, task, recoveryKey, pieceData)
 }
 
 // recoverBySecondarySP recovery primarySP or recovery Secondary from secondary SPs
@@ -548,22 +532,8 @@ func (e *ExecuteModular) recoverBySecondarySP(ctx context.Context, task coretask
 			return err
 		}
 	}
-	if err = e.checkRecoveredPiece(ctx, task, recoveredPieceData); err != nil {
+	if err = e.storeRecoveredPiece(ctx, task, recoveryKey, recoveredPieceData); err != nil {
 		return err
-	}
-
-	// write the recovery segment key to keystore
-	if err = e.baseApp.PieceStore().PutPiece(ctx, recoveryKey, recoveredPieceData); err != nil {
-		log.CtxErrorw(ctx, "EC decode data write piece fail", "pieceKey:", recoveryKey, "error", err)
-		return err
-	}
-
-	if task.BySuccessorSP() {
-		err = e.setPieceMetadata(ctx, task, recoveredPieceData)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to set piece meta data to DB", "object_name:", task.GetObjectInfo().GetObjectName(), "segment_idx", task.GetSegmentIdx(), "error", err)
-			return err
-		}
 	}
 	log.CtxDebugw(ctx, "finish recovery from secondary SPs", "object_name:", task.GetObjectInfo().GetObjectName(), "segment_idx", task.GetSegmentIdx())
 	return nil
@@ -606,9 +576,87 @@ func (e *ExecuteModular) getECPieceBySegment(ctx context.Context, redundancyIdx 
 	return ECEncodeData[redundancyIdx], nil
 }
 
+// copiedObject names the pieces of an object that this SP gets from other SPs, to take over a slot.
+type copiedObject struct {
+	objectID      uint64
+	redundancyIdx int32
+}
+
+// putPieceTimeout is the time that the piece store has for one piece.
+const putPieceTimeout = 45 * time.Second
+
+type copiedPiece struct {
+	copiedObject
+	segmentIdx uint32
+}
+
+// storeRecoveredPiece checks a recovered piece and writes it to the piece store. A successor SP records its checksum
+// too, and completes the object with the last piece.
+func (e *ExecuteModular) storeRecoveredPiece(ctx context.Context, task coretask.RecoveryPieceTask, pieceKey string, pieceData []byte) error {
+	if err := e.writeRecoveredPiece(ctx, task, pieceKey, pieceData); err != nil {
+		return err
+	}
+	if !task.BySuccessorSP() {
+		return nil
+	}
+	if err := e.completeRecoveredObject(ctx, task); err != nil {
+		log.CtxErrorw(ctx, "failed to complete the recovered object", "object_name", task.GetObjectInfo().GetObjectName(),
+			"segment_idx", task.GetSegmentIdx(), "redundancy_idx", task.GetEcIdx(), "error", err)
+		return err
+	}
+	return nil
+}
+
+// writeRecoveredPiece checks and writes a piece. For a successor SP, two runs of the same piece take turns, so that the
+// recorded checksum, if there is one, is that of the stored piece, and the object is not completed in between.
+func (e *ExecuteModular) writeRecoveredPiece(ctx context.Context, task coretask.RecoveryPieceTask, pieceKey string, pieceData []byte) error {
+	if task.BySuccessorSP() {
+		object := copiedObjectOf(task)
+		defer e.copiedPieces.Lock(copiedPiece{copiedObject: object, segmentIdx: task.GetSegmentIdx()})()
+		defer e.copiedObjects.RLock(object)()
+	}
+	if err := e.checkRecoveredPiece(ctx, task, pieceData); err != nil {
+		return err
+	}
+	if !task.BySuccessorSP() {
+		return e.putPiece(ctx, pieceKey, pieceData)
+	}
+	objectID := task.GetObjectInfo().Id.Uint64()
+	if err := e.baseApp.GfSpDB().DeleteReplicatePieceChecksum(objectID, task.GetSegmentIdx(), task.GetEcIdx()); err != nil {
+		log.CtxErrorw(ctx, "failed to delete the checksum of the piece before", "piece_key", pieceKey, "error", err)
+		return ErrGfSpDBWithDetail("failed to delete replicate piece checksum, piece_key: " + pieceKey + ", error: " + err.Error())
+	}
+	if err := e.putPiece(ctx, pieceKey, pieceData); err != nil {
+		return err
+	}
+	if err := e.baseApp.GfSpDB().SetReplicatePieceChecksum(objectID, task.GetSegmentIdx(), task.GetEcIdx(),
+		hash.GenerateChecksum(pieceData), task.GetObjectInfo().GetVersion()); err != nil {
+		log.CtxErrorw(ctx, "failed to set replicate piece checksum", "object_id", objectID,
+			"segment_index", task.GetSegmentIdx(), "redundancy_index", task.GetEcIdx(), "error", err)
+		detail := fmt.Sprintf("failed to set replicate piece checksum, object_id: %d, segment_index: %v, redundancy_index: %v, error: %s",
+			objectID, task.GetSegmentIdx(), task.GetEcIdx(), err.Error())
+		return ErrGfSpDBWithDetail(detail)
+	}
+	return nil
+}
+
+func (e *ExecuteModular) putPiece(ctx context.Context, pieceKey string, pieceData []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, putPieceTimeout)
+	defer cancel()
+	if err := e.baseApp.PieceStore().PutPiece(ctx, pieceKey, pieceData); err != nil {
+		log.CtxErrorw(ctx, "failed to write a piece", "piece_key", pieceKey, "error", err)
+		return err
+	}
+	return nil
+}
+
+func copiedObjectOf(task coretask.RecoveryPieceTask) copiedObject {
+	return copiedObject{objectID: task.GetObjectInfo().Id.Uint64(), redundancyIdx: task.GetEcIdx()}
+}
+
 // checkRecoveredPiece compares a recovered piece with the integrity record of the object. A successor SP has a
 // record that matches the chain once all pieces of the object do. Without one there is nothing to compare, and
-// the pieces are checked together by setPieceMetadata.
+// the pieces are checked together by completeRecoveredObject.
 func (e *ExecuteModular) checkRecoveredPiece(ctx context.Context, task coretask.RecoveryPieceTask, pieceData []byte) error {
 	if task.BySuccessorSP() {
 		_, err := e.baseApp.GfSpDB().GetSealedIntegrity(task.GetObjectInfo(), task.GetEcIdx())
@@ -731,71 +779,70 @@ func (e *ExecuteModular) getBucketPrimarySPEndpoint(ctx context.Context, bucketN
 	return "", ErrPrimaryNotFound
 }
 
-func (e *ExecuteModular) setPieceMetadata(ctx context.Context, task coretask.RecoveryPieceTask, pieceData []byte) error {
+// completeRecoveredObject saves the integrity record of an object whose pieces are all recovered, if they match the chain.
+func (e *ExecuteModular) completeRecoveredObject(ctx context.Context, task coretask.RecoveryPieceTask) error {
 	objectID := task.GetObjectInfo().Id.Uint64()
-	segmentIdx := task.GetSegmentIdx()
 	redundancyIdx := task.GetEcIdx()
-	version := task.GetObjectInfo().Version
-	pieceChecksum := hash.GenerateChecksum(pieceData)
-
-	if err := e.baseApp.GfSpDB().SetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx, pieceChecksum, version); err != nil {
-		log.CtxErrorw(ctx, "failed to set replicate piece checksum", "object_id", objectID,
-			"segment_index", segmentIdx, "redundancy_index", redundancyIdx, "error", err)
-		detail := fmt.Sprintf("failed to set replicate piece checksum, object_id: %s, segment_index: %v, redundancy_index: %v, error: %s",
-			task.GetObjectInfo().Id.String(), segmentIdx, task.GetEcIdx(), err.Error())
-		return ErrGfSpDBWithDetail(detail)
-	}
+	version := task.GetObjectInfo().GetVersion()
 	segmentCount := e.baseApp.PieceOp().SegmentPieceCount(task.GetObjectInfo().GetPayloadSize(),
 		task.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 
-	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(task.GetObjectInfo().Id.Uint64(), task.GetEcIdx(), version, segmentCount)
+	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, version, segmentCount)
 	if err != nil {
-		log.CtxInfow(ctx, "failed to get recover piece checksum", "object_id", objectID,
-			"segment_index", segmentIdx, "error", err)
+		log.CtxErrorw(ctx, "failed to get recover piece checksum", "object_id", objectID, "error", err)
 		return err
 	}
-	if len(pieceChecksums) == int(segmentCount) {
-		integrityChecksum := hash.GenerateIntegrityHash(pieceChecksums)
-		// the assembled record must match the checksums sealed on chain before it
-		// becomes servable; otherwise drop the accumulated checksums so the failed
-		// object scheduler re-recovers every piece from scratch
-		chainInfo, queryErr := e.baseApp.Consensus().QueryObjectInfoByID(ctx, task.GetObjectInfo().Id.String())
-		if queryErr != nil {
-			log.CtxErrorw(ctx, "failed to query object info from chain when recovery", "object_id", objectID, "error", queryErr)
-			return queryErr
+	if len(pieceChecksums) != int(segmentCount) {
+		return nil
+	}
+	chainInfo, err := e.baseApp.Consensus().QueryObjectInfoByID(ctx, task.GetObjectInfo().Id.String())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query object info from chain when recovery", "object_id", objectID, "error", err)
+		return err
+	}
+	checksumIdx := int(redundancyIdx) + 1
+	if checksumIdx < 0 || checksumIdx >= len(chainInfo.GetChecksums()) {
+		log.CtxErrorw(ctx, "recovery redundancy index out of sealed checksum bounds", "object_id", objectID,
+			"redundancy_index", redundancyIdx, "checksum_count", len(chainInfo.GetChecksums()))
+		return ErrRecoveryChainChecksum
+	}
+
+	// wait for the pieces that are being written, and read their checksums
+	defer e.copiedObjects.Lock(copiedObjectOf(task))()
+	pieceChecksums, err = e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, version, segmentCount)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get recover piece checksum", "object_id", objectID, "error", err)
+		return err
+	}
+	if len(pieceChecksums) != int(segmentCount) {
+		return nil
+	}
+	// the assembled record must match the checksums sealed on chain before it
+	// becomes servable; otherwise drop the accumulated checksums so the failed
+	// object scheduler re-recovers every piece from scratch
+	integrityChecksum := hash.GenerateIntegrityHash(pieceChecksums)
+	if !bytes.Equal(integrityChecksum, chainInfo.GetChecksums()[checksumIdx]) {
+		log.CtxErrorw(ctx, "recovered data does not match the sealed object checksums", "object_id", objectID,
+			"redundancy_index", redundancyIdx, "expected", hex.EncodeToString(chainInfo.GetChecksums()[checksumIdx]),
+			"actual", hex.EncodeToString(integrityChecksum))
+		if delErr := e.baseApp.GfSpDB().DeleteAllReplicatePieceChecksum(objectID, redundancyIdx, segmentCount); delErr != nil {
+			log.CtxErrorw(ctx, "failed to delete replicate piece checksums after chain mismatch", "object_id", objectID, "error", delErr)
 		}
-		checksumIdx := int(redundancyIdx) + 1
-		if checksumIdx < 0 || checksumIdx >= len(chainInfo.GetChecksums()) {
-			log.CtxErrorw(ctx, "recovery redundancy index out of sealed checksum bounds", "object_id", objectID,
-				"redundancy_index", redundancyIdx, "checksum_count", len(chainInfo.GetChecksums()))
-			return ErrRecoveryChainChecksum
-		}
-		if !bytes.Equal(integrityChecksum, chainInfo.GetChecksums()[checksumIdx]) {
-			log.CtxErrorw(ctx, "recovered data does not match the sealed object checksums", "object_id", objectID,
-				"redundancy_index", redundancyIdx, "expected", hex.EncodeToString(chainInfo.GetChecksums()[checksumIdx]),
-				"actual", hex.EncodeToString(integrityChecksum))
-			if delErr := e.baseApp.GfSpDB().DeleteAllReplicatePieceChecksum(objectID, redundancyIdx, segmentCount); delErr != nil {
-				log.CtxErrorw(ctx, "failed to delete replicate piece checksums after chain mismatch", "object_id", objectID, "error", delErr)
-			}
-			return ErrRecoveryChainChecksum
-		}
-		integrityMeta := &spdb.IntegrityMeta{
-			ObjectID:          task.GetObjectInfo().Id.Uint64(),
-			RedundancyIndex:   task.GetEcIdx(),
-			IntegrityChecksum: integrityChecksum,
-			PieceChecksumList: pieceChecksums,
-			Version:           version,
-		}
-		if err = e.baseApp.GfSpDB().SetSealedIntegrity(integrityMeta); err != nil {
-			log.CtxErrorw(ctx, "failed to set object integrity", "object_id", objectID,
-				"segment_index", segmentIdx, "error", err)
-			return err
-		}
-		err = e.baseApp.GfSpDB().DeleteAllReplicatePieceChecksum(objectID, task.GetEcIdx(), segmentCount)
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to delete all recover piece checksum", "task", task, "error", err)
-			return err
-		}
+		return ErrRecoveryChainChecksum
+	}
+	if err = e.baseApp.GfSpDB().SetSealedIntegrity(&spdb.IntegrityMeta{
+		ObjectID:          objectID,
+		RedundancyIndex:   redundancyIdx,
+		IntegrityChecksum: integrityChecksum,
+		PieceChecksumList: pieceChecksums,
+		Version:           version,
+	}); err != nil {
+		log.CtxErrorw(ctx, "failed to set object integrity", "object_id", objectID, "error", err)
+		return err
+	}
+	if err = e.baseApp.GfSpDB().DeleteAllReplicatePieceChecksum(objectID, redundancyIdx, segmentCount); err != nil {
+		log.CtxErrorw(ctx, "failed to delete all recover piece checksum", "task", task, "error", err)
+		return err
 	}
 	return nil
 }
