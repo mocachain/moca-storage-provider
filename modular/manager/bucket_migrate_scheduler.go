@@ -774,8 +774,12 @@ func (s *BucketMigrateScheduler) settle(bucketID uint64, ended storetypes.Bucket
 		} else {
 			srcSP, err = s.getSPInfoByBucketID(bucketID)
 		}
+		var record *spdb.MigrateBucketProgressMeta
 		if err == nil {
-			err = s.PostMigrateBucket(postMsg, srcSP)
+			record, err = s.manager.baseApp.GfSpDB().QueryMigrateBucketProgress(bucketID)
+		}
+		if err == nil {
+			err = s.PostMigrateBucket(postMsg, srcSP, record.SubscribedBlockHeight)
 		}
 		if told = err == nil || errors.Is(err, gfspclient.ErrNoPermission); err != nil {
 			log.Errorw("failed to post migrate bucket", "msg", postMsg, "round", round, "error", err)
@@ -1076,8 +1080,12 @@ func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) erro
 		return err
 	}
 	for _, event := range events {
-		bucketID := event.BucketId.Uint64()
-		started, startErr := s.manager.baseApp.GfSpDB().StartBucketMigrationGC(bucketID)
+		bucketID := event.BucketID
+		started, startErr := s.manager.baseApp.GfSpDB().StartBucketMigrationGC(bucketID, event.Block)
+		if errors.Is(startErr, sqldb.ErrLaterMigration) {
+			log.CtxInfow(ctx, "no gc for a bucket that has come back and had a later migration", "bucket_id", bucketID, "block", event.Block)
+			continue
+		}
 		if startErr != nil {
 			return startErr
 		}
@@ -1093,7 +1101,7 @@ func (s *BucketMigrateScheduler) gcCompletedMigrations(ctx context.Context) erro
 		if !migrating {
 			return fmt.Errorf("the migration of bucket %d to this sp has not ended here yet", bucketID)
 		}
-		log.CtxInfow(ctx, "no gc for a bucket that migrates back", "complete_migration_bucket_event", event)
+		log.CtxInfow(ctx, "no gc for a bucket that migrates back", "bucket_id", bucketID, "block", event.Block)
 	}
 	if err = s.manager.baseApp.GfSpDB().UpdateBucketMigrateGCSubscribeProgress(lastBlock); err != nil {
 		return err
@@ -1147,8 +1155,8 @@ func (s *BucketMigrateScheduler) pickGlobalVirtualGroupForBucketMigrate(filter *
 	return gvg, nil
 }
 
-// PostMigrateBucket is used to pick a suitable gvg for replicating object.
-func (s *BucketMigrateScheduler) PostMigrateBucket(postMsg *gfsptask.GfSpBucketMigrationInfo, srcSPInfo *sptypes.StorageProvider) error {
+// PostMigrateBucket is used to notify the src sp how the migration that started in the block ended.
+func (s *BucketMigrateScheduler) PostMigrateBucket(postMsg *gfsptask.GfSpBucketMigrationInfo, srcSPInfo *sptypes.StorageProvider, startBlock uint64) error {
 	var (
 		signature []byte
 		err       error
@@ -1161,7 +1169,7 @@ func (s *BucketMigrateScheduler) PostMigrateBucket(postMsg *gfsptask.GfSpBucketM
 	}
 	postMsg.SetSignature(signature)
 
-	if _, err = s.manager.baseApp.GfSpClient().PostMigrateBucket(context.Background(), srcSPInfo.GetEndpoint(), postMsg); err != nil {
+	if _, err = s.manager.baseApp.GfSpClient().PostMigrateBucket(context.Background(), srcSPInfo.GetEndpoint(), startBlock, postMsg); err != nil {
 		log.Debugw("failed to query bucket quota from src sp", "src_sp", srcSPInfo, "error", err)
 		return err
 	}
@@ -1170,8 +1178,8 @@ func (s *BucketMigrateScheduler) PostMigrateBucket(postMsg *gfsptask.GfSpBucketM
 	return nil
 }
 
-// PreMigrateBucket is used to Dest SP notifies Src SP and pre-deducts quota.
-func (s *BucketMigrateScheduler) PreMigrateBucket(bucketID uint64, srcSPInfo *sptypes.StorageProvider) error {
+// PreMigrateBucket is used to Dest SP notifies Src SP and pre-deducts quota for the migration that started in the block.
+func (s *BucketMigrateScheduler) PreMigrateBucket(bucketID uint64, srcSPInfo *sptypes.StorageProvider, startBlock uint64) error {
 	var (
 		signature []byte
 		err       error
@@ -1187,7 +1195,7 @@ func (s *BucketMigrateScheduler) PreMigrateBucket(bucketID uint64, srcSPInfo *sp
 	preMsg.SetSignature(signature)
 
 	// query src sp, bucket migrate quota
-	if _, err = s.manager.baseApp.GfSpClient().PreMigrateBucket(context.Background(), srcSPInfo.GetEndpoint(), preMsg); err != nil {
+	if _, err = s.manager.baseApp.GfSpClient().PreMigrateBucket(context.Background(), srcSPInfo.GetEndpoint(), startBlock, preMsg); err != nil {
 		log.Debugw("failed to query bucket quota from src sp", "src_sp", srcSPInfo, "error", err)
 		return err
 	}
@@ -1412,7 +1420,7 @@ func (s *BucketMigrateScheduler) produceBucketMigrateExecutePlan(event *storaget
 
 	// lock quota
 	if !started {
-		if err = plan.manager.bucketMigrateScheduler.PreMigrateBucket(bucketID, plan.srcSP); err != nil {
+		if err = plan.manager.bucketMigrateScheduler.PreMigrateBucket(bucketID, plan.srcSP, block); err != nil {
 			log.Errorw("failed to pre migrate bucket(lock src sp quota)", "bucket_id", bucketID, "error", err)
 			return nil, err
 		}

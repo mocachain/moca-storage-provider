@@ -209,6 +209,13 @@ type RecoverFailedObject struct {
 	RetryTime       int
 }
 
+// BucketMigration names one migration of a bucket away from this sp.
+type BucketMigration struct {
+	BucketID   uint64
+	DstSPID    uint32 // the sp that the bucket migrates to
+	StartBlock uint64 // the block in which the migration started, 0 if it is not known
+}
+
 // MigrateBucketProgressMeta is used to record migrate bucket progress meta.
 type MigrateBucketProgressMeta struct {
 	BucketID              uint64 // as primary key

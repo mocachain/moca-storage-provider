@@ -20,6 +20,7 @@ import (
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
 )
 
 // TestManageModular_NotifyPostMigrateBucketAndRecoupQuota holds what the source sp does when it is told that a
@@ -49,16 +50,18 @@ func TestManageModular_NotifyPostMigrateBucketAndRecoupQuota(t *testing.T) {
 			m.baseApp.SetGfSpClient(client)
 			client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), uint64(1)).Return(
 				&gfsptask.GfSpBucketQuotaInfo{Month: "2024-01"}, nil).Times(1)
+			migration := spdb.BucketMigration{BucketID: 1, DstSPID: 8, StartBlock: 500}
 			if tt.wantRecoup {
-				db.EXPECT().RecoupBucketMigrationQuota(uint64(1), "2024-01").Return(uint64(40), tt.recoupErr).Times(1)
+				db.EXPECT().RecoupBucketMigrationQuota(migration).Return(uint64(40), tt.recoupErr).Times(1)
 			}
 
-			tt.notice.BucketId = 1
-			quota, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), &tt.notice)
+			quota, err := m.NotifyPostMigrateBucketAndRecoupQuota(context.Background(), migration, &tt.notice)
 			assert.ErrorIs(t, err, tt.recoupErr)
 			assert.Equal(t, "2024-01", quota.GetMonth())
 		})
 	}
+	_, err := setup(t).NotifyPostMigrateBucketAndRecoupQuota(context.Background(), spdb.BucketMigration{BucketID: 1, StartBlock: 500}, &gfsptask.GfSpBucketMigrationInfo{})
+	assert.ErrorContains(t, err, "names no migration")
 }
 
 // The destination SP stores the quota of the bucket that it asked for, in a month that is not later than the
@@ -131,40 +134,60 @@ func TestBucketMigrateExecutePlan_SyncBucketQuotaFromSrcSP(t *testing.T) {
 	}
 }
 
-// The source sp deducts the quota for a bucket migration once, also when it gets the notice again while it handles the
-// first one.
-func TestManageModular_NotifyPreMigrateBucketTwiceAtOnce(t *testing.T) {
+// preMigrateManager is a manager of a source sp with bucket 7 of 40 bytes, whose chain answers the charged quota 500 or
+// chainErr.
+func preMigrateManager(t *testing.T, traffic *spdb.BucketTraffic, chainErr error) (*ManageModular, *spdb.MockSPDB) {
+	m, db, chain := preMigrateManagerOfSP(t, traffic, chainErr)
+	chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(9)).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{PrimarySpId: 3}, nil).AnyTimes()
+	return m, db
+}
+
+// preMigrateManagerOfSP returns the manager of sp 3. The bucket is in family 9, whose primary sp the test sets.
+func preMigrateManagerOfSP(t *testing.T, traffic *spdb.BucketTraffic, chainErr error) (*ManageModular, *spdb.MockSPDB, *consensus.MockConsensus) {
 	m := setup(t)
+	m.spID = 3
 	ctrl := gomock.NewController(t)
 	db := spdb.NewMockSPDB(ctrl)
 	m.baseApp.SetGfSpDB(db)
+	m.spMonthlyFreeQuota = 30
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
 	m.baseApp.SetGfSpClient(client)
+	chain := consensus.NewMockConsensus(ctrl)
+	m.baseApp.SetConsensus(chain)
 
-	deducted := int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)
-	var state atomic.Int64
-	db.EXPECT().QueryMigrateBucketState(uint64(7)).DoAndReturn(func(uint64) (int, error) { return int(state.Load()), nil }).Times(2)
+	db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(0, nil).AnyTimes()
 	client.EXPECT().GetBucketSize(gomock.Any(), uint64(7)).DoAndReturn(func(context.Context, uint64, ...grpc.DialOption) (string, error) {
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 		return "40", nil
 	}).AnyTimes()
 	client.EXPECT().GetLatestBucketReadQuota(gomock.Any(), uint64(7)).Return(&gfsptask.GfSpBucketQuotaInfo{Month: "2026-12"}, nil).AnyTimes()
-	db.EXPECT().GetBucketTraffic(uint64(7), gomock.Any()).Return(&spdb.BucketTraffic{}, nil).AnyTimes()
-	var deductions atomic.Int64
-	client.EXPECT().DeductQuotaForBucketMigrate(gomock.Any(), uint64(7), uint64(40), "2026-12").DoAndReturn(
-		func(context.Context, uint64, uint64, string, ...grpc.DialOption) error {
-			deductions.Add(1)
-			return nil
-		}).AnyTimes()
-	db.EXPECT().UpdateBucketMigrationPreDeductedQuota(uint64(7), uint64(40), deducted).DoAndReturn(func(uint64, uint64, int) error {
-		state.Store(int64(deducted))
-		return nil
-	}).AnyTimes()
+	db.EXPECT().GetBucketTraffic(uint64(7), gomock.Any()).Return(traffic, nil).AnyTimes()
+	chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(&storagetypes.BucketInfo{ChargedReadQuota: 500, GlobalVirtualGroupFamilyId: 9}, chainErr).AnyTimes()
+	chain.EXPECT().QuerySPFreeQuota(gomock.Any(), gomock.Any()).Return(uint64(100), nil).AnyTimes()
+	return m, db, chain
+}
+
+// The source sp deducts the quota for a bucket migration once, also when it gets the notice again while it handles the
+// first one.
+func TestManageModular_NotifyPreMigrateBucketTwiceAtOnce(t *testing.T) {
+	m, db := preMigrateManager(t, &spdb.BucketTraffic{}, nil)
+	migration := spdb.BucketMigration{BucketID: 7, DstSPID: 8, StartBlock: 500}
+	var inside, notices atomic.Int64
+	db.EXPECT().PreDeductBucketMigrationQuota(migration, gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ spdb.BucketMigration, record *spdb.ReadRecord, quota *spdb.BucketQuota) (bool, error) {
+			assert.Equal(t, int64(1), inside.Add(1), "one notice at a time")
+			defer inside.Add(-1)
+			time.Sleep(20 * time.Millisecond)
+			require.Equal(t, uint64(7), record.BucketID)
+			require.Equal(t, uint64(40), record.ReadSize)
+			require.Equal(t, &spdb.BucketQuota{ChargedQuotaSize: 500, MonthlyFreeQuotaSize: 30}, quota)
+			return notices.Add(1) == 1, nil
+		}).Times(2)
 
 	answers := make(chan error, 2)
 	for range 2 {
 		go func() {
-			_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), 7)
+			_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), migration)
 			answers <- err
 		}()
 	}
@@ -174,7 +197,57 @@ func TestManageModular_NotifyPreMigrateBucketTwiceAtOnce(t *testing.T) {
 	}
 	require.NoError(t, done)
 	require.ErrorContains(t, refused, "already notified")
-	require.Equal(t, int64(1), deductions.Load())
+}
+
+// A notice is refused, without a pre-deduction, when it names no migration or when the charged quota is not known.
+func TestManageModular_NotifyPreMigrateBucketRefused(t *testing.T) {
+	for name, tt := range map[string]struct {
+		migration spdb.BucketMigration
+		chainErr  error
+		wantErr   string
+	}{
+		"no destination sp":         {migration: spdb.BucketMigration{BucketID: 7, StartBlock: 500}, wantErr: "names no migration"},
+		"no start block":            {migration: spdb.BucketMigration{BucketID: 7, DstSPID: 8}, wantErr: "names no migration"},
+		"the chain gives no bucket": {migration: spdb.BucketMigration{BucketID: 7, DstSPID: 8, StartBlock: 500}, chainErr: mockErr, wantErr: mockErr.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _ := preMigrateManager(t, &spdb.BucketTraffic{}, tt.chainErr)
+			_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), tt.migration)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// Only the primary sp of the bucket takes the notice.
+func TestManageModular_NotifyPreMigrateBucketOfAnotherPrimary(t *testing.T) {
+	for name, tt := range map[string]struct {
+		family  *virtualgrouptypes.GlobalVirtualGroupFamily
+		err     error
+		wantErr string
+	}{
+		"the bucket is at another sp":   {family: &virtualgrouptypes.GlobalVirtualGroupFamily{PrimarySpId: 4}, wantErr: "bucket 7 is at sp 4, not at this sp"},
+		"the chain gives no primary sp": {err: mockErr, wantErr: mockErr.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, chain := preMigrateManagerOfSP(t, nil, nil)
+			chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(9)).Return(tt.family, tt.err)
+			_, err := m.NotifyPreMigrateBucketAndDeductQuota(t.Context(), spdb.BucketMigration{BucketID: 7, DstSPID: 8, StartBlock: 500})
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// The first notice of a month makes the traffic row of the bucket before the quota is deducted from it.
+func TestManageModular_NotifyPreMigrateBucketWithoutTraffic(t *testing.T) {
+	m, db := preMigrateManager(t, nil, nil)
+	migration := spdb.BucketMigration{BucketID: 7, DstSPID: 8, StartBlock: 500}
+	quota := &spdb.BucketQuota{ChargedQuotaSize: 500, FreeQuotaSize: 100, MonthlyFreeQuotaSize: 30}
+	gomock.InOrder(
+		db.EXPECT().InitBucketTraffic(gomock.Any(), quota).Return(nil),
+		db.EXPECT().PreDeductBucketMigrationQuota(migration, gomock.Any(), quota).Return(false, mockErr),
+	)
+	_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), migration)
+	require.ErrorIs(t, err, mockErr)
 }
 
 // While a migration to this sp has not ended here, a notice that the bucket migrates on is refused and changes nothing.
@@ -185,7 +258,7 @@ func TestManageModular_NotifyPreMigrateBucketDuringItsOwnMigration(t *testing.T)
 		db := spdb.NewMockSPDB(gomock.NewController(t))
 		db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(state, nil)
 		m.baseApp.SetGfSpDB(db)
-		_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), 7)
+		_, err := m.NotifyPreMigrateBucketAndDeductQuota(context.Background(), spdb.BucketMigration{BucketID: 7, DstSPID: 8, StartBlock: 500})
 		require.ErrorContains(t, err, "has not ended here yet", "state %d", state)
 		require.NotContains(t, err.Error(), "already notified")
 	}

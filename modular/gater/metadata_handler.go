@@ -2850,7 +2850,7 @@ func (g *GateModular) verifyMigrateGVGPermissionHandler(w http.ResponseWriter, r
 		gvgID           uint32
 		respBytes       []byte
 		queryParams     url.Values
-		effect          *permission_types.Effect
+		permission      *types.GfSpVerifyMigrateGVGPermissionResponse
 		reqCtx          *RequestContext
 	)
 	startTime := time.Now()
@@ -2895,13 +2895,13 @@ func (g *GateModular) verifyMigrateGVGPermissionHandler(w http.ResponseWriter, r
 		return
 	}
 
-	effect, err = g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketID, gvgID, spID, false)
+	permission, err = g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketID, gvgID, spID, false)
 	if err != nil {
 		log.Errorf("failed to verify the destination sp id of bucket migration & swap out", "error", err)
 		return
 	}
 
-	grpcResponse := &types.GfSpVerifyMigrateGVGPermissionResponse{Effect: *effect}
+	grpcResponse := &types.GfSpVerifyMigrateGVGPermissionResponse{Effect: permission.GetEffect()}
 
 	respBytes, err = xml.Marshal(grpcResponse)
 	if err != nil {

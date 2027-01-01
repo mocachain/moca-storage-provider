@@ -45,17 +45,18 @@ func (m *MockSPDB) EXPECT() *MockSPDBMockRecorder {
 }
 
 // AddBucketMigrationServedBytes mocks base method.
-func (m *MockSPDB) AddBucketMigrationServedBytes(bucketID, servedBytes uint64, state int) error {
+func (m *MockSPDB) AddBucketMigrationServedBytes(migration BucketMigration, servedBytes uint64) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddBucketMigrationServedBytes", bucketID, servedBytes, state)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "AddBucketMigrationServedBytes", migration, servedBytes)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // AddBucketMigrationServedBytes indicates an expected call of AddBucketMigrationServedBytes.
-func (mr *MockSPDBMockRecorder) AddBucketMigrationServedBytes(bucketID, servedBytes, state any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) AddBucketMigrationServedBytes(migration, servedBytes any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddBucketMigrationServedBytes", reflect.TypeOf((*MockSPDB)(nil).AddBucketMigrationServedBytes), bucketID, servedBytes, state)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddBucketMigrationServedBytes", reflect.TypeOf((*MockSPDB)(nil).AddBucketMigrationServedBytes), migration, servedBytes)
 }
 
 // AppendPendingPieceChecksum mocks base method.
@@ -1251,6 +1252,21 @@ func (mr *MockSPDBMockRecorder) ListShadowIntegrityMeta(afterObjectID, afterRedu
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListShadowIntegrityMeta", reflect.TypeOf((*MockSPDB)(nil).ListShadowIntegrityMeta), afterObjectID, afterRedundancyIndex)
 }
 
+// PreDeductBucketMigrationQuota mocks base method.
+func (m *MockSPDB) PreDeductBucketMigrationQuota(migration BucketMigration, record *ReadRecord, quota *BucketQuota) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PreDeductBucketMigrationQuota", migration, record, quota)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// PreDeductBucketMigrationQuota indicates an expected call of PreDeductBucketMigrationQuota.
+func (mr *MockSPDBMockRecorder) PreDeductBucketMigrationQuota(migration, record, quota any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreDeductBucketMigrationQuota", reflect.TypeOf((*MockSPDB)(nil).PreDeductBucketMigrationQuota), migration, record, quota)
+}
+
 // PromoteShadowObjectIntegrity mocks base method.
 func (m *MockSPDB) PromoteShadowObjectIntegrity(objectID uint64, redundancyIndex int32, version int64) error {
 	m.ctrl.T.Helper()
@@ -1371,18 +1387,18 @@ func (mr *MockSPDBMockRecorder) QuerySwapOutSubscribeProgress() *gomock.Call {
 }
 
 // RecoupBucketMigrationQuota mocks base method.
-func (m *MockSPDB) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error) {
+func (m *MockSPDB) RecoupBucketMigrationQuota(migration BucketMigration) (uint64, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RecoupBucketMigrationQuota", bucketID, yearMonth)
+	ret := m.ctrl.Call(m, "RecoupBucketMigrationQuota", migration)
 	ret0, _ := ret[0].(uint64)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RecoupBucketMigrationQuota indicates an expected call of RecoupBucketMigrationQuota.
-func (mr *MockSPDBMockRecorder) RecoupBucketMigrationQuota(bucketID, yearMonth any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) RecoupBucketMigrationQuota(migration any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockSPDB)(nil).RecoupBucketMigrationQuota), bucketID, yearMonth)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockSPDB)(nil).RecoupBucketMigrationQuota), migration)
 }
 
 // SetGCObjectBlockHeight mocks base method.
@@ -1512,18 +1528,18 @@ func (mr *MockSPDBMockRecorder) StartBucketMigration(bucketID, block, migrateSta
 }
 
 // StartBucketMigrationGC mocks base method.
-func (m *MockSPDB) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+func (m *MockSPDB) StartBucketMigrationGC(bucketID, completedBlock uint64) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID)
+	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID, completedBlock)
 	ret0, _ := ret[0].(bool)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // StartBucketMigrationGC indicates an expected call of StartBucketMigrationGC.
-func (mr *MockSPDBMockRecorder) StartBucketMigrationGC(bucketID any) *gomock.Call {
+func (mr *MockSPDBMockRecorder) StartBucketMigrationGC(bucketID, completedBlock any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockSPDB)(nil).StartBucketMigrationGC), bucketID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockSPDB)(nil).StartBucketMigrationGC), bucketID, completedBlock)
 }
 
 // UpdateAllSp mocks base method.
@@ -1608,20 +1624,6 @@ func (m *MockSPDB) UpdateBucketMigrationMigratingProgress(bucketID uint64, gvgUn
 func (mr *MockSPDBMockRecorder) UpdateBucketMigrationMigratingProgress(bucketID, gvgUnits, gvgUnitsFinished any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBucketMigrationMigratingProgress", reflect.TypeOf((*MockSPDB)(nil).UpdateBucketMigrationMigratingProgress), bucketID, gvgUnits, gvgUnitsFinished)
-}
-
-// UpdateBucketMigrationPreDeductedQuota mocks base method.
-func (m *MockSPDB) UpdateBucketMigrationPreDeductedQuota(bucketID, deductedQuota uint64, state int) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateBucketMigrationPreDeductedQuota", bucketID, deductedQuota, state)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateBucketMigrationPreDeductedQuota indicates an expected call of UpdateBucketMigrationPreDeductedQuota.
-func (mr *MockSPDBMockRecorder) UpdateBucketMigrationPreDeductedQuota(bucketID, deductedQuota, state any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBucketMigrationPreDeductedQuota", reflect.TypeOf((*MockSPDB)(nil).UpdateBucketMigrationPreDeductedQuota), bucketID, deductedQuota, state)
 }
 
 // UpdateBucketMigrationProgress mocks base method.
@@ -3178,17 +3180,18 @@ func (m *MockMigrateDB) EXPECT() *MockMigrateDBMockRecorder {
 }
 
 // AddBucketMigrationServedBytes mocks base method.
-func (m *MockMigrateDB) AddBucketMigrationServedBytes(bucketID, servedBytes uint64, state int) error {
+func (m *MockMigrateDB) AddBucketMigrationServedBytes(migration BucketMigration, servedBytes uint64) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddBucketMigrationServedBytes", bucketID, servedBytes, state)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "AddBucketMigrationServedBytes", migration, servedBytes)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // AddBucketMigrationServedBytes indicates an expected call of AddBucketMigrationServedBytes.
-func (mr *MockMigrateDBMockRecorder) AddBucketMigrationServedBytes(bucketID, servedBytes, state any) *gomock.Call {
+func (mr *MockMigrateDBMockRecorder) AddBucketMigrationServedBytes(migration, servedBytes any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddBucketMigrationServedBytes", reflect.TypeOf((*MockMigrateDB)(nil).AddBucketMigrationServedBytes), bucketID, servedBytes, state)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddBucketMigrationServedBytes", reflect.TypeOf((*MockMigrateDB)(nil).AddBucketMigrationServedBytes), migration, servedBytes)
 }
 
 // DeleteMigrateBucket mocks base method.
@@ -3306,6 +3309,21 @@ func (mr *MockMigrateDBMockRecorder) ListMigrateGVGUnitsByBucketID(bucketID any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMigrateGVGUnitsByBucketID", reflect.TypeOf((*MockMigrateDB)(nil).ListMigrateGVGUnitsByBucketID), bucketID)
 }
 
+// PreDeductBucketMigrationQuota mocks base method.
+func (m *MockMigrateDB) PreDeductBucketMigrationQuota(migration BucketMigration, record *ReadRecord, quota *BucketQuota) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PreDeductBucketMigrationQuota", migration, record, quota)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// PreDeductBucketMigrationQuota indicates an expected call of PreDeductBucketMigrationQuota.
+func (mr *MockMigrateDBMockRecorder) PreDeductBucketMigrationQuota(migration, record, quota any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreDeductBucketMigrationQuota", reflect.TypeOf((*MockMigrateDB)(nil).PreDeductBucketMigrationQuota), migration, record, quota)
+}
+
 // QueryBucketMigrateGCSubscribeProgress mocks base method.
 func (m *MockMigrateDB) QueryBucketMigrateGCSubscribeProgress() (uint64, error) {
 	m.ctrl.T.Helper()
@@ -3412,18 +3430,18 @@ func (mr *MockMigrateDBMockRecorder) QuerySwapOutSubscribeProgress() *gomock.Cal
 }
 
 // RecoupBucketMigrationQuota mocks base method.
-func (m *MockMigrateDB) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error) {
+func (m *MockMigrateDB) RecoupBucketMigrationQuota(migration BucketMigration) (uint64, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RecoupBucketMigrationQuota", bucketID, yearMonth)
+	ret := m.ctrl.Call(m, "RecoupBucketMigrationQuota", migration)
 	ret0, _ := ret[0].(uint64)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RecoupBucketMigrationQuota indicates an expected call of RecoupBucketMigrationQuota.
-func (mr *MockMigrateDBMockRecorder) RecoupBucketMigrationQuota(bucketID, yearMonth any) *gomock.Call {
+func (mr *MockMigrateDBMockRecorder) RecoupBucketMigrationQuota(migration any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockMigrateDB)(nil).RecoupBucketMigrationQuota), bucketID, yearMonth)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoupBucketMigrationQuota", reflect.TypeOf((*MockMigrateDB)(nil).RecoupBucketMigrationQuota), migration)
 }
 
 // StartBucketMigration mocks base method.
@@ -3441,18 +3459,18 @@ func (mr *MockMigrateDBMockRecorder) StartBucketMigration(bucketID, block, migra
 }
 
 // StartBucketMigrationGC mocks base method.
-func (m *MockMigrateDB) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+func (m *MockMigrateDB) StartBucketMigrationGC(bucketID, completedBlock uint64) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID)
+	ret := m.ctrl.Call(m, "StartBucketMigrationGC", bucketID, completedBlock)
 	ret0, _ := ret[0].(bool)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // StartBucketMigrationGC indicates an expected call of StartBucketMigrationGC.
-func (mr *MockMigrateDBMockRecorder) StartBucketMigrationGC(bucketID any) *gomock.Call {
+func (mr *MockMigrateDBMockRecorder) StartBucketMigrationGC(bucketID, completedBlock any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockMigrateDB)(nil).StartBucketMigrationGC), bucketID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartBucketMigrationGC", reflect.TypeOf((*MockMigrateDB)(nil).StartBucketMigrationGC), bucketID, completedBlock)
 }
 
 // UpdateBucketMigrateGCSubscribeProgress mocks base method.
@@ -3509,20 +3527,6 @@ func (m *MockMigrateDB) UpdateBucketMigrationMigratingProgress(bucketID uint64, 
 func (mr *MockMigrateDBMockRecorder) UpdateBucketMigrationMigratingProgress(bucketID, gvgUnits, gvgUnitsFinished any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBucketMigrationMigratingProgress", reflect.TypeOf((*MockMigrateDB)(nil).UpdateBucketMigrationMigratingProgress), bucketID, gvgUnits, gvgUnitsFinished)
-}
-
-// UpdateBucketMigrationPreDeductedQuota mocks base method.
-func (m *MockMigrateDB) UpdateBucketMigrationPreDeductedQuota(bucketID, deductedQuota uint64, state int) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateBucketMigrationPreDeductedQuota", bucketID, deductedQuota, state)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateBucketMigrationPreDeductedQuota indicates an expected call of UpdateBucketMigrationPreDeductedQuota.
-func (mr *MockMigrateDBMockRecorder) UpdateBucketMigrationPreDeductedQuota(bucketID, deductedQuota, state any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBucketMigrationPreDeductedQuota", reflect.TypeOf((*MockMigrateDB)(nil).UpdateBucketMigrationPreDeductedQuota), bucketID, deductedQuota, state)
 }
 
 // UpdateBucketMigrationProgress mocks base method.

@@ -343,8 +343,10 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 	}
 
 	res = make([]*storage_types.EventCompleteMigrationBucket, 0)
+	blocks := make([]uint64, 0, len(completeEvents))
 
 	for _, e := range completeEvents {
+		blocks = append(blocks, uint64(e.CreateAt))
 		spCompleteEvent = &storage_types.EventCompleteMigrationBucket{
 			Operator:                   e.Operator.String(),
 			BucketName:                 e.BucketName,
@@ -354,7 +356,7 @@ func (r *MetadataModular) GfSpListCompleteMigrationBucketEvents(ctx context.Cont
 		res = append(res, spCompleteEvent)
 	}
 
-	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res, LastBlockId: lastBlock}
+	resp = &types.GfSpListCompleteMigrationBucketEventsResponse{CompleteEvents: res, LastBlockId: lastBlock, CompleteBlocks: blocks}
 	log.CtxInfow(ctx, "succeed to list complete migrate bucket events", "request", req, "response", resp)
 	return resp, nil
 }

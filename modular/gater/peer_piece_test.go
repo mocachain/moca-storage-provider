@@ -25,8 +25,9 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/modular/downloader"
 	"github.com/mocachain/moca-storage-provider/modular/executor"
-	servicetypes "github.com/mocachain/moca-storage-provider/store/types"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/sdk/keys"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
@@ -68,10 +69,17 @@ type peerChain struct {
 	indexErr error
 	// signer is the sp whose operator signs the requests that a handler gets
 	signer uint32
-	// served holds the bytes that are counted as served per bucket, countErr is the answer of the count if it is set
-	served   map[uint64]uint64
+	// served holds the bytes that are counted as served per migration, countErr is the answer of the count if it is set
+	served   map[spdb.BucketMigration]uint64
 	countErr error
+	// noQuota means that no quota is pre-deducted for the migration
+	noQuota bool
+	// empty means that the piece store answers with an empty piece
+	empty bool
 }
+
+// peerMigrationBlock is the block in which every bucket migration started.
+const peerMigrationBlock = uint64(500)
 
 // peerMove is a bucket that migrates to an sp or, with bucket id 0, a gvg that sp 1 swaps out to an sp, alone or with
 // its family.
@@ -91,7 +99,7 @@ func newPeerChain(gvg *virtualgrouptypes.GlobalVirtualGroup) *peerChain {
 		bucket:  &storagetypes.BucketInfo{Id: sdkmath.NewUint(peerBucketID), BucketName: mockBucketName},
 		gvg:     gvg,
 		swapIns: map[[2]uint32]*virtualgrouptypes.SwapInInfo{},
-		served:  map[uint64]uint64{},
+		served:  map[spdb.BucketMigration]uint64{},
 	}
 }
 
@@ -140,20 +148,23 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 	reads := &[]peerRead{}
 	clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
 	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, bucketID uint64, gvgID, spID uint32, primarySlot bool, _ ...grpc.DialOption) (*permissiontypes.Effect, error) {
+		func(_ context.Context, bucketID uint64, gvgID, spID uint32, primarySlot bool, _ ...grpc.DialOption) (*metadatatypes.GfSpVerifyMigrateGVGPermissionResponse, error) {
 			if chain.indexErr != nil {
 				return nil, chain.indexErr
 			}
-			effect := permissiontypes.EFFECT_DENY
+			permission := &metadatatypes.GfSpVerifyMigrateGVGPermissionResponse{Effect: permissiontypes.EFFECT_DENY}
 			if bucketID != 0 {
 				gvgID = 0
 			}
 			if slices.ContainsFunc(chain.moves, func(m peerMove) bool {
 				return m.bucketID == bucketID && m.gvgID == gvgID && m.toSP == spID && (bucketID != 0 || m.family || !primarySlot)
 			}) {
-				effect = permissiontypes.EFFECT_ALLOW
+				permission.Effect = permissiontypes.EFFECT_ALLOW
+				if bucketID != 0 {
+					permission.StartBlock = peerMigrationBlock
+				}
 			}
-			return &effect, nil
+			return permission, nil
 		}).AnyTimes()
 	clientMock.EXPECT().GetPiece(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, task coretask.DownloadPieceTask, _ ...grpc.DialOption) ([]byte, error) {
@@ -161,19 +172,21 @@ func setupPeer(t *testing.T, chain *peerChain) (*GateModular, *[]peerRead) {
 				key: task.GetPieceKey(), offset: task.GetPieceOffset(), length: task.GetPieceLength(),
 				version: task.GetObjectInfo().GetVersion(), priority: task.GetPriority(),
 			})
+			if chain.empty {
+				return []byte{}, nil
+			}
 			return peerSegment, nil
 		}).AnyTimes()
 	g.baseApp.SetGfSpClient(clientMock)
 
 	dbMock := spdb.NewMockSPDB(ctrl)
-	dbMock.EXPECT().AddBucketMigrationServedBytes(gomock.Any(), gomock.Any(),
-		int(servicetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)).DoAndReturn(
-		func(bucketID, servedBytes uint64, _ int) error {
-			if chain.countErr != nil {
-				return chain.countErr
+	dbMock.EXPECT().AddBucketMigrationServedBytes(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(migration spdb.BucketMigration, servedBytes uint64) (bool, error) {
+			if chain.countErr != nil || chain.noQuota {
+				return false, chain.countErr
 			}
-			chain.served[bucketID] += servedBytes
-			return nil
+			chain.served[migration] += servedBytes
+			return true, nil
 		}).AnyTimes()
 	g.baseApp.SetGfSpDB(dbMock)
 	return g, reads
@@ -434,11 +447,11 @@ func TestPeerPiece(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			wantServed := map[uint64]uint64{}
+			wantServed := map[spdb.BucketMigration]uint64{}
 			if tt.migrate && tt.bucketID != 0 {
-				wantServed[tt.bucketID] = uint64(len(data))
+				wantServed[spdb.BucketMigration{BucketID: tt.bucketID, DstSPID: tt.caller, StartBlock: peerMigrationBlock}] = uint64(len(data))
 			}
-			assert.Equal(t, wantServed, chain.served, "only the piece of a migrating bucket is counted, for its bucket")
+			assert.Equal(t, wantServed, chain.served, "only the piece of a migrating bucket is counted, for its migration")
 			tt.want.version, tt.want.priority = 2, recoveryReadPriority
 			if tt.migrate {
 				tt.want.priority = migrationReadPriority
@@ -455,18 +468,51 @@ func TestPeerPiece(t *testing.T) {
 	}
 }
 
-// A piece of a migrating bucket that cannot be counted as served is not given out.
+// A piece of a migrating bucket is not given out if it cannot be counted as served, or if no quota is pre-deducted for
+// the migration.
 func TestPeerPiece_ServedBytesNotCounted(t *testing.T) {
-	chain := newPeerChain(peerGVGPrimary)
-	migratingToSP8(chain)
-	chain.countErr = errors.New("the database does not answer")
-	g, _ := setupPeer(t, chain)
+	down := errors.New("the database does not answer")
+	for name, tt := range map[string]struct {
+		chain   func(c *peerChain)
+		wantErr error
+	}{
+		"the count fails":          {chain: func(c *peerChain) { c.countErr = down }, wantErr: down},
+		"no quota is pre-deducted": {chain: func(c *peerChain) { c.noQuota = true }, wantErr: ErrNoPermission},
+	} {
+		t.Run(name, func(t *testing.T) {
+			chain := newPeerChain(peerGVGPrimary)
+			migratingToSP8(chain)
+			tt.chain(chain)
+			g, _ := setupPeer(t, chain)
 
-	data, err := g.peerMigrationPiece(context.Background(), 8,
-		&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},
-		&gfsptask.GfSpMigratePieceTask{ObjectInfo: chain.object, RedundancyIdx: -1})
-	require.ErrorIs(t, err, chain.countErr)
-	assert.Nil(t, data)
+			data, err := g.peerMigrationPiece(context.Background(), 8,
+				&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},
+				&gfsptask.GfSpMigratePieceTask{ObjectInfo: chain.object, RedundancyIdx: -1})
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Nil(t, data)
+		})
+	}
+}
+
+// An empty piece is an error of the piece store, for a bucket migration and for a swap out.
+func TestPeerPiece_EmptyPiece(t *testing.T) {
+	for name, bucketID := range map[string]uint64{"bucket migration": peerBucketID, "swap out": 0} {
+		t.Run(name, func(t *testing.T) {
+			chain := newPeerChain(peerGVGPrimary)
+			chain.empty = true
+			migratingToSP8(chain)
+			chain.moves = append(chain.moves, peerMove{gvgID: peerGVGPrimary.GetId(), toSP: 8, family: true})
+			g, reads := setupPeer(t, chain)
+
+			data, err := g.peerMigrationPiece(context.Background(), 8,
+				&gfsptask.GfSpMigrateGVGTask{BucketId: bucketID, SrcGvg: peerGVGPrimary},
+				&gfsptask.GfSpMigratePieceTask{ObjectInfo: chain.object, RedundancyIdx: -1})
+			require.Equal(t, downloader.ErrPieceStoreWithDetail("the stored piece is empty, object_id: 7"), err)
+			assert.Nil(t, data)
+			assert.Len(t, *reads, 1)
+			assert.Empty(t, chain.served)
+		})
+	}
 }
 
 // signPeerTask signs the task of a request with the operator key of an sp and returns the header value for it.
@@ -657,7 +703,9 @@ func TestPeerPiece_Queries(t *testing.T) {
 	onChain := newPeerChain(peerGVGPrimary)
 	migratingToSP8(onChain)
 	object := onChain.object
-	effect := permissiontypes.EFFECT_ALLOW
+	permission := &metadatatypes.GfSpVerifyMigrateGVGPermissionResponse{
+		Effect: permissiontypes.EFFECT_ALLOW, StartBlock: peerMigrationBlock,
+	}
 	load := func(m *consensus.MockConsensus) {
 		m.EXPECT().QueryObjectInfoAndGVG(gomock.Any(), gomock.Any(), gomock.Any()).Return(object, onChain.gvg, nil).Times(1)
 		m.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(onChain.bucket, nil).Times(1)
@@ -671,9 +719,10 @@ func TestPeerPiece_Queries(t *testing.T) {
 	}{
 		{name: "migration", fn: func(g *GateModular, chain *consensus.MockConsensus, client *gfspclient.MockGfSpClientAPI) ([]byte, error) {
 			load(chain)
-			client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), peerBucketID, uint32(10), uint32(8), true).Return(&effect, nil).Times(1)
+			client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), peerBucketID, uint32(10), uint32(8), true).Return(permission, nil).Times(1)
 			db := spdb.NewMockSPDB(gomock.NewController(t))
-			db.EXPECT().AddBucketMigrationServedBytes(peerBucketID, uint64(len(peerSegment)), gomock.Any()).Return(nil).Times(1)
+			db.EXPECT().AddBucketMigrationServedBytes(spdb.BucketMigration{BucketID: peerBucketID, DstSPID: 8, StartBlock: peerMigrationBlock},
+				uint64(len(peerSegment))).Return(true, nil).Times(1)
 			g.baseApp.SetGfSpDB(db)
 			return g.peerMigrationPiece(context.Background(), 8,
 				&gfsptask.GfSpMigrateGVGTask{BucketId: peerBucketID, SrcGvg: peerGVGPrimary},

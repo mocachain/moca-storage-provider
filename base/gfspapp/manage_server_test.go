@@ -655,8 +655,8 @@ func TestGfSpBaseApp_GfSpNotifyPreMigrateBucketAndDeductQuotaSuccess(t *testing.
 	m := module.NewMockManager(ctrl)
 	g.manager = m
 	quota := &gfsptask.GfSpBucketQuotaInfo{BucketId: 2}
-	m.EXPECT().NotifyPreMigrateBucketAndDeductQuota(gomock.Any(), gomock.Any()).Return(quota, nil).Times(1)
-	req := &gfspserver.GfSpNotifyPreMigrateBucketRequest{BucketId: 2}
+	m.EXPECT().NotifyPreMigrateBucketAndDeductQuota(gomock.Any(), corespdb.BucketMigration{BucketID: 2, DstSPID: 8, StartBlock: 500}).Return(quota, nil).Times(1)
+	req := &gfspserver.GfSpNotifyPreMigrateBucketRequest{BucketId: 2, DstSpId: 8, StartBlock: 500}
 	result, err := g.GfSpNotifyPreMigrateBucketAndDeductQuota(context.TODO(), req)
 	assert.Nil(t, err)
 	assert.Equal(t, &gfspserver.GfSpNotifyPreMigrateBucketResponse{Err: nil, Quota: quota}, result)
@@ -680,8 +680,9 @@ func TestGfSpBaseApp_GfSpNotifyPostMigrateBucketAndRecoupQuotaSuccess(t *testing
 	m := module.NewMockManager(ctrl)
 	g.manager = m
 	quota := &gfsptask.GfSpBucketQuotaInfo{BucketId: 2}
-	m.EXPECT().NotifyPostMigrateBucketAndRecoupQuota(gomock.Any(), gomock.Any()).Return(quota, nil).Times(1)
-	req := &gfspserver.GfSpNotifyPostMigrateBucketRequest{BucketId: 2}
+	info := &gfsptask.GfSpBucketMigrationInfo{BucketId: 2, MigratedBytesSize: 7}
+	m.EXPECT().NotifyPostMigrateBucketAndRecoupQuota(gomock.Any(), corespdb.BucketMigration{BucketID: 2, DstSPID: 8, StartBlock: 500}, info).Return(quota, nil).Times(1)
+	req := &gfspserver.GfSpNotifyPostMigrateBucketRequest{BucketId: 2, BucketMigrationInfo: info, DstSpId: 8, StartBlock: 500}
 	result, err := g.GfSpNotifyPostMigrateAndRecoupQuota(context.TODO(), req)
 	assert.Nil(t, err)
 	assert.Equal(t, &gfspserver.GfSpNotifyPostMigrateBucketResponse{Quota: quota}, result)
@@ -692,7 +693,7 @@ func TestGfSpBaseApp_GfSpPostMigrateBucketAndRecoupQuotaFailure(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	m := module.NewMockManager(ctrl)
 	g.manager = m
-	m.EXPECT().NotifyPostMigrateBucketAndRecoupQuota(gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
+	m.EXPECT().NotifyPostMigrateBucketAndRecoupQuota(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, mockErr).Times(1)
 	req := &gfspserver.GfSpNotifyPostMigrateBucketRequest{BucketId: 2}
 	result, err := g.GfSpNotifyPostMigrateAndRecoupQuota(context.TODO(), req)
 	assert.Equal(t, mockErr, err)

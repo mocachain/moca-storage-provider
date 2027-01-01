@@ -59,6 +59,11 @@ type MigrateBucketProgressTable struct {
 
 	PreDeductedQuota uint64 // Quota pre-deducted by the source sp in the pre-migrate bucket phase
 	RecoupQuota      uint64 // In case of migration failure, the dest sp recoup the quota for the source sp
+	// The migration that the quota is pre-deducted for: the sp that the bucket migrates to and the block of its start
+	PreDeductedDstSPID    uint32 `gorm:"column:pre_deducted_dst_sp_id;not null;default:0"`
+	PreDeductedStartBlock uint64 `gorm:"not null;default:0"`
+	// The month whose traffic the quota is pre-deducted from
+	PreDeductedMonth string `gorm:"type:varchar(16);not null;default:''"`
 	// Bytes of the bucket that the source sp has served to the dest sp since it pre-deducted the quota
 	ServedBytes uint64 `gorm:"not null;default:0"`
 

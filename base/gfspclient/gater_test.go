@@ -570,11 +570,28 @@ func TestGfSpClient_PostMigrateBucketRefused(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
 			defer server.Close()
-			_, err := setup(t, context.Background()).PostMigrateBucket(context.Background(), server.URL, &gfsptask.GfSpBucketMigrationInfo{})
+			_, err := setup(t, context.Background()).PostMigrateBucket(context.Background(), server.URL, 500, &gfsptask.GfSpBucketMigrationInfo{})
 			assert.Error(t, err)
 			assert.Equal(t, status == http.StatusUnauthorized, errors.Is(err, ErrNoPermission))
 		})
 	}
+}
+
+// The notices of the start and of the end of a migration name the block in which it started, if it is known.
+func TestGfSpClient_MigrationNoticesNameTheStartBlock(t *testing.T) {
+	var blocks [][]string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		blocks = append(blocks, r.Header.Values(GnfdMigrateStartBlockHeader))
+	}))
+	defer server.Close()
+	s := setup(t, context.Background())
+	for _, startBlock := range []uint64{500, 0} {
+		_, err := s.PreMigrateBucket(context.Background(), server.URL, startBlock, &gfsptask.GfSpBucketMigrationInfo{})
+		assert.NoError(t, err)
+		_, err = s.PostMigrateBucket(context.Background(), server.URL, startBlock, &gfsptask.GfSpBucketMigrationInfo{})
+		assert.NoError(t, err)
+	}
+	assert.Equal(t, [][]string{{"500"}, {"500"}, nil, nil}, blocks)
 }
 
 func TestGfSpClient_PeerRequestsStopWhenContextEnds(t *testing.T) {
@@ -608,11 +625,11 @@ func TestGfSpClient_PeerRequestsStopWhenContextEnds(t *testing.T) {
 			return err
 		}},
 		{"PreMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {
-			_, err := s.PreMigrateBucket(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+			_, err := s.PreMigrateBucket(ctx, endpoint, 500, &gfsptask.GfSpBucketMigrationInfo{})
 			return err
 		}},
 		{"PostMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {
-			_, err := s.PostMigrateBucket(ctx, endpoint, &gfsptask.GfSpBucketMigrationInfo{})
+			_, err := s.PostMigrateBucket(ctx, endpoint, 500, &gfsptask.GfSpBucketMigrationInfo{})
 			return err
 		}},
 		{"QuerySPHasEnoughQuotaForMigrateBucket", func(ctx context.Context, s *GfSpClient, endpoint string) error {

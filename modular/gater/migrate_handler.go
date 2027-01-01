@@ -17,9 +17,11 @@ import (
 
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	modelgateway "github.com/mocachain/moca-storage-provider/model/gateway"
 	"github.com/mocachain/moca-storage-provider/modular/metadata"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
+	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/types/common"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -120,26 +122,42 @@ const (
 )
 
 // checkMigrateBucketQuotaAuth parses migrateBucketMsgHeader to GfSpBucketMigrationInfo and returns the status of the
-// migration to the sp that signed it, only used by preMigrateBucketHandler and postMigrateBucketHandler
-func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrateBucketMsgHeader string) (migrationStatus, *gfsptask.GfSpBucketMigrationInfo, error) {
+// migration to the sp that signed it, and the migration, with its start block if it is active, only used by
+// preMigrateBucketHandler and postMigrateBucketHandler
+func (g *GateModular) checkMigrateBucketQuotaAuth(reqCtx *RequestContext, migrateBucketMsgHeader string) (migrationStatus, *gfsptask.GfSpBucketMigrationInfo, spdb.BucketMigration, error) {
 	allow, bucketMigrationInfo, sp, err := g.verifySignatureAndSP(reqCtx, migrateBucketMsgHeader)
 	if !allow {
-		return migrationNone, bucketMigrationInfo, err
+		return migrationNone, bucketMigrationInfo, spdb.BucketMigration{}, err
 	}
 
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId(), false)
+	permission, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(reqCtx.Context(), bucketMigrationInfo.GetBucketId(), 0 /*not used*/, sp.GetId(), false)
 	if err != nil {
 		if gfsperrors.MakeGfSpError(err).GetInnerCode() == metadata.ErrMigrationEnded.GetInnerCode() {
-			return migrationEnded, bucketMigrationInfo, nil
+			return migrationEnded, bucketMigrationInfo, spdb.BucketMigration{BucketID: bucketMigrationInfo.GetBucketId(), DstSPID: sp.GetId()}, nil
 		}
 		log.Errorw("failed to verify migrate bucket permission", "bucket_migration_info", bucketMigrationInfo,
 			"dest_sp", sp.GetId(), "error", err)
-		return migrationNone, bucketMigrationInfo, err
+		return migrationNone, bucketMigrationInfo, spdb.BucketMigration{}, err
 	}
-	if *effect != permissiontypes.EFFECT_ALLOW {
-		return migrationNone, bucketMigrationInfo, nil
+	if permission.GetEffect() != permissiontypes.EFFECT_ALLOW {
+		return migrationNone, bucketMigrationInfo, spdb.BucketMigration{}, nil
 	}
-	return migrationActive, bucketMigrationInfo, nil
+	return migrationActive, bucketMigrationInfo, spdb.BucketMigration{
+		BucketID: bucketMigrationInfo.GetBucketId(), DstSPID: sp.GetId(), StartBlock: permission.GetStartBlock(),
+	}, nil
+}
+
+// migrateStartBlock returns the block in which the migration of a notice started, 0 if the dest sp doesn't send it
+func migrateStartBlock(r *http.Request) (uint64, error) {
+	value := r.Header.Get(GnfdMigrateStartBlockHeader)
+	if value == "" {
+		return 0, nil
+	}
+	block, err := util.StringToUint64(value)
+	if err != nil {
+		return 0, ErrDecodeMsg
+	}
+	return block, nil
 }
 
 // verifySignatureAndSP parse migrateBucketMsgHeader to GfSpBucketMigrationInfo and check if request has permission
@@ -270,14 +288,14 @@ func (g *GateModular) checkSecondaryBlsMigrationBucketApproval(ctx context.Conte
 		return ErrNoPermission
 	}
 	// the bucket must be migrating to that destination SP
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, signDoc.BucketId.Uint64(),
+	permission, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, signDoc.BucketId.Uint64(),
 		signDoc.GetSrcGlobalVirtualGroupId(), signDoc.GetDstPrimarySpId(), false)
 	if err != nil {
 		return ErrConsensusWithDetail("failed to verify migrate gvg permission, bucket_id: " +
 			signDoc.BucketId.String() + ", error: " + err.Error())
 	}
-	if effect == nil || *effect != permissiontypes.EFFECT_ALLOW {
-		log.CtxErrorw(ctx, "no permission to attest the bucket migration", "sign_doc", signDoc.String(), "effect", effect)
+	if permission.GetEffect() != permissiontypes.EFFECT_ALLOW {
+		log.CtxErrorw(ctx, "no permission to attest the bucket migration", "sign_doc", signDoc.String(), "permission", permission)
 		return ErrNoPermission
 	}
 	return nil
@@ -540,6 +558,8 @@ func (g *GateModular) preMigrateBucketHandler(w http.ResponseWriter, r *http.Req
 		bucketSize          uint64
 		bucketMigrationInfo *gfsptask.GfSpBucketMigrationInfo
 		status              migrationStatus
+		migration           spdb.BucketMigration
+		startBlock          uint64
 		quota               *gfsptask.GfSpBucketQuotaInfo
 		bz                  []byte
 	)
@@ -557,7 +577,7 @@ func (g *GateModular) preMigrateBucketHandler(w http.ResponseWriter, r *http.Req
 	}()
 
 	reqCtx, _ = NewRequestContext(r, g)
-	if status, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
+	if status, bucketMigrationInfo, migration, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to check migrate bucket auth", "bucket_migration_info", bucketMigrationInfo, "error", err)
 		return
 	}
@@ -566,9 +586,19 @@ func (g *GateModular) preMigrateBucketHandler(w http.ResponseWriter, r *http.Req
 		err = ErrNoPermission
 		return
 	}
+	if startBlock, err = migrateStartBlock(r); err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to parse the start block of the migration", "error", err)
+		return
+	}
+	if startBlock != 0 && startBlock != migration.StartBlock {
+		// one of the two sps has not indexed the latest migration yet; the dest sp sends the notice again
+		log.CtxErrorw(reqCtx.Context(), "the notice is for another migration of the bucket", "migration", migration, "start_block", startBlock)
+		err = ErrNoPermission
+		return
+	}
 
 	bucketID = bucketMigrationInfo.GetBucketId()
-	if quota, err = g.baseApp.GfSpClient().NotifyPreMigrateBucketAndDeductQuota(reqCtx.Context(), bucketID); err != nil || quota == nil {
+	if quota, err = g.baseApp.GfSpClient().NotifyPreMigrateBucketAndDeductQuota(reqCtx.Context(), migration); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to pre migrate bucket, the bucket may already notified", "bucket_id",
 			bucketID, "error", err)
 		// if the bucket has already pre notified ignore the error
@@ -600,6 +630,7 @@ func (g *GateModular) postMigrateBucketHandler(w http.ResponseWriter, r *http.Re
 
 		bucketMigrationInfo *gfsptask.GfSpBucketMigrationInfo
 		status              migrationStatus
+		migration           spdb.BucketMigration
 		latestQuota         *gfsptask.GfSpBucketQuotaInfo
 	)
 
@@ -616,7 +647,7 @@ func (g *GateModular) postMigrateBucketHandler(w http.ResponseWriter, r *http.Re
 	}()
 
 	reqCtx, _ = NewRequestContext(r, g)
-	if status, bucketMigrationInfo, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
+	if status, bucketMigrationInfo, migration, err = g.checkMigrateBucketQuotaAuth(reqCtx, r.Header.Get(GnfdMigrateBucketMsgHeader)); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "failed to check migrate bucket auth", "bucket_migration_info", bucketMigrationInfo, "error", err)
 		return
 	}
@@ -625,9 +656,14 @@ func (g *GateModular) postMigrateBucketHandler(w http.ResponseWriter, r *http.Re
 		err = ErrNoPermission
 		return
 	}
+	// the dest sp can tell the end of a migration that is not the latest one
+	if migration.StartBlock, err = migrateStartBlock(r); err != nil {
+		log.CtxErrorw(reqCtx.Context(), "failed to parse the start block of the migration", "error", err)
+		return
+	}
 
 	bucketID = bucketMigrationInfo.GetBucketId()
-	if latestQuota, err = g.baseApp.GfSpClient().NotifyPostMigrateBucketAndRecoupQuota(reqCtx.Context(), bucketMigrationInfo); err != nil {
+	if latestQuota, err = g.baseApp.GfSpClient().NotifyPostMigrateBucketAndRecoupQuota(reqCtx.Context(), migration, bucketMigrationInfo); err != nil {
 		log.CtxErrorw(reqCtx.Context(), "post migrate bucket error, the bucket may already notified", "bucket_id",
 			bucketID, "error", err)
 		return

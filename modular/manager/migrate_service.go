@@ -51,24 +51,25 @@ func (m *ManageModular) NotifyMigrateSwapOut(ctx context.Context, swapOut *virtu
 	return m.spExitScheduler.AddSwapOutToTaskRunner(swapOut)
 }
 
-// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating. It takes one notice at a time.
-func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+// NotifyPreMigrateBucketAndDeductQuota is used to notify record bucket is migrating. It takes one notice at a time. The
+// quota is deducted once for each migration of the bucket.
+func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, migration spdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	var (
 		state      int
 		err        error
 		bucketSize uint64
+		bucketID   = migration.BucketID
 		quota      = &gfsptask.GfSpBucketQuotaInfo{}
 	)
+	if migration.DstSPID == 0 || migration.StartBlock == 0 {
+		return quota, fmt.Errorf("the notice names no migration of bucket %d", bucketID)
+	}
 	m.preMigrateMux.Lock()
 	defer m.preMigrateMux.Unlock()
 
 	if state, err = m.baseApp.GfSpDB().QueryMigrateBucketState(bucketID); err != nil {
 		log.CtxErrorw(ctx, "failed to query migrate bucket state", "error", err)
 		return quota, err
-	}
-	if state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE) {
-		log.CtxInfow(ctx, "the bucket has already notified", "bucket_id", bucketID)
-		return quota, fmt.Errorf("the bucket has already notified, pre deduct quota done")
 	}
 	if migrationRunning(state) || state == int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_WAIT_COMPLETE_TX_EVENT_DONE) {
 		// the dest sp sends the notice again
@@ -94,63 +95,65 @@ func (m *ManageModular) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context
 		return quota, err
 	}
 
+	bucketInfo, err := m.baseApp.Consensus().QueryBucketInfoById(ctx, bucketID)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get bucketInfo on chain", "bucket_id", bucketID, "error", err)
+		return quota, err
+	}
+	spID, err := m.getSPID()
+	if err != nil {
+		return quota, err
+	}
+	primarySPID, err := util.GetBucketPrimarySPID(ctx, m.baseApp.Consensus(), bucketInfo)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get the primary sp of the bucket", "bucket_id", bucketID, "error", err)
+		return quota, err
+	}
+	if primarySPID != spID {
+		return quota, fmt.Errorf("bucket %d is at sp %d, not at this sp", bucketID, primarySPID)
+	}
+	readRecord := &spdb.ReadRecord{
+		BucketID:        bucketID,
+		ReadSize:        bucketSize,
+		ReadTimestampUs: readTimestampUs,
+	}
+	bucketQuota := &spdb.BucketQuota{
+		ChargedQuotaSize:     bucketInfo.GetChargedReadQuota(),
+		MonthlyFreeQuotaSize: m.spMonthlyFreeQuota,
+	}
+
 	// init the bucket traffic table when checking quota for the first time
 	if bucketTraffic == nil {
-		readRecord := &spdb.ReadRecord{
-			BucketID:        bucketID,
-			ReadTimestampUs: readTimestampUs,
+		if bucketQuota.FreeQuotaSize, err = m.baseApp.Consensus().QuerySPFreeQuota(ctx, m.baseApp.OperatorAddress()); err != nil {
+			return quota, err
 		}
-
-		freeQuotaSize, querySPFreeQuotaErr := m.baseApp.Consensus().QuerySPFreeQuota(ctx, m.baseApp.OperatorAddress())
-		if querySPFreeQuotaErr != nil {
-			return quota, querySPFreeQuotaErr
-		}
-
-		var chargedQuotaSize uint64
-		bucketInfo, queryBucketInfoErr := m.baseApp.Consensus().QueryBucketInfoById(ctx, bucketID)
-		if queryBucketInfoErr != nil {
-			log.Errorw("failed to get bucketInfo on chain", "bucket_id", bucketID, "error", err)
-			chargedQuotaSize = 0
-		} else {
-			chargedQuotaSize = bucketInfo.ChargedReadQuota
-		}
-
 		// only need to set the free quota when init the traffic table for every month
-		err = m.baseApp.GfSpDB().InitBucketTraffic(readRecord, &spdb.BucketQuota{
-			ChargedQuotaSize:     chargedQuotaSize,
-			FreeQuotaSize:        freeQuotaSize,
-			MonthlyFreeQuotaSize: m.spMonthlyFreeQuota,
-		})
-		if err != nil {
+		if err = m.baseApp.GfSpDB().InitBucketTraffic(readRecord, bucketQuota); err != nil {
 			log.CtxErrorw(ctx, "failed to init bucket traffic", "error", err)
 			return quota, err
 		}
 	}
 
-	// reduce quota, sql db
-	if err = m.baseApp.GfSpClient().DeductQuotaForBucketMigrate(ctx, bucketID, bucketSize, quota.GetMonth()); err != nil {
-		log.CtxErrorw(ctx, "failed to get bucket read quota", "bucket_id", bucketID, "error", err)
+	opened, err := m.baseApp.GfSpDB().PreDeductBucketMigrationQuota(migration, readRecord, bucketQuota)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to pre deduct the quota of the bucket migration", "migration", migration, "error", err)
 		return quota, err
 	}
-
-	// update state
-	if err = m.baseApp.GfSpDB().UpdateBucketMigrationPreDeductedQuota(bucketID, bucketSize, int(storetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)); err != nil {
-		log.CtxErrorw(ctx, "failed to update migrate bucket state and deduct quota", "bucket_id", bucketID, "error", err)
-		// if failed to update migrate bucket state, recoup quota and return error
-		if quotaUpdateErr := m.baseApp.GfSpClient().RecoupQuota(ctx, bucketID, bucketSize, quota.GetMonth()); quotaUpdateErr != nil {
-			log.CtxErrorw(ctx, "failed to recoup extra quota to user", "error", quotaUpdateErr)
-		}
-		return quota, err
+	if !opened {
+		log.CtxInfow(ctx, "the bucket has already notified", "migration", migration)
+		return quota, fmt.Errorf("the bucket has already notified, pre deduct quota done")
 	}
-
 	return quota, nil
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota is used to notify src sp that a bucket migration has ended. If it was not
 // finished, the src sp gives back the quota that it pre-deducted and has not served to the dest sp, and closes the
 // pre-deduction. It goes by its own count of the served bytes, not by what the dest sp reports as migrated.
-func (m *ManageModular) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
-	bucketID := bmInfo.GetBucketId()
+func (m *ManageModular) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, migration spdb.BucketMigration, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+	bucketID := migration.BucketID
+	if migration.DstSPID == 0 {
+		return &gfsptask.GfSpBucketQuotaInfo{}, fmt.Errorf("the notice names no migration of bucket %d", bucketID)
+	}
 
 	latestQuota, err := m.baseApp.GfSpClient().GetLatestBucketReadQuota(ctx, bucketID)
 	if err != nil {
@@ -162,12 +165,12 @@ func (m *ManageModular) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Contex
 		return latestQuota, nil
 	}
 
-	extraQuota, err := m.baseApp.GfSpDB().RecoupBucketMigrationQuota(bucketID, latestQuota.GetMonth())
+	extraQuota, err := m.baseApp.GfSpDB().RecoupBucketMigrationQuota(migration)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to recoup extra quota to user", "bucket_id", bucketID, "error", err)
 		return latestQuota, err
 	}
-	log.CtxInfow(ctx, "succeed to close the pre-deduction of the bucket migration", "bucket_id", bucketID,
+	log.CtxInfow(ctx, "succeed to close the pre-deduction of the bucket migration", "migration", migration,
 		"extra_quota", extraQuota, "reported_migrated_bytes", bmInfo.GetMigratedBytesSize())
 	return latestQuota, nil
 }

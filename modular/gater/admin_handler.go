@@ -837,11 +837,11 @@ func (g *GateModular) checkMigrationDestination(ctx context.Context, bucketInfo 
 		log.CtxErrorw(ctx, "bucket is not migrating", "bucket_info", bucketInfo)
 		return ErrPrimaryMismatch
 	}
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketInfo.Id.Uint64(), 0 /*not used*/, spID, false)
+	permission, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketInfo.Id.Uint64(), 0 /*not used*/, spID, false)
 	if err != nil {
 		return err
 	}
-	if *effect != permissiontypes.EFFECT_ALLOW {
+	if permission.GetEffect() != permissiontypes.EFFECT_ALLOW {
 		log.CtxErrorw(ctx, "bucket is migrating to another sp", "bucket_info", bucketInfo, "sp_id", spID)
 		return ErrPrimaryMismatch
 	}

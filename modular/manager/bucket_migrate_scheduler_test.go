@@ -367,8 +367,9 @@ func TestBucketMigrateSchedulerEndsMigration(t *testing.T) {
 				if c.told {
 					groups.EXPECT().QuerySPByID(uint32(2)).Return(srcSP, nil)
 					client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("sig"), nil)
-					client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", gomock.Any()).DoAndReturn(
-						func(_ context.Context, _ string, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+					db.EXPECT().QueryMigrateBucketProgress(uint64(7)).Return(&spdb.MigrateBucketProgressMeta{SubscribedBlockHeight: 500}, nil)
+					client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", uint64(500), gomock.Any()).DoAndReturn(
+						func(_ context.Context, _ string, _ uint64, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 							if c.states[0] == completed {
 								require.True(t, msg.GetFinished())
 							} else {
@@ -430,6 +431,7 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 			client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("sig"), nil).AnyTimes()
 			groups.EXPECT().QuerySPByID(uint32(2)).Return(srcSP, nil).AnyTimes()
 			db.EXPECT().QueryMigrateBucketState(uint64(7)).Return(cancelled, nil).AnyTimes()
+			db.EXPECT().QueryMigrateBucketProgress(uint64(7)).Return(&spdb.MigrateBucketProgressMeta{SubscribedBlockHeight: 500}, nil).AnyTimes()
 			db.EXPECT().ListMigrateGVGUnitsByBucketID(uint64(7)).Return(
 				[]*spdb.MigrateGVGUnitMeta{{GlobalVirtualGroupID: 18, BucketID: 7, SrcSPID: 2, DestSPID: 1}}, nil).AnyTimes()
 
@@ -442,7 +444,7 @@ func TestBucketMigrateSchedulerTellsSourceSPLater(t *testing.T) {
 				var steps []any
 				steps = append(steps, db.EXPECT().UpdateBucketMigrationProgress(uint64(7), cancelled).Return(nil))
 				if !errors.Is(answer, errNotAsked) {
-					steps = append(steps, client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", gomock.Any()).Return(gfsptask.GfSpBucketQuotaInfo{}, answer))
+					steps = append(steps, client.EXPECT().PostMigrateBucket(gomock.Any(), "http://src", uint64(500), gomock.Any()).Return(gfsptask.GfSpBucketQuotaInfo{}, answer))
 				}
 				if last {
 					steps = append(steps, db.EXPECT().DeleteMigrateGVGUnitsByBucketID(uint64(7)).Return(nil),

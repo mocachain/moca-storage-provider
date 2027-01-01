@@ -20,6 +20,7 @@ import (
 	gfsptask "github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	module "github.com/mocachain/moca-storage-provider/core/module"
 	rcmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
+	spdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	task "github.com/mocachain/moca-storage-provider/core/task"
 	types "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	resource "github.com/mocachain/moca/v2/types/resource"
@@ -1321,14 +1322,14 @@ func (mr *MockGfSpClientAPIMockRecorder) ListBucketsByIDs(ctx, bucketIDs, includ
 }
 
 // ListCompleteMigrationBucketEvents mocks base method.
-func (m *MockGfSpClientAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, uint64, error) {
+func (m *MockGfSpClientAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]CompletedMigration, uint64, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, blockID, srcSpID}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
 	ret := m.ctrl.Call(m, "ListCompleteMigrationBucketEvents", varargs...)
-	ret0, _ := ret[0].([]*types3.EventCompleteMigrationBucket)
+	ret0, _ := ret[0].([]CompletedMigration)
 	ret1, _ := ret[1].(uint64)
 	ret2, _ := ret[2].(error)
 	return ret0, ret1, ret2
@@ -1837,33 +1838,33 @@ func (mr *MockGfSpClientAPIMockRecorder) NotifyMigrateSwapOut(ctx, swapOut any) 
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota mocks base method.
-func (m *MockGfSpClientAPI) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGfSpClientAPI) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, migration spdb.BucketMigration, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, bmInfo)
+	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, migration, bmInfo)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota indicates an expected call of NotifyPostMigrateBucketAndRecoupQuota.
-func (mr *MockGfSpClientAPIMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, bmInfo any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, migration, bmInfo any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockGfSpClientAPI)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, bmInfo)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockGfSpClientAPI)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, migration, bmInfo)
 }
 
 // NotifyPreMigrateBucketAndDeductQuota mocks base method.
-func (m *MockGfSpClientAPI) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGfSpClientAPI) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, migration spdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, bucketID)
+	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, migration)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPreMigrateBucketAndDeductQuota indicates an expected call of NotifyPreMigrateBucketAndDeductQuota.
-func (mr *MockGfSpClientAPIMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, bucketID any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, migration any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockGfSpClientAPI)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, bucketID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockGfSpClientAPI)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, migration)
 }
 
 // P2PConn mocks base method.
@@ -1902,33 +1903,33 @@ func (mr *MockGfSpClientAPIMockRecorder) PickVirtualGroupFamilyID(ctx, arg1 any)
 }
 
 // PostMigrateBucket mocks base method.
-func (m *MockGfSpClientAPI) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGfSpClientAPI) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PostMigrateBucket", ctx, srcSPEndpoint, postMsg)
+	ret := m.ctrl.Call(m, "PostMigrateBucket", ctx, srcSPEndpoint, startBlock, postMsg)
 	ret0, _ := ret[0].(gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PostMigrateBucket indicates an expected call of PostMigrateBucket.
-func (mr *MockGfSpClientAPIMockRecorder) PostMigrateBucket(ctx, srcSPEndpoint, postMsg any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) PostMigrateBucket(ctx, srcSPEndpoint, startBlock, postMsg any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PostMigrateBucket", reflect.TypeOf((*MockGfSpClientAPI)(nil).PostMigrateBucket), ctx, srcSPEndpoint, postMsg)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PostMigrateBucket", reflect.TypeOf((*MockGfSpClientAPI)(nil).PostMigrateBucket), ctx, srcSPEndpoint, startBlock, postMsg)
 }
 
 // PreMigrateBucket mocks base method.
-func (m *MockGfSpClientAPI) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGfSpClientAPI) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PreMigrateBucket", ctx, srcSPEndpoint, preMsg)
+	ret := m.ctrl.Call(m, "PreMigrateBucket", ctx, srcSPEndpoint, startBlock, preMsg)
 	ret0, _ := ret[0].(gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PreMigrateBucket indicates an expected call of PreMigrateBucket.
-func (mr *MockGfSpClientAPIMockRecorder) PreMigrateBucket(ctx, srcSPEndpoint, preMsg any) *gomock.Call {
+func (mr *MockGfSpClientAPIMockRecorder) PreMigrateBucket(ctx, srcSPEndpoint, startBlock, preMsg any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreMigrateBucket", reflect.TypeOf((*MockGfSpClientAPI)(nil).PreMigrateBucket), ctx, srcSPEndpoint, preMsg)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreMigrateBucket", reflect.TypeOf((*MockGfSpClientAPI)(nil).PreMigrateBucket), ctx, srcSPEndpoint, startBlock, preMsg)
 }
 
 // PrimarySpIncomeDetails mocks base method.
@@ -2632,14 +2633,14 @@ func (mr *MockGfSpClientAPIMockRecorder) VerifyGNFD2EddsaSignature(ctx, account,
 }
 
 // VerifyMigrateGVGPermission mocks base method.
-func (m *MockGfSpClientAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types1.Effect, error) {
+func (m *MockGfSpClientAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types.GfSpVerifyMigrateGVGPermissionResponse, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, bucketID, gvgID, dstSpID, primarySlot}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
 	ret := m.ctrl.Call(m, "VerifyMigrateGVGPermission", varargs...)
-	ret0, _ := ret[0].(*types1.Effect)
+	ret0, _ := ret[0].(*types.GfSpVerifyMigrateGVGPermissionResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -3225,33 +3226,33 @@ func (mr *MockGaterAPIMockRecorder) NotifyDestSPMigrateSwapOut(ctx, destEndpoint
 }
 
 // PostMigrateBucket mocks base method.
-func (m *MockGaterAPI) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGaterAPI) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PostMigrateBucket", ctx, srcSPEndpoint, postMsg)
+	ret := m.ctrl.Call(m, "PostMigrateBucket", ctx, srcSPEndpoint, startBlock, postMsg)
 	ret0, _ := ret[0].(gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PostMigrateBucket indicates an expected call of PostMigrateBucket.
-func (mr *MockGaterAPIMockRecorder) PostMigrateBucket(ctx, srcSPEndpoint, postMsg any) *gomock.Call {
+func (mr *MockGaterAPIMockRecorder) PostMigrateBucket(ctx, srcSPEndpoint, startBlock, postMsg any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PostMigrateBucket", reflect.TypeOf((*MockGaterAPI)(nil).PostMigrateBucket), ctx, srcSPEndpoint, postMsg)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PostMigrateBucket", reflect.TypeOf((*MockGaterAPI)(nil).PostMigrateBucket), ctx, srcSPEndpoint, startBlock, postMsg)
 }
 
 // PreMigrateBucket mocks base method.
-func (m *MockGaterAPI) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockGaterAPI) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PreMigrateBucket", ctx, srcSPEndpoint, preMsg)
+	ret := m.ctrl.Call(m, "PreMigrateBucket", ctx, srcSPEndpoint, startBlock, preMsg)
 	ret0, _ := ret[0].(gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // PreMigrateBucket indicates an expected call of PreMigrateBucket.
-func (mr *MockGaterAPIMockRecorder) PreMigrateBucket(ctx, srcSPEndpoint, preMsg any) *gomock.Call {
+func (mr *MockGaterAPIMockRecorder) PreMigrateBucket(ctx, srcSPEndpoint, startBlock, preMsg any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreMigrateBucket", reflect.TypeOf((*MockGaterAPI)(nil).PreMigrateBucket), ctx, srcSPEndpoint, preMsg)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreMigrateBucket", reflect.TypeOf((*MockGaterAPI)(nil).PreMigrateBucket), ctx, srcSPEndpoint, startBlock, preMsg)
 }
 
 // QueryLatestBucketQuota mocks base method.
@@ -3409,33 +3410,33 @@ func (mr *MockManagerAPIMockRecorder) NotifyMigrateSwapOut(ctx, swapOut any) *go
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota mocks base method.
-func (m *MockManagerAPI) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockManagerAPI) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, migration spdb.BucketMigration, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, bmInfo)
+	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, migration, bmInfo)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota indicates an expected call of NotifyPostMigrateBucketAndRecoupQuota.
-func (mr *MockManagerAPIMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, bmInfo any) *gomock.Call {
+func (mr *MockManagerAPIMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, migration, bmInfo any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockManagerAPI)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, bmInfo)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockManagerAPI)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, migration, bmInfo)
 }
 
 // NotifyPreMigrateBucketAndDeductQuota mocks base method.
-func (m *MockManagerAPI) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockManagerAPI) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, migration spdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, bucketID)
+	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, migration)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPreMigrateBucketAndDeductQuota indicates an expected call of NotifyPreMigrateBucketAndDeductQuota.
-func (mr *MockManagerAPIMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, bucketID any) *gomock.Call {
+func (mr *MockManagerAPIMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, migration any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockManagerAPI)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, bucketID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockManagerAPI)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, migration)
 }
 
 // PickVirtualGroupFamilyID mocks base method.
@@ -4141,14 +4142,14 @@ func (mr *MockMetadataAPIMockRecorder) ListBucketsByIDs(ctx, bucketIDs, includeR
 }
 
 // ListCompleteMigrationBucketEvents mocks base method.
-func (m *MockMetadataAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]*types3.EventCompleteMigrationBucket, uint64, error) {
+func (m *MockMetadataAPI) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpID uint32, opts ...grpc.DialOption) ([]CompletedMigration, uint64, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, blockID, srcSpID}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
 	ret := m.ctrl.Call(m, "ListCompleteMigrationBucketEvents", varargs...)
-	ret0, _ := ret[0].([]*types3.EventCompleteMigrationBucket)
+	ret0, _ := ret[0].([]CompletedMigration)
 	ret1, _ := ret[1].(uint64)
 	ret2, _ := ret[2].(error)
 	return ret0, ret1, ret2
@@ -4636,14 +4637,14 @@ func (mr *MockMetadataAPIMockRecorder) SecondarySpIncomeDetails(ctx, spID any, o
 }
 
 // VerifyMigrateGVGPermission mocks base method.
-func (m *MockMetadataAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types1.Effect, error) {
+func (m *MockMetadataAPI) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types.GfSpVerifyMigrateGVGPermissionResponse, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, bucketID, gvgID, dstSpID, primarySlot}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
 	ret := m.ctrl.Call(m, "VerifyMigrateGVGPermission", varargs...)
-	ret0, _ := ret[0].(*types1.Effect)
+	ret0, _ := ret[0].(*types.GfSpVerifyMigrateGVGPermissionResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

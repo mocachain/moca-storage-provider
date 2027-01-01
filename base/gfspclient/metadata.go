@@ -2,6 +2,8 @@ package gfspclient
 
 import (
 	"context"
+	"fmt"
+	"slices"
 
 	"github.com/mocachain/moca/v2/types/resource"
 	payment_types "github.com/mocachain/moca/v2/x/payment/types"
@@ -760,7 +762,13 @@ func (s *GfSpClient) listMigrateBucketEvents(ctx context.Context, req *types.GfS
 	return resp.Events, max(resp.LastBlockId, req.BlockId), nil
 }
 
-func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpId uint32, opts ...grpc.DialOption) ([]*storage_types.EventCompleteMigrationBucket, uint64, error) {
+// CompletedMigration is a bucket that has moved away from an sp, and the block of its event.
+type CompletedMigration struct {
+	BucketID uint64
+	Block    uint64
+}
+
+func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, blockID uint64, srcSpId uint32, opts ...grpc.DialOption) ([]CompletedMigration, uint64, error) {
 	conn, connErr := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect metadata", "error", connErr)
@@ -777,7 +785,19 @@ func (s *GfSpClient) ListCompleteMigrationBucketEvents(ctx context.Context, bloc
 		return nil, 0, ErrRPCUnknownWithDetail("client failed to list complete migrate bucket events, error: ", err)
 	}
 	// a metadata service without last_block_id lists the events of the requested block only
-	return resp.CompleteEvents, max(resp.LastBlockId, blockID), nil
+	blocks := resp.CompleteBlocks
+	if resp.LastBlockId == 0 {
+		blocks = slices.Repeat([]uint64{blockID}, len(resp.CompleteEvents))
+	}
+	if len(blocks) != len(resp.CompleteEvents) {
+		return nil, 0, ErrRPCUnknownWithDetail("client failed to list complete migrate bucket events, error: ",
+			fmt.Errorf("the metadata service named %d blocks for %d events", len(blocks), len(resp.CompleteEvents)))
+	}
+	completed := make([]CompletedMigration, 0, len(blocks))
+	for i, event := range resp.CompleteEvents {
+		completed = append(completed, CompletedMigration{BucketID: event.BucketId.Uint64(), Block: blocks[i]})
+	}
+	return completed, max(resp.LastBlockId, blockID), nil
 }
 
 func (s *GfSpClient) ListSwapOutEvents(ctx context.Context, blockID uint64, spID uint32, opts ...grpc.DialOption) ([]*types.ListSwapOutEvents, error) {
@@ -1054,8 +1074,9 @@ func (s *GfSpClient) GetSPMigratingBucketNumber(ctx context.Context, spID uint32
 }
 
 // VerifyMigrateGVGPermission verify the destination sp id of bucket migration & swap out. primarySlot is only used for
-// a swap out: it asks for the primary slot of the gvg instead of any slot that this sp holds.
-func (s *GfSpClient) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*permission_types.Effect, error) {
+// a swap out: it asks for the primary slot of the gvg instead of any slot that this sp holds. An allowed bucket
+// migration comes with the block in which it started.
+func (s *GfSpClient) VerifyMigrateGVGPermission(ctx context.Context, bucketID uint64, gvgID, dstSpID uint32, primarySlot bool, opts ...grpc.DialOption) (*types.GfSpVerifyMigrateGVGPermissionResponse, error) {
 	conn, err := s.Connection(ctx, s.metadataEndpoint, opts...)
 	if err != nil {
 		return nil, ErrRPCUnknownWithDetail("client failed to connect metadata, error: ", err)
@@ -1074,7 +1095,7 @@ func (s *GfSpClient) VerifyMigrateGVGPermission(ctx context.Context, bucketID ui
 		log.CtxErrorw(ctx, "failed to send verify migrate GVG permission rpc", "error", err)
 		return nil, ErrRPCUnknownWithDetail("failed to send verify migrate GVG permission rpc, error: ", err)
 	}
-	return &resp.Effect, nil
+	return resp, nil
 }
 
 // PrimarySpIncomeDetails return the primary sp income for the current timestamp
