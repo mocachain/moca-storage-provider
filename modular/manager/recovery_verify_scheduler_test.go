@@ -176,19 +176,19 @@ func TestVerifyObjectAfterUpdate(t *testing.T) {
 
 func TestRecoverFailedObjectSchedulerStart_RemovesDeletedObjectRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m, _, _, db, _, _, _ := recoveryFixture(t, -1)
+		m, _, _, db, _, _, _ := recoveryFixture(t, 0)
 		chain := consensus.NewMockConsensus(gomock.NewController(t))
 		m.baseApp.SetConsensus(chain)
 		chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "91").Return(nil, status.Error(codes.Unknown, "No such object"))
 		completeSwapIn := reservedSwapIn(chain, db, 7)
 		db.EXPECT().GetRecoverFailedObjects([]uint32{7}, gomock.Any(), gomock.Any()).
-			Return([]*spdb.RecoverFailedObject{{ObjectID: 91, VirtualGroupID: 7, RedundancyIndex: -1}}, nil)
+			Return([]*spdb.RecoverFailedObject{{ObjectID: 91, VirtualGroupID: 7, RedundancyIndex: 0}}, nil)
 		db.EXPECT().DeleteRecoverFailedObject(uint64(91)).DoAndReturn(func(uint64) error {
 			completeSwapIn()
 			return nil
 		})
 
-		NewRecoverFailedObjectScheduler(m, 0, 7, new(atomic.Uint64)).Start()
+		NewRecoverFailedObjectScheduler(m, 0, 7, 0, new(atomic.Uint64)).Start()
 	})
 }
 

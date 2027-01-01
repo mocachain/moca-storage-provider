@@ -1184,7 +1184,8 @@ func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID,
 	return nil
 }
 
-// resumeRecoveries starts the schedulers of every slot that has recovery progress records in the DB.
+// resumeRecoveries starts the schedulers of every slot that has recovery progress records in the DB. The objects of a
+// GVG that was completed are verified again before the swap-in is completed.
 func (m *ManageModular) resumeRecoveries() error {
 	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
 	if err != nil {
@@ -1192,6 +1193,13 @@ func (m *ManageModular) resumeRecoveries() error {
 	}
 	slots := make(map[recoverySlot][]*spdb.RecoverGVGStats)
 	for _, g := range all {
+		if g.Status == spdb.Completed {
+			log.Infow("the objects of the gvg are verified again before the swap in is completed", "gvg_id", g.VirtualGroupID)
+			g.Status = spdb.Processed
+			if err = m.baseApp.GfSpDB().UpdateRecoverGVGStats(g); err != nil {
+				return err
+			}
+		}
 		slots[slotOf(g)] = append(slots[slotOf(g)], g)
 	}
 	for slot, gvgStats := range slots {
@@ -1212,7 +1220,7 @@ func (m *ManageModular) startRecoverSchedulers(vgfID, gvgID uint32, gvgStats []*
 		go NewRecoverGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex).Start()
 		go NewVerifyGVGScheduler(m, g.VirtualGroupID, g.RedundancyIndex, verified).Start()
 	}
-	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID, verified).Start()
+	go NewRecoverFailedObjectScheduler(m, vgfID, gvgID, gvgStats[0].RedundancyIndex, verified).Start()
 }
 
 func (m *ManageModular) QueryRecoverProcess(ctx context.Context, vgfID, gvgID uint32) ([]*gfspserver.RecoverProcess, bool, error) {

@@ -46,8 +46,10 @@ type swapInRun struct {
 	// dropsExpired makes the chain stop returning a reservation at its expiration time.
 	dropsExpired bool
 	chainErr     error
-	reserveErr   error
-	confirmErr   error
+	// slotErr fails the queries of the family and the GVG.
+	slotErr    error
+	reserveErr error
+	confirmErr error
 	// statsErr fails the listing of the progress records.
 	statsErr error
 	// holder is the SP that holds the slot on chain. Without a holder the chain does not have the GVG.
@@ -98,7 +100,7 @@ func newSwapInRun(t *testing.T, m *ManageModular, vgfID, gvgID uint32) *swapInRu
 	con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(4)).DoAndReturn(func(context.Context, uint32) (*virtualgrouptypes.GlobalVirtualGroupFamily, error) {
 		run.mu.Lock()
 		defer run.mu.Unlock()
-		return &virtualgrouptypes.GlobalVirtualGroupFamily{Id: 4, PrimarySpId: run.holder, GlobalVirtualGroupIds: []uint32{5, 6}}, run.chainErr
+		return &virtualgrouptypes.GlobalVirtualGroupFamily{Id: 4, PrimarySpId: run.holder, GlobalVirtualGroupIds: []uint32{5, 6}}, errors.Join(run.chainErr, run.slotErr)
 	}).AnyTimes()
 	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), uint32(9)).DoAndReturn(func(context.Context, uint32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
 		run.mu.Lock()
@@ -106,7 +108,7 @@ func newSwapInRun(t *testing.T, m *ManageModular, vgfID, gvgID uint32) *swapInRu
 		if run.holder == 0 {
 			return nil, errors.New("global virtual group not exist")
 		}
-		return &virtualgrouptypes.GlobalVirtualGroup{Id: 9, PrimarySpId: 8, SecondarySpIds: []uint32{2, run.holder, 7}}, run.chainErr
+		return &virtualgrouptypes.GlobalVirtualGroup{Id: 9, PrimarySpId: 8, SecondarySpIds: []uint32{2, run.holder, 7}}, errors.Join(run.chainErr, run.slotErr)
 	}).AnyTimes()
 	con.EXPECT().ConfirmTransaction(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string) (*sdk.TxResponse, error) {
 		run.mu.Lock()
@@ -266,6 +268,29 @@ func TestRecoverFailedObjectSchedulerStart_EndsRecoveryWithSwapIn(t *testing.T) 
 		"gvg deleted": {during: func(t *testing.T, run *swapInRun) {
 			run.after(time.Minute, func() { run.swapIn, run.holder = nil, 0 })
 		}},
+		"gvg deleted, the reservation is left": {during: func(t *testing.T, run *swapInRun) {
+			run.after(time.Minute, func() {
+				run.setStats(completed)
+				run.holder = 0
+			})
+		}},
+		"completed while the gvg cannot be read": {wantCompletes: 1, during: func(t *testing.T, run *swapInRun) {
+			run.after(time.Minute, func() {
+				run.setStats(completed)
+				run.slotErr = errors.New("chain unreachable")
+			})
+			run.after(time.Minute, func() {
+				require.Zero(t, run.completes, "the swap-in was completed without a look at its slot")
+				require.Len(t, run.stats, 1, "the recovery was released without a look at its slot")
+				run.slotErr = nil
+			})
+		}},
+		"cancelled and reserved for another slot": {during: func(t *testing.T, run *swapInRun) {
+			run.after(time.Minute, func() {
+				run.setStats(completed)
+				run.swapIn.TargetSpId = 7
+			})
+		}},
 		"reserved by another sp": {during: func(t *testing.T, run *swapInRun) {
 			run.after(time.Minute, func() { run.swapIn.SuccessorSpId = 2 })
 		}},
@@ -368,7 +393,7 @@ func TestRecoverFailedObjectSchedulerStart_EndsRecoveryWithSwapIn(t *testing.T) 
 				run.statsErr = tc.startErr
 				ended := make(chan struct{})
 				go func() {
-					NewRecoverFailedObjectScheduler(m, 0, 9, &run.verified).Start()
+					NewRecoverFailedObjectScheduler(m, 0, 9, 1, &run.verified).Start()
 					close(ended)
 				}()
 				synctest.Wait()
@@ -419,6 +444,42 @@ func TestTriggerRecoverForSuccessorSP_RecoversFromFreshProgressRecords(t *testin
 	}
 }
 
+// A GVG that was completed before the restart is verified from its first object before the swap-in is completed.
+func TestResumeRecoveries_VerifiesCompletedGVGs(t *testing.T) {
+	for name, slot := range map[string]recoverySlot{"family": {vgfID: 4}, "gvg": {gvgID: 9}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := setup(t)
+				run := newSwapInRun(t, m, slot.vgfID, slot.gvgID)
+				run.setStats(func(g *spdb.RecoverGVGStats) { g.Status, g.StartAfter = spdb.Completed, 70 })
+				gvgs := len(run.stats)
+
+				require.NoError(t, m.resumeRecoveries())
+
+				run.after(time.Minute, func() {
+					require.Len(t, run.listed, gvgs)
+					for id := range run.listed {
+						require.Equal(t, []uint64{0}, run.listed[id])
+					}
+					require.Equal(t, 1, run.completes)
+					require.Empty(t, run.stats)
+				})
+			})
+		})
+	}
+}
+
+// Nothing is started when the progress records can't be read or changed.
+func TestResumeRecoveries_FailsWithTheDatabase(t *testing.T) {
+	m := setup(t)
+	db := spdb.NewMockSPDB(gomock.NewController(t))
+	m.baseApp.SetGfSpDB(db)
+	db.EXPECT().ListRecoverGVGStats().Return([]*spdb.RecoverGVGStats{{VirtualGroupID: 9, RedundancyIndex: 1, Status: spdb.Completed}}, nil)
+	db.EXPECT().UpdateRecoverGVGStats(&spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Status: spdb.Processed}).Return(mockErr)
+	require.ErrorIs(t, m.resumeRecoveries(), mockErr)
+	require.Zero(t, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers started")
+}
+
 func TestResumeRecoveries_ContinuesFromProgressRecords(t *testing.T) {
 	for name, slot := range map[string]recoverySlot{"family": {vgfID: 4}, "gvg": {gvgID: 9}} {
 		t.Run(name, func(t *testing.T) {
@@ -453,7 +514,7 @@ func TestRecoverFailedObjectSchedulerStart_RetriesTheObjectsOfItsSlot(t *testing
 		run.stats[9] = spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Limit: recoverBatchSize}
 		ended := make(chan struct{})
 		go func() {
-			NewRecoverFailedObjectScheduler(m, 4, 0, &run.verified).Start()
+			NewRecoverFailedObjectScheduler(m, 4, 0, -1, &run.verified).Start()
 			close(ended)
 		}()
 		run.after(time.Minute, func() {
@@ -469,20 +530,27 @@ func TestRecoverFailedObjectSchedulerStart_RetriesTheObjectsOfItsSlot(t *testing
 }
 
 func TestResumeRecoveries_ReleasesRecoveryWithoutReservation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := setup(t)
-		run := newSwapInRun(t, m, 4, 0)
-		run.swapIn = nil
+	for name, change := range map[string]func(run *swapInRun){
+		"no reservation":                 func(run *swapInRun) { run.swapIn = nil },
+		"the target has lost the family": func(run *swapInRun) { run.holder = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := setup(t)
+				run := newSwapInRun(t, m, 4, 0)
+				change(run)
 
-		require.NoError(t, m.resumeRecoveries())
+				require.NoError(t, m.resumeRecoveries())
 
-		run.after(time.Minute, func() {
-			require.Empty(t, run.stats)
-			require.Empty(t, run.failed)
-			require.Zero(t, run.reserves+run.completes)
-			require.Zero(t, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers still running")
+				run.after(time.Minute, func() {
+					require.Empty(t, run.stats)
+					require.Empty(t, run.failed)
+					require.Zero(t, run.reserves+run.completes)
+					require.Zero(t, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers still running")
+				})
+			})
 		})
-	})
+	}
 }
 
 // After the release of a recovery its tasks are gone, and no report and no scheduler records a failed object for it. The
