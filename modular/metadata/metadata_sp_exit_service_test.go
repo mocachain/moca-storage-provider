@@ -555,6 +555,42 @@ func TestMetadataModularGfSpGetSPMigratingBucketNumber_Fail(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// A family and a GVG with the same number have a swap out each.
+func TestMetadataModularGfSpListSwapOutEvents_FamilyAndGVGWithOneNumber(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(100), nil).Times(2)
+	family := &bsdb.EventSwapOut{StorageProviderId: 2, GlobalVirtualGroupFamilyId: 9, SuccessorSpId: 1, CreateAt: 10}
+	gvg := &bsdb.EventSwapOut{StorageProviderId: 2, GlobalVirtualGroupIds: []uint32{9}, SuccessorSpId: 3, CreateAt: 10}
+
+	list := func(completed []*bsdb.EventCompleteSwapOut, cancelled []*bsdb.EventCancelSwapOut) (ofFamily, ofGVG *types.ListSwapOutEvents) {
+		m.EXPECT().ListSwapOutEvents(uint64(100), uint32(2)).Return([]*bsdb.EventSwapOut{family, gvg}, completed, cancelled, nil)
+		resp, err := a.GfSpListSwapOutEvents(context.Background(), &types.GfSpListSwapOutEventsRequest{SpId: 2, BlockId: 100})
+		require.NoError(t, err)
+		require.Len(t, resp.Events, 2)
+		ofFamily, ofGVG = resp.Events[0], resp.Events[1]
+		if ofFamily.Events.GlobalVirtualGroupFamilyId == 0 {
+			ofFamily, ofGVG = ofGVG, ofFamily
+		}
+		require.Equal(t, uint32(1), ofFamily.Events.SuccessorSpId)
+		require.Equal(t, uint32(3), ofGVG.Events.SuccessorSpId)
+		return ofFamily, ofGVG
+	}
+
+	ofFamily, ofGVG := list([]*bsdb.EventCompleteSwapOut{
+		{StorageProviderId: 3, SrcStorageProviderId: 2, GlobalVirtualGroupIds: []uint32{9}, CreateAt: 20},
+	}, nil)
+	require.Nil(t, ofFamily.CompleteEvents)
+	require.NotNil(t, ofGVG.CompleteEvents)
+
+	ofFamily, ofGVG = list(nil, []*bsdb.EventCancelSwapOut{
+		{StorageProviderId: 2, GlobalVirtualGroupFamilyId: 9, SuccessorSpId: 1, CreateAt: 20},
+	})
+	require.NotNil(t, ofFamily.CancelEvents)
+	require.Nil(t, ofGVG.CancelEvents)
+}
+
 func TestMetadataModularGfSpListSwapOutEvents_Success(t *testing.T) {
 	a := setup(t)
 	ctrl := gomock.NewController(t)
@@ -611,6 +647,60 @@ func TestMetadataModularGfSpListSwapOutEvents_Success(t *testing.T) {
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(res.Events))
+}
+
+// The events are listed up to the latest block. A cancelled swap out is listed as such, also if the same family
+// was swapped out and completed before.
+func TestMetadataModularGfSpListSwapOutEvents_UntilLatest(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(100), nil)
+	m.EXPECT().ListSwapOutEvents(uint64(100), uint32(1)).Return(
+		[]*bsdb.EventSwapOut{
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 2, CreateAt: 1},
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 3, CreateAt: 5},
+		},
+		[]*bsdb.EventCompleteSwapOut{{StorageProviderId: 2, SrcStorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, CreateAt: 2}},
+		[]*bsdb.EventCancelSwapOut{{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 3, CreateAt: 6}}, nil)
+
+	res, err := a.GfSpListSwapOutEvents(context.Background(), &types.GfSpListSwapOutEventsRequest{SpId: 1, UntilLatest: true})
+	assert.NoError(t, err)
+	assert.Len(t, res.GetEvents(), 1)
+	assert.Equal(t, uint32(3), res.GetEvents()[0].GetEvents().GetSuccessorSpId())
+	assert.Nil(t, res.GetEvents()[0].GetCompleteEvents())
+	assert.NotNil(t, res.GetEvents()[0].GetCancelEvents())
+}
+
+// A slot that is cancelled and swapped out to another sp in one block is listed as open.
+func TestMetadataModularGfSpListSwapOutEvents_CancelledAndSentInOneBlock(t *testing.T) {
+	a := setup(t)
+	m := bsdb.NewMockBSDB(gomock.NewController(t))
+	a.baseApp.SetGfBsDB(m)
+	m.EXPECT().GetLatestBlockNumber().Return(uint64(100), nil)
+	m.EXPECT().ListSwapOutEvents(uint64(100), uint32(1)).Return(
+		[]*bsdb.EventSwapOut{
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 2, CreateAt: 5},
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 3, CreateAt: 6},
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 8, SuccessorSpId: 2, CreateAt: 6},
+		}, nil,
+		[]*bsdb.EventCancelSwapOut{
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 7, SuccessorSpId: 2, CreateAt: 6},
+			{StorageProviderId: 1, GlobalVirtualGroupFamilyId: 8, SuccessorSpId: 2, CreateAt: 6},
+		}, nil)
+
+	res, err := a.GfSpListSwapOutEvents(t.Context(), &types.GfSpListSwapOutEventsRequest{SpId: 1, UntilLatest: true})
+	assert.NoError(t, err)
+	assert.Len(t, res.GetEvents(), 2)
+	for _, listed := range res.GetEvents() {
+		assert.Nil(t, listed.GetCompleteEvents())
+		if listed.GetEvents().GetGlobalVirtualGroupFamilyId() == 8 {
+			assert.NotNil(t, listed.GetCancelEvents(), "cancelled in the block that it was sent in")
+			continue
+		}
+		assert.Equal(t, uint32(3), listed.GetEvents().GetSuccessorSpId())
+		assert.Nil(t, listed.GetCancelEvents())
+	}
 }
 
 func TestMetadataModularGfSpGfSpListSwapOutEvents_Success2(t *testing.T) {
@@ -714,6 +804,22 @@ func TestMetadataModularGfSpListSwapOutEvents_Fail3(t *testing.T) {
 		SpId:    1,
 	})
 	assert.NotNil(t, err)
+}
+
+// The exit events are listed up to the requested block, or up to the latest block in the index.
+func TestMetadataModularGfSpListSpExitEvents_UntilLatest(t *testing.T) {
+	const requested, latest = uint64(999), uint64(100000)
+	for untilLatest, last := range map[bool]uint64{false: requested, true: latest} {
+		a := setup(t)
+		m := bsdb.NewMockBSDB(gomock.NewController(t))
+		a.baseApp.SetGfBsDB(m)
+		m.EXPECT().GetLatestBlockNumber().Return(latest, nil)
+		m.EXPECT().ListSpExitEvents(last, uint32(3)).Return(nil, nil, nil)
+
+		res, err := a.GfSpListSpExitEvents(t.Context(), &types.GfSpListSpExitEventsRequest{BlockId: requested, SpId: 3, UntilLatest: untilLatest})
+		require.NoError(t, err)
+		require.Equal(t, last, res.GetLastBlockId())
+	}
 }
 
 func TestMetadataModularGfSpListSpExitEvents_Success(t *testing.T) {

@@ -1370,21 +1370,6 @@ func (mr *MockSPDBMockRecorder) QuerySwapOutSubscribeProgress() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySwapOutSubscribeProgress", reflect.TypeOf((*MockSPDB)(nil).QuerySwapOutSubscribeProgress))
 }
 
-// QuerySwapOutUnitInSrcSP mocks base method.
-func (m *MockSPDB) QuerySwapOutUnitInSrcSP(swapOutKey string) (*SwapOutMeta, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "QuerySwapOutUnitInSrcSP", swapOutKey)
-	ret0, _ := ret[0].(*SwapOutMeta)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// QuerySwapOutUnitInSrcSP indicates an expected call of QuerySwapOutUnitInSrcSP.
-func (mr *MockSPDBMockRecorder) QuerySwapOutUnitInSrcSP(swapOutKey any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySwapOutUnitInSrcSP", reflect.TypeOf((*MockSPDB)(nil).QuerySwapOutUnitInSrcSP), swapOutKey)
-}
-
 // RecoupBucketMigrationQuota mocks base method.
 func (m *MockSPDB) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error) {
 	m.ctrl.T.Helper()
@@ -3424,21 +3409,6 @@ func (m *MockMigrateDB) QuerySwapOutSubscribeProgress() (uint64, error) {
 func (mr *MockMigrateDBMockRecorder) QuerySwapOutSubscribeProgress() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySwapOutSubscribeProgress", reflect.TypeOf((*MockMigrateDB)(nil).QuerySwapOutSubscribeProgress))
-}
-
-// QuerySwapOutUnitInSrcSP mocks base method.
-func (m *MockMigrateDB) QuerySwapOutUnitInSrcSP(swapOutKey string) (*SwapOutMeta, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "QuerySwapOutUnitInSrcSP", swapOutKey)
-	ret0, _ := ret[0].(*SwapOutMeta)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// QuerySwapOutUnitInSrcSP indicates an expected call of QuerySwapOutUnitInSrcSP.
-func (mr *MockMigrateDBMockRecorder) QuerySwapOutUnitInSrcSP(swapOutKey any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySwapOutUnitInSrcSP", reflect.TypeOf((*MockMigrateDB)(nil).QuerySwapOutUnitInSrcSP), swapOutKey)
 }
 
 // RecoupBucketMigrationQuota mocks base method.

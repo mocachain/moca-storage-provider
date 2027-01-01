@@ -254,39 +254,6 @@ func (s *SpDBImpl) UpdateSwapOutUnitCompletedGVGList(swapOutKey string, complete
 	return result.Error
 }
 
-func (s *SpDBImpl) QuerySwapOutUnitInSrcSP(swapOutKey string) (*spdb.SwapOutMeta, error) {
-	var (
-		err            error
-		result         *gorm.DB
-		queryReturn    *SwapOutTable
-		swapOutMarshal []byte
-		completedGVGs  []uint32
-	)
-	queryReturn = &SwapOutTable{}
-	result = s.db.First(queryReturn, "is_dest_sp = false and swap_out_key = ?", swapOutKey)
-	if result.Error != nil {
-		return nil, result.Error
-	}
-
-	if swapOutMarshal, err = hex.DecodeString(queryReturn.SwapOutMsg); err != nil {
-		return nil, err
-	}
-	swapOut := virtualgrouptypes.MsgSwapOut{}
-	if err = json.Unmarshal(swapOutMarshal, &swapOut); err != nil {
-		return nil, err
-	}
-	if completedGVGs, err = util.StringToUint32Slice(queryReturn.CompletedGVGList); err != nil {
-		return nil, err
-	}
-
-	return &spdb.SwapOutMeta{
-		SwapOutKey:    queryReturn.SwapOutKey,
-		IsDestSP:      queryReturn.IsDestSP,
-		SwapOutMsg:    &swapOut,
-		CompletedGVGs: completedGVGs,
-	}, nil
-}
-
 func (s *SpDBImpl) ListDestSPSwapOutUnits() ([]*spdb.SwapOutMeta, error) {
 	var queryReturns []SwapOutTable
 	result := s.db.Where("is_dest_sp = true").Find(&queryReturns)

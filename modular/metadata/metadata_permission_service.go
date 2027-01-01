@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"maps"
 	stdmath "math"
 	"slices"
 	"strings"
@@ -581,31 +582,50 @@ func (r *MetadataModular) verifySwapOut(ctx context.Context, gvgID, dstSpID uint
 	return permtypes.EFFECT_DENY, nil
 }
 
-// isSwapOutOpen reports whether the newest event about a slot is a swap out to dstSpID. The slot is the primary
+// isSwapOutOpen reports whether a slot has an open swap out to dstSpID. The slot is the primary
 // one of the family or, when no family is given, a secondary one of the gvg.
 func isSwapOutOpen(swapOuts []*bsdb.EventSwapOut, completed []*bsdb.EventCompleteSwapOut, cancelled []*bsdb.EventCancelSwapOut,
 	familyID, gvgID, dstSpID uint32,
 ) bool {
 	var (
-		open   bool
-		newest int64
+		newest *bsdb.EventSwapOut
+		blocks = swapOutBlocks{}
 	)
-	// update applies an event to open if it is about the slot and not older than the ones before
-	update := func(eventFamilyID uint32, eventGVGIDs []uint32, createAt int64, opens bool) {
-		isSlot := eventFamilyID == familyID &&
+	isSlot := func(eventFamilyID uint32, eventGVGIDs []uint32) bool {
+		return eventFamilyID == familyID &&
 			(familyID != virtualgrouptypes.NoSpecifiedFamilyID || slices.Contains(eventGVGIDs, gvgID))
-		if isSlot && createAt >= newest {
-			open, newest = opens, createAt
-		}
 	}
 	for _, e := range swapOuts {
-		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, e.SuccessorSpId == dstSpID)
+		if isSlot(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds) {
+			blocks[e.CreateAt]++
+			if newest == nil || e.CreateAt >= newest.CreateAt {
+				newest = e
+			}
+		}
 	}
 	for _, e := range completed {
-		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, false)
+		if isSlot(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds) {
+			blocks[e.CreateAt]--
+		}
 	}
 	for _, e := range cancelled {
-		update(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds, e.CreateAt, false)
+		if isSlot(e.GlobalVirtualGroupFamilyId, e.GlobalVirtualGroupIds) {
+			blocks[e.CreateAt]--
+		}
 	}
-	return open
+	return newest != nil && newest.SuccessorSpId == dstSpID && blocks.open()
+}
+
+// swapOutBlocks has the number of swap outs of a slot minus the number of their ends for each block. The events of a block
+// have no order between them.
+type swapOutBlocks map[int64]int
+
+// open reports whether a swap out of the slot is open after the last block. The chain has at most one at a time. An end
+// whose swap out is not in the index changes nothing.
+func (b swapOutBlocks) open() bool {
+	open := 0
+	for _, block := range slices.Sorted(maps.Keys(b)) {
+		open = max(0, open+b[block])
+	}
+	return open > 0
 }
