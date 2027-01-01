@@ -3,12 +3,14 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsperrors"
 	"github.com/mocachain/moca-storage-provider/core/module"
+	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	corespdb "github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/core/taskqueue"
@@ -16,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
+	"gorm.io/gorm"
 )
 
 var (
@@ -69,6 +72,17 @@ func (r *ReceiveModular) HandleReceivePieceTask(ctx context.Context, task task.R
 	} else {
 		pieceKey = r.baseApp.PieceOp().SegmentPieceKey(task.GetObjectInfo().Id.Uint64(), task.GetSegmentIdx(), task.GetObjectInfo().GetVersion())
 	}
+	if task.GetObjectInfo().GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
+		defer r.uploads.RLock(uploadOf(task))()
+	} else { // two pieces can have the same name
+		defer r.uploads.Lock(uploadOf(task))()
+	}
+	if err = r.checkStoredPiece(ctx, task); err != nil {
+		return err
+	}
+	if err = r.dropOtherCopies(ctx, task); err != nil {
+		return err
+	}
 	setDBTime := time.Now()
 	if err = r.baseApp.GfSpDB().SetReplicatePieceChecksum(task.GetObjectInfo().Id.Uint64(), task.GetSegmentIdx(), task.GetRedundancyIdx(), task.GetPieceChecksum(), task.GetObjectInfo().GetVersion()); err != nil {
 		metrics.PerfReceivePieceTimeHistogram.WithLabelValues("receive_piece_server_set_mysql_time").Observe(time.Since(setDBTime).Seconds())
@@ -88,6 +102,122 @@ func (r *ReceiveModular) HandleReceivePieceTask(ctx context.Context, task task.R
 	return nil
 }
 
+// uploadOf returns the key of the upload that the task belongs to.
+func uploadOf(task task.ReceivePieceTask) uploadKey {
+	return uploadKey{objectID: task.GetObjectInfo().Id.Uint64(), redundancyIndex: pieceIndexes(task)[0]}
+}
+
+// pieceIndexes returns the redundancy indexes whose pieces have the names of the pieces of the task: all of them, from
+// the primary SP on, for an object that is not erasure coded.
+func pieceIndexes(task task.ReceivePieceTask) []int32 {
+	if task.GetObjectInfo().GetRedundancyType() == storagetypes.REDUNDANCY_EC_TYPE {
+		return []int32{task.GetRedundancyIdx()}
+	}
+	indexes := []int32{piecestore.PrimarySPRedundancyIndex}
+	params := task.GetStorageParams()
+	for idx := range params.GetRedundantDataChunkNum() + params.GetRedundantParityChunkNum() {
+		indexes = append(indexes, int32(idx))
+	}
+	return indexes
+}
+
+// checkStoredPiece compares a piece with the complete pieces that this SP has stored for the object. One that differs is
+// refused if the stored pieces make the integrity checksum that the object has on chain. Otherwise it is accepted, and
+// the integrity meta of the stored pieces is deleted. A delegated object has no checksums on chain until it is sealed.
+func (r *ReceiveModular) checkStoredPiece(ctx context.Context, task task.ReceivePieceTask) error {
+	var (
+		object    = task.GetObjectInfo()
+		differing []*corespdb.IntegrityMeta
+	)
+	for _, redundancyIdx := range pieceIndexes(task) {
+		stored, err := r.storedIntegrity(task, redundancyIdx)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			log.CtxErrorw(ctx, "failed to get the integrity meta of the stored pieces", "task", task, "error", err)
+			return ErrGfSpDBWithDetail("failed to get integrity meta from db, error: " + err.Error())
+		}
+		if idx := int(task.GetSegmentIdx()); idx >= len(stored.PieceChecksumList) || !bytes.Equal(stored.PieceChecksumList[idx], task.GetPieceChecksum()) {
+			differing = append(differing, stored)
+		}
+	}
+	if len(differing) == 0 {
+		return nil
+	}
+	chainObjectInfo, err := r.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(object.Id.Uint64()))
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query object info from chain", "task", task, "error", err)
+		return err
+	}
+	chainChecksums, err := r.chainChecksums(ctx, task, chainObjectInfo)
+	if err != nil {
+		return err
+	}
+	for _, stored := range differing {
+		if bytes.Equal(hash.GenerateIntegrityHash(stored.PieceChecksumList), util.GetExpectedChecksum(chainChecksums, stored.RedundancyIndex)) {
+			log.CtxErrorw(ctx, "the piece differs from the stored one of the object on chain", "task", task, "stored_redundancy_idx", stored.RedundancyIndex)
+			return ErrInvalidDataChecksum
+		}
+	}
+	for _, stored := range differing {
+		if err = r.baseApp.GfSpDB().DropPendingIntegrity(object, stored.RedundancyIndex); err != nil {
+			log.CtxErrorw(ctx, "failed to delete the integrity meta of the stored pieces", "task", task, "error", err)
+			return ErrGfSpDBWithDetail("failed to delete integrity meta from db, error: " + err.Error())
+		}
+	}
+	return nil
+}
+
+// dropOtherCopies deletes the checksums of the received pieces that the piece of the task replaces and differs from: those
+// of the same segment and version under the other redundancy indexes, for an object that is not erasure coded.
+func (r *ReceiveModular) dropOtherCopies(ctx context.Context, task task.ReceivePieceTask) error {
+	objectID := task.GetObjectInfo().Id.Uint64()
+	for _, redundancyIdx := range pieceIndexes(task) {
+		if redundancyIdx == task.GetRedundancyIdx() {
+			continue
+		}
+		checksum, version, err := r.baseApp.GfSpDB().GetReplicatePieceChecksum(objectID, task.GetSegmentIdx(), redundancyIdx)
+		replaced := version == task.GetObjectInfo().GetVersion() && !bytes.Equal(checksum, task.GetPieceChecksum())
+		if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && !replaced {
+			continue
+		}
+		if err == nil {
+			err = r.baseApp.GfSpDB().DeleteReplicatePieceChecksum(objectID, task.GetSegmentIdx(), redundancyIdx)
+		}
+		if err != nil {
+			log.CtxErrorw(ctx, "failed to delete the checksum of a replaced piece", "task", task, "redundancy_idx", redundancyIdx, "error", err)
+			return ErrGfSpDBWithDetail("failed to delete the checksum of a replaced piece from db, error: " + err.Error())
+		}
+	}
+	return nil
+}
+
+// storedIntegrity returns the integrity meta of the complete pieces that this SP has for the version of the object.
+func (r *ReceiveModular) storedIntegrity(task task.ReceivePieceTask, redundancyIdx int32) (*corespdb.IntegrityMeta, error) {
+	object := task.GetObjectInfo()
+	if task.GetBucketMigration() {
+		// the one of an update can still be the pending one after the seal
+		sealed, err := r.baseApp.GfSpDB().GetSealedIntegrity(object, redundancyIdx)
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return sealed, err
+		}
+	}
+	stored, err := r.baseApp.GfSpDB().GetPendingIntegrity(object, redundancyIdx)
+	if object.GetIsUpdating() && errors.Is(err, gorm.ErrRecordNotFound) {
+		// it is the one of the object once the update is sealed
+		stored, err = r.baseApp.GfSpDB().GetObjectIntegrity(object.Id.Uint64(), redundancyIdx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// one whose version is not recorded counts for a new or sealed object, not for an update
+	if stored.Version != object.GetVersion() && (object.GetIsUpdating() || stored.Version != corespdb.UnknownVersion) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return stored, nil
+}
+
 func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task task.ReceivePieceTask) ([]byte, error) {
 	var err error
 	defer func() {
@@ -103,6 +233,7 @@ func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task ta
 	}
 	metrics.PerfReceivePieceTimeHistogram.WithLabelValues("receive_piece_server_done_push_time").Observe(time.Since(pushTime).Seconds())
 	defer r.receiveQueue.PopByKey(task.Key())
+	defer r.uploads.Lock(uploadOf(task))()
 	segmentCount := r.baseApp.PieceOp().SegmentPieceCount(task.GetObjectInfo().GetPayloadSize(),
 		task.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 	getChecksumsTime := time.Now()
@@ -241,20 +372,11 @@ func (r *ReceiveModular) HandleDoneReceivePieceTask(ctx context.Context, task ta
 // SealObjectV2, so while it is still unsealed the checksums the primary SP computed and put on
 // the task are used instead; the integrity hash of the pieces actually received must still match.
 func (r *ReceiveModular) expectedSealChecksums(ctx context.Context, task task.ReceivePieceTask, chainObjectInfo *storagetypes.ObjectInfo) ([][]byte, error) {
-	chainChecksums := chainObjectInfo.GetChecksums()
-	isUpdating := chainObjectInfo.GetIsUpdating() && !task.GetBucketMigration()
-	if isUpdating {
-		shadowObjectInfo, err := r.baseApp.Consensus().QueryShadowObjectInfo(ctx, chainObjectInfo.GetBucketName(), chainObjectInfo.GetObjectName())
-		if err != nil {
-			log.CtxErrorw(ctx, "failed to query shadow object info from chain", "task", task, "error", err)
-			return nil, err
-		}
-		if shadowObjectInfo == nil {
-			log.CtxErrorw(ctx, "shadow object info not found on chain for object under update", "task", task)
-			return nil, ErrInvalidDataChecksum
-		}
-		chainChecksums = shadowObjectInfo.GetChecksums()
+	chainChecksums, err := r.chainChecksums(ctx, task, chainObjectInfo)
+	if err != nil {
+		return nil, err
 	}
+	isUpdating := chainObjectInfo.GetIsUpdating() && !task.GetBucketMigration()
 	if len(chainChecksums) > 0 {
 		log.CtxDebugw(ctx, "verify received pieces against chain checksums", "task", task, "is_updating", isUpdating)
 		return chainChecksums, nil
@@ -267,6 +389,33 @@ func (r *ReceiveModular) expectedSealChecksums(ctx context.Context, task task.Re
 	}
 	log.CtxInfow(ctx, "no checksums on chain for delegated object yet, verify received pieces against task checksums", "task", task)
 	return task.GetObjectInfo().GetChecksums(), nil
+}
+
+// chainChecksums returns the checksums that the chain has for the received pieces: those of the shadow object for an
+// object under update, those of the object itself otherwise and for a bucket migration. It returns an error if the chain
+// has another version than the task.
+func (r *ReceiveModular) chainChecksums(ctx context.Context, task task.ReceivePieceTask, chainObjectInfo *storagetypes.ObjectInfo) ([][]byte, error) {
+	if !chainObjectInfo.GetIsUpdating() || task.GetBucketMigration() {
+		if chainObjectInfo.GetVersion() != task.GetObjectInfo().GetVersion() {
+			log.CtxErrorw(ctx, "the chain has another version of the object", "task", task, "version", chainObjectInfo.GetVersion())
+			return nil, ErrInvalidDataChecksum
+		}
+		return chainObjectInfo.GetChecksums(), nil
+	}
+	shadowObjectInfo, err := r.baseApp.Consensus().QueryShadowObjectInfo(ctx, chainObjectInfo.GetBucketName(), chainObjectInfo.GetObjectName())
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to query shadow object info from chain", "task", task, "error", err)
+		return nil, err
+	}
+	if shadowObjectInfo == nil {
+		log.CtxErrorw(ctx, "shadow object info not found on chain for object under update", "task", task)
+		return nil, ErrInvalidDataChecksum
+	}
+	if shadowObjectInfo.GetVersion() != task.GetObjectInfo().GetVersion() {
+		log.CtxErrorw(ctx, "the chain has another version of the update", "task", task, "version", shadowObjectInfo.GetVersion())
+		return nil, ErrInvalidDataChecksum
+	}
+	return shadowObjectInfo.GetChecksums(), nil
 }
 
 func (r *ReceiveModular) QueryTasks(ctx context.Context, subKey task.TKey) ([]task.Task, error) {
