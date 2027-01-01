@@ -767,22 +767,32 @@ func TestRejectedUploadKeepsTheObject(t *testing.T) {
 
 // TestRejectEndsWithTheReservation: the signer is no longer asked when the object is not reserved any more.
 func TestRejectEndsWithTheReservation(t *testing.T) {
+	errUnavailable := errors.New("unavailable")
 	for name, tc := range map[string]struct {
-		err    error // of each renewal
-		wanted time.Duration
+		err     error         // of each renewal
+		reserve time.Duration // that the manager takes for the reservation
+		renew   time.Duration // that the manager takes for the first renewal, which works then
+		wanted  time.Duration
 	}{
-		"the object is given to another upload": {err: ErrRepeatedTask, wanted: 15 * time.Second},
-		"the manager does not answer":           {err: errors.New("unavailable"), wanted: 55 * time.Second},
+		"the object is given to another upload":    {err: ErrRepeatedTask, wanted: 15 * time.Second},
+		"the manager does not answer":              {err: errUnavailable, wanted: 55 * time.Second},
+		"the manager takes a while":                {err: errUnavailable, reserve: 10 * time.Second, wanted: 45 * time.Second},
+		"the manager takes a while with a renewal": {err: errUnavailable, renew: 10 * time.Second, wanted: 70 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := newUploadBench(t)
-				var signing atomic.Bool
+				var signing, renewed atomic.Bool
 				b.onBegin = func() error {
-					if signing.Load() {
-						return tc.err
+					if !signing.Load() {
+						time.Sleep(tc.reserve)
+						return nil
 					}
-					return nil
+					if tc.renew > 0 && renewed.CompareAndSwap(false, true) {
+						time.Sleep(tc.renew)
+						return nil
+					}
+					return tc.err
 				}
 				asked := make(chan time.Duration, 8)
 				b.onSign = func(ctx context.Context) error {
