@@ -44,6 +44,8 @@ type UploadObjectProgressDB interface {
 	UpdateUploadProgress(uploadMeta *UploadObjectMeta) error
 	// GetUploadState queries the task state by object id.
 	GetUploadState(objectID uint64) (storetypes.TaskState, string, error)
+	// GetUploadProgress gets the upload object progress by object id.
+	GetUploadProgress(objectID uint64) (*UploadObjectMeta, error)
 	// GetUploadMetasToReplicate queries the latest upload_done/replicate_doing object to continue replicate.
 	// It is only used in startup.
 	GetUploadMetasToReplicate(limit int, timeout int64) ([]*UploadObjectMeta, error)

@@ -127,11 +127,11 @@ func (u *UploadModular) putPiece(ctx context.Context, task coretask.ObjectTask, 
 // dropOtherChecksums deletes the checksums that the object has from an earlier upload, if the piece is not the one that
 // they have at its place. It returns the checksums that the object still has. The checksums of the whole object stay, and
 // another piece is an error.
-func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.UploadObjectTask, stored [][]byte, segIdx uint32, checksum []byte) ([][]byte, error) {
-	if int(segIdx) >= len(stored) || bytes.Equal(stored[segIdx], checksum) {
+func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.UploadObjectTask, stored *corespdb.IntegrityMeta, segIdx uint32, checksum []byte) (*corespdb.IntegrityMeta, error) {
+	if stored == nil || int(segIdx) >= len(stored.PieceChecksumList) || bytes.Equal(stored.PieceChecksumList[segIdx], checksum) {
 		return stored, nil
 	}
-	if isWholeObject(task, stored) {
+	if isWholeObject(task.GetObjectInfo(), stored) {
 		log.CtxErrorw(ctx, "failed to upload object, a piece differs from the stored object", "segment_idx", segIdx)
 		return stored, ErrInvalidIntegrity
 	}
@@ -146,10 +146,24 @@ func (u *UploadModular) dropOtherChecksums(ctx context.Context, task coretask.Up
 	return nil, nil
 }
 
-// isWholeObject reports whether the checksums are the ones that the chain has for the object.
-func isWholeObject(task coretask.UploadObjectTask, checksums [][]byte) bool {
-	return !task.GetIsAgentUpload() && len(checksums) > 0 && bytes.Equal(hash.GenerateIntegrityHash(checksums),
-		util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex))
+// isWholeObject reports whether the checksums are the ones that the chain has for the object. The chain has none for a
+// delegated object before its seal: then those of a complete upload count, they can be on their way to the chain.
+func isWholeObject(object *storagetypes.ObjectInfo, stored *corespdb.IntegrityMeta) bool {
+	if stored == nil || len(stored.PieceChecksumList) == 0 {
+		return false
+	}
+	if len(object.GetChecksums()) == 0 {
+		return len(stored.IntegrityChecksum) != 0
+	}
+	return bytes.Equal(hash.GenerateIntegrityHash(stored.PieceChecksumList),
+		util.GetExpectedChecksum(object.GetChecksums(), piecestore.PrimarySPRedundancyIndex))
+}
+
+// matchesChain reports whether the integrity checksum is the one that the chain has for the object of the task. For a
+// delegated upload the chain can have none.
+func matchesChain(object *storagetypes.ObjectInfo, isAgentUpload bool, integrity []byte) bool {
+	return (isAgentUpload && len(object.GetChecksums()) == 0) ||
+		bytes.Equal(integrity, util.GetExpectedChecksum(object.GetChecksums(), piecestore.PrimarySPRedundancyIndex))
 }
 
 // discardPieces deletes the first pieces of the object and their checksums while the object is reserved for the task.
@@ -229,7 +243,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		pieceKey  string
 		integrity []byte
 		checksums [][]byte
-		stored    [][]byte // checksums of an earlier upload
+		stored    *corespdb.IntegrityMeta // the checksums of an earlier upload
 		reject    bool
 		readN     int
 		readSize  int
@@ -241,7 +255,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", uploadObjectTask.Info(),
 			"read_size", readSize, "error", err)
-		if (errors.Is(err, ErrPayloadSize) || errors.Is(err, ErrInvalidIntegrity)) && !isWholeObject(uploadObjectTask, stored) {
+		if (errors.Is(err, ErrPayloadSize) || errors.Is(err, ErrInvalidIntegrity)) && !isWholeObject(uploadObjectTask.GetObjectInfo(), stored) {
 			u.discardPieces(ctx, uploadObjectTask, len(checksums))
 		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
@@ -263,7 +277,8 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		return err
 	}
 	defer u.uploadQueue.PopTask(uploadObjectTask)
-	if stored, _, err = u.getPieceCheckSumListAndPieceSize(uploadObjectTask); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	stored, err = u.baseApp.GfSpDB().GetPendingIntegrity(uploadObjectTask.GetObjectInfo(), piecestore.PrimarySPRedundancyIndex)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		log.CtxErrorw(ctx, "failed to get the checksums of an earlier upload", "error", err)
 		return ErrGfSpDBWithDetail("failed to get the checksums of an earlier upload, error: " + err.Error())
 	}
@@ -303,18 +318,18 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 				}
 			}
 			integrity = hash.GenerateIntegrityHash(checksums)
-			if !uploadObjectTask.GetIsAgentUpload() {
-				expectedChecksum := util.GetExpectedChecksum(uploadObjectTask.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex)
-				if !bytes.Equal(integrity, expectedChecksum) {
-					log.CtxErrorw(ctx, "failed to put object due to check integrity hash not consistent",
-						"object_info", uploadObjectTask.GetObjectInfo(), "actual_integrity", hex.EncodeToString(integrity),
-						"expected_integrity", hex.EncodeToString(expectedChecksum))
-					err = ErrInvalidIntegrity
-					return ErrInvalidIntegrity
-				}
+			if !matchesChain(uploadObjectTask.GetObjectInfo(), uploadObjectTask.GetIsAgentUpload(), integrity) {
+				log.CtxErrorw(ctx, "failed to put object due to check integrity hash not consistent",
+					"object_info", uploadObjectTask.GetObjectInfo(), "actual_integrity", hex.EncodeToString(integrity))
+				err = ErrInvalidIntegrity
+				return ErrInvalidIntegrity
 			}
 			if uint64(readSize) != uploadObjectTask.GetObjectInfo().GetPayloadSize() {
 				log.CtxErrorw(ctx, "readSize is not equal payloadSize", "objectID", uploadObjectTask.GetObjectInfo().Id.Uint64(), "readSize", readSize, "payloadSize", uploadObjectTask.GetObjectInfo().GetPayloadSize())
+				if isWholeObject(uploadObjectTask.GetObjectInfo(), stored) {
+					err = ErrInvalidIntegrity
+					return err
+				}
 				reject = true
 				err = ErrPayloadSize
 				return err
@@ -502,10 +517,9 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 					return ErrPayloadSize
 				}
 				integrityHash := hash.GenerateIntegrityHash(pieceChecksumList)
-				expectedChecksum := util.GetExpectedChecksum(task.GetObjectInfo().GetChecksums(), piecestore.PrimarySPRedundancyIndex)
-				if !task.GetIsAgentUpload() && !bytes.Equal(integrityHash, expectedChecksum) {
+				if !matchesChain(task.GetObjectInfo(), task.GetIsAgentUpload(), integrityHash) {
 					log.CtxErrorw(ctx, "invalid integrity hash", "object_info", task.GetObjectInfo(),
-						"actual", hex.EncodeToString(integrityHash), "expected", hex.EncodeToString(expectedChecksum))
+						"actual", hex.EncodeToString(integrityHash))
 					u.discardPieces(ctx, task, len(pieceChecksumList))
 					err = ErrInvalidIntegrity
 					return ErrInvalidIntegrity

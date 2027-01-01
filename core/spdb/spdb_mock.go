@@ -929,6 +929,21 @@ func (mr *MockSPDBMockRecorder) GetUploadMetasToSealByStartTS(limit, startTimeSt
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUploadMetasToSealByStartTS", reflect.TypeOf((*MockSPDB)(nil).GetUploadMetasToSealByStartTS), limit, startTimeStamp)
 }
 
+// GetUploadProgress mocks base method.
+func (m *MockSPDB) GetUploadProgress(objectID uint64) (*UploadObjectMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetUploadProgress", objectID)
+	ret0, _ := ret[0].(*UploadObjectMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetUploadProgress indicates an expected call of GetUploadProgress.
+func (mr *MockSPDBMockRecorder) GetUploadProgress(objectID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUploadProgress", reflect.TypeOf((*MockSPDB)(nil).GetUploadProgress), objectID)
+}
+
 // GetUploadState mocks base method.
 func (m *MockSPDB) GetUploadState(objectID uint64) (types.TaskState, string, error) {
 	m.ctrl.T.Helper()
@@ -1998,6 +2013,21 @@ func (m *MockUploadObjectProgressDB) GetUploadMetasToSealByStartTS(limit int, st
 func (mr *MockUploadObjectProgressDBMockRecorder) GetUploadMetasToSealByStartTS(limit, startTimeStamp any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUploadMetasToSealByStartTS", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).GetUploadMetasToSealByStartTS), limit, startTimeStamp)
+}
+
+// GetUploadProgress mocks base method.
+func (m *MockUploadObjectProgressDB) GetUploadProgress(objectID uint64) (*UploadObjectMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetUploadProgress", objectID)
+	ret0, _ := ret[0].(*UploadObjectMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetUploadProgress indicates an expected call of GetUploadProgress.
+func (mr *MockUploadObjectProgressDBMockRecorder) GetUploadProgress(objectID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUploadProgress", reflect.TypeOf((*MockUploadObjectProgressDB)(nil).GetUploadProgress), objectID)
 }
 
 // GetUploadState mocks base method.

@@ -86,6 +86,27 @@ func (s *SpDBImpl) GetUploadState(objectID uint64) (storetypes.TaskState, string
 	return storetypes.TaskState(queryReturn.TaskState), queryReturn.ErrorDescription, nil
 }
 
+// GetUploadProgress returns the upload progress of the object. Without one, the error is gorm.ErrRecordNotFound.
+func (s *SpDBImpl) GetUploadProgress(objectID uint64) (*corespdb.UploadObjectMeta, error) {
+	progress := &UploadObjectProgressTable{}
+	if err := s.db.Take(progress, "object_id = ?", objectID).Error; err != nil {
+		return nil, fmt.Errorf("failed to query upload table: %w", err)
+	}
+	// a list that does not decode is incomplete, and does not verify
+	secondarySignatures, _ := util.StringToBytesSlice(progress.SecondarySignatures)
+	return &corespdb.UploadObjectMeta{
+		ObjectID:              progress.ObjectID,
+		TaskState:             storetypes.TaskState(progress.TaskState),
+		GlobalVirtualGroupID:  progress.GlobalVirtualGroupID,
+		SecondaryEndpoints:    util.SplitByComma(progress.SecondaryEndpoints),
+		SecondarySignatures:   secondarySignatures,
+		ErrorDescription:      progress.ErrorDescription,
+		CreateTimeStampSecond: progress.CreateTimestampSecond,
+		IsAgentUpload:         progress.IsAgentUpload,
+		ObjectUpdatedAt:       progress.ObjectUpdatedAt,
+	}, nil
+}
+
 func (s *SpDBImpl) GetUploadMetasToReplicate(limit int, timeoutSecond int64) ([]*corespdb.UploadObjectMeta, error) {
 	var (
 		result                  *gorm.DB
@@ -105,8 +126,10 @@ func (s *SpDBImpl) GetUploadMetasToReplicate(limit int, timeoutSecond int64) ([]
 			break
 		}
 		returnUploadObjectMetas = append(returnUploadObjectMetas, &corespdb.UploadObjectMeta{
-			ObjectID:      u.ObjectID,
-			IsAgentUpload: u.IsAgentUpload,
+			ObjectID:              u.ObjectID,
+			CreateTimeStampSecond: u.CreateTimestampSecond,
+			IsAgentUpload:         u.IsAgentUpload,
+			ObjectUpdatedAt:       u.ObjectUpdatedAt,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -135,11 +158,13 @@ func (s *SpDBImpl) GetUploadMetasToSeal(limit int, timeoutSecond int64) ([]*core
 			return nil, err
 		}
 		returnUploadObjectMetas = append(returnUploadObjectMetas, &corespdb.UploadObjectMeta{
-			ObjectID:             u.ObjectID,
-			GlobalVirtualGroupID: u.GlobalVirtualGroupID,
-			SecondaryEndpoints:   util.SplitByComma(u.SecondaryEndpoints),
-			SecondarySignatures:  secondarySignatures,
-			IsAgentUpload:        u.IsAgentUpload,
+			ObjectID:              u.ObjectID,
+			GlobalVirtualGroupID:  u.GlobalVirtualGroupID,
+			SecondaryEndpoints:    util.SplitByComma(u.SecondaryEndpoints),
+			SecondarySignatures:   secondarySignatures,
+			CreateTimeStampSecond: u.CreateTimestampSecond,
+			IsAgentUpload:         u.IsAgentUpload,
+			ObjectUpdatedAt:       u.ObjectUpdatedAt,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -171,6 +196,7 @@ func (s *SpDBImpl) GetUploadMetasToReplicateByStartTS(limit int, startTS int64) 
 			SecondarySignatures:   secondarySignatures,
 			CreateTimeStampSecond: u.CreateTimestampSecond,
 			IsAgentUpload:         u.IsAgentUpload,
+			ObjectUpdatedAt:       u.ObjectUpdatedAt,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -202,6 +228,7 @@ func (s *SpDBImpl) GetUploadMetasToSealByStartTS(limit int, startTS int64) ([]*c
 			SecondarySignatures:   secondarySignatures,
 			CreateTimeStampSecond: u.CreateTimestampSecond,
 			IsAgentUpload:         u.IsAgentUpload,
+			ObjectUpdatedAt:       u.ObjectUpdatedAt,
 		})
 	}
 	return returnUploadObjectMetas, nil
@@ -228,6 +255,7 @@ func (s *SpDBImpl) GetUploadMetasToRejectUnsealByRangeTS(limit int, startTS int6
 			SecondarySignatures:   secondarySignatures,
 			CreateTimeStampSecond: u.CreateTimestampSecond,
 			IsAgentUpload:         u.IsAgentUpload,
+			ObjectUpdatedAt:       u.ObjectUpdatedAt,
 		})
 	}
 	return returnUploadObjectMetas, nil

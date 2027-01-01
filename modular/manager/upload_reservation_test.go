@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -137,6 +138,7 @@ func newUploadBench(t *testing.T) *uploadBench {
 type uploadKind struct {
 	resumable, completed bool
 	offset               uint64
+	delegated            bool
 }
 
 var (
@@ -149,14 +151,14 @@ func (b *uploadBench) upload(ctx context.Context, uploader coremodule.Uploader, 
 	params := &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 8}}
 	if !kind.resumable {
 		task := &gfsptask.GfSpUploadObjectTask{}
-		task.InitUploadObjectTask(1, b.object, params, 2, false)
+		task.InitUploadObjectTask(1, b.object, params, 2, kind.delegated)
 		if err := uploader.PreUploadObject(ctx, task); err != nil {
 			return err
 		}
 		return uploader.HandleUploadObjectTask(ctx, task, body)
 	}
 	task := &gfsptask.GfSpResumableUploadObjectTask{}
-	task.InitResumableUploadObjectTask(1, b.object, params, 2, kind.completed, kind.offset, false)
+	task.InitResumableUploadObjectTask(1, b.object, params, 2, kind.completed, kind.offset, kind.delegated)
 	if err := uploader.PreResumableUploadObject(ctx, task); err != nil {
 		return err
 	}
@@ -645,6 +647,81 @@ func TestUploadOfOtherContentLeavesNoPieces(t *testing.T) {
 	}
 }
 
+// TestDelegatedUploadOfOtherContent: the chain has the checksums of the object, or gets them with the seal. Without them
+// the first complete upload counts, whatever became of its replication.
+func TestDelegatedUploadOfOtherContent(t *testing.T) {
+	otherContent := strings.Repeat("x", len(uploadPayload))
+	for name, kind := range uploadKinds {
+		kind.delegated = true
+		t.Run("checksums on chain, "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				err := b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(otherContent))
+				assert.ErrorIs(t, err, uploader.ErrInvalidIntegrity)
+				assert.Empty(t, b.pieces)
+
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+				b.assertStored(t)
+			})
+		})
+		t.Run("checksums with the seal, "+name+" after one that stopped", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				b.object.Checksums = nil
+				stopped := uploadKind{resumable: true, delegated: true}
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], stopped, strings.NewReader(otherContent[:16])))
+				require.Len(t, b.integrity.PieceChecksumList, 2)
+				if kind.resumable { // only the plain upload begins anew
+					last := kind
+					last.offset = 16
+					require.NoError(t, b.upload(t.Context(), b.uploaders[0], last, strings.NewReader(uploadPayload[16:])))
+					assert.Len(t, b.pieces, 3)
+					return
+				}
+				require.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+				b.assertStored(t)
+			})
+		})
+		for firstName, first := range uploadKinds {
+			first.delegated = true
+			t.Run("checksums with the seal, "+name+" after "+firstName, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newUploadBench(t)
+					b.object.Checksums = nil
+					require.NoError(t, b.upload(t.Context(), b.uploaders[0], first, strings.NewReader(uploadPayload)))
+					b.assertStored(t)
+					stored, pieces := b.integrity, maps.Clone(b.pieces)
+					fail := func() { // the replication or the seal fails for good
+						b.manager.replicateQueue.PopByKey((&gfsptask.GfSpUploadObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: b.object}).Key())
+						b.mux.Lock()
+						defer b.mux.Unlock()
+						b.state = types.TaskState_TASK_STATE_SEAL_OBJECT_ERROR
+					}
+
+					b.onReject = func() { t.Error("the object is rejected") }
+					for _, content := range []string{uploadPayload[:16] + "xxxxxxxx", uploadPayload[:16], ""} {
+						fail()
+						err := b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(content))
+						if kind.resumable && strings.HasPrefix(uploadPayload, content) {
+							assert.NoError(t, err, "%q", content) // the object is complete with the pieces that it has
+						} else {
+							assert.ErrorIs(t, err, uploader.ErrInvalidIntegrity, "%q", content)
+						}
+						synctest.Wait()
+						assert.Equal(t, stored, b.integrity)
+						assert.Equal(t, pieces, b.pieces)
+					}
+
+					fail()
+					require.NoError(t, b.upload(t.Context(), b.uploaders[0], kind, strings.NewReader(uploadPayload)))
+					b.assertStored(t)
+					assert.Equal(t, 1, b.manager.replicateQueue.Len())
+				})
+			})
+		}
+	}
+}
+
 // TestUploadStopsDeletingBeforeTheReservationEnds: the store hangs on the delete of a refused piece, after a renewal that
 // took 29 seconds. The time for the delete counts from before the renewal, as the reservation may.
 func TestUploadStopsDeletingBeforeTheReservationEnds(t *testing.T) {
@@ -690,22 +767,32 @@ func TestRejectedUploadKeepsTheObject(t *testing.T) {
 
 // TestRejectEndsWithTheReservation: the signer is no longer asked when the object is not reserved any more.
 func TestRejectEndsWithTheReservation(t *testing.T) {
+	errUnavailable := errors.New("unavailable")
 	for name, tc := range map[string]struct {
-		err    error // of each renewal
-		wanted time.Duration
+		err     error         // of each renewal
+		reserve time.Duration // that the manager takes for the reservation
+		renew   time.Duration // that the manager takes for the first renewal, which works then
+		wanted  time.Duration
 	}{
-		"the object is given to another upload": {err: ErrRepeatedTask, wanted: 15 * time.Second},
-		"the manager does not answer":           {err: errors.New("unavailable"), wanted: 55 * time.Second},
+		"the object is given to another upload":    {err: ErrRepeatedTask, wanted: 15 * time.Second},
+		"the manager does not answer":              {err: errUnavailable, wanted: 55 * time.Second},
+		"the manager takes a while":                {err: errUnavailable, reserve: 10 * time.Second, wanted: 45 * time.Second},
+		"the manager takes a while with a renewal": {err: errUnavailable, renew: 10 * time.Second, wanted: 70 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := newUploadBench(t)
-				var signing atomic.Bool
+				var signing, renewed atomic.Bool
 				b.onBegin = func() error {
-					if signing.Load() {
-						return tc.err
+					if !signing.Load() {
+						time.Sleep(tc.reserve)
+						return nil
 					}
-					return nil
+					if tc.renew > 0 && renewed.CompareAndSwap(false, true) {
+						time.Sleep(tc.renew)
+						return nil
+					}
+					return tc.err
 				}
 				asked := make(chan time.Duration, 8)
 				b.onSign = func(ctx context.Context) error {

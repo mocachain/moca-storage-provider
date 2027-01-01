@@ -178,21 +178,15 @@ func (m *ManageModular) pushRetriedReplicate(ctx context.Context, task task.Repl
 // the SP and the account have room for another unfinished upload. An upload of the object whose timeout is over loses the
 // object to the task. The caller holds uploadMux.
 func (m *ManageModular) takeObject(ctx context.Context, queue interface{ Push(task.Task) error }, task task.ObjectTask, accountLimit int) (err error) {
-	if _, moving := m.movingUploads[task.Key()]; moving {
-		return ErrRepeatedTask
+	putBack, err := m.freeObject(ctx, task)
+	if err != nil {
+		return err
 	}
-	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
-		if earlier := queuedTask(uploads, task.Key()); earlier != nil && earlier.Expired() && uploads.PopTask(earlier) {
-			defer func() {
-				if err != nil {
-					_ = uploads.Push(earlier) // it had this place before
-				}
-			}()
+	defer func() {
+		if err != nil {
+			putBack()
 		}
-	}
-	if m.TaskUploading(ctx, task) {
-		return ErrRepeatedTask
-	}
+	}()
 	if !m.hasUploadRoom(m.maxUploadObjectNumber, func(string) bool { return true }) {
 		return ErrExceedTask
 	}
@@ -204,6 +198,41 @@ func (m *ManageModular) takeObject(ctx context.Context, queue interface{ Push(ta
 		return ErrExceedTask
 	}
 	return err
+}
+
+// freeObject returns an error if another task has the object, also one that is between two queues. An upload of the object
+// whose timeout is over is taken out of its queue, putBack undoes that. The caller holds uploadMux.
+func (m *ManageModular) freeObject(ctx context.Context, t task.Task) (putBack func(), err error) {
+	if _, moving := m.movingUploads[t.Key()]; moving {
+		return nil, ErrRepeatedTask
+	}
+	var undo []func()
+	putBack = func() {
+		for _, f := range undo {
+			f()
+		}
+	}
+	for _, uploads := range []taskqueue.TQueueOnStrategy{m.uploadQueue, m.resumableUploadQueue} {
+		if earlier := queuedTask(uploads, t.Key()); earlier != nil && earlier.Expired() && uploads.PopTask(earlier) {
+			undo = append(undo, func() { _ = uploads.Push(earlier) }) // it had this place before
+		}
+	}
+	if m.TaskUploading(ctx, t) {
+		putBack()
+		return nil, ErrRepeatedTask
+	}
+	return putBack, nil
+}
+
+// holdObject keeps the object of the task for the caller until the returned func is called, unless another task has it. An
+// upload of the object whose timeout is over loses the object.
+func (m *ManageModular) holdObject(ctx context.Context, task task.ObjectTask) (release func(), err error) {
+	m.uploadMux.Lock()
+	defer m.uploadMux.Unlock()
+	if _, err = m.freeObject(ctx, task); err != nil {
+		return nil, err
+	}
+	return m.keepObject(task), nil
 }
 
 // endUpload takes the task out of the queue. A failed task gets its error recorded, unless it has lost its object: it keeps

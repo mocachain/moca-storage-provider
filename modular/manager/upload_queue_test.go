@@ -372,6 +372,22 @@ func TestManageModular_RetriesAReplicateTaskWithoutAnotherTaskOfTheObject(t *tes
 	})
 }
 
+// An upload whose timeout is over keeps its place if the next one of the object is refused.
+func TestManageModular_KeepsAnExpiredUploadWhenTheNextOneIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		m, _ := configuredManager(t, gfspconfig.ParallelConfig{GlobalUploadObjectParallel: 1})
+		inParts := &gfsptask.GfSpResumableUploadObjectTask{}
+		inParts.InitResumableUploadObjectTask(1, uploadOf("a", 1).GetObjectInfo(), uploadOf("a", 1).GetStorageParams(), 600, false, 0, false)
+		require.NoError(t, m.HandleCreateResumableUploadObjectTask(ctx, inParts))
+		time.Sleep(601 * time.Second)
+		require.NoError(t, startUpload(m, "b", 2))
+
+		assert.Error(t, startUpload(m, "a", 1), "the queue is full")
+		assert.Equal(t, 1, m.resumableUploadQueue.Len())
+	})
+}
+
 // The retry of a replication leaves the upload record as it is, also when a seal task has the object: the record keeps the
 // gvg of its signatures.
 func TestTaskRetryScheduler_LeavesTheRecordOfAReplication(t *testing.T) {
