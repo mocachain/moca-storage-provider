@@ -4,6 +4,30 @@
 
 BUGFIXES
 
+* [#310](https://github.com/mocachain/moca-storage-provider/pull/310)  fix(gfspapp): set the context of the app before its signal handler starts
+* [#309](https://github.com/mocachain/moca-storage-provider/pull/309)  fix(blocksyncer): index the start and the end of an object update
+* [#304](https://github.com/mocachain/moca-storage-provider/pull/304)  fix(gc): clean up deleted objects by their id, from a saved block
+* [#297](https://github.com/mocachain/moca-storage-provider/pull/297)  fix(spdb): keep the checksums and pieces of an object with its version; `[GC] GCStaleVersionKeepTime` (default 3600 seconds)
+* [#291](https://github.com/mocachain/moca-storage-provider/pull/291)  fix(p2p): check the sender of approval and ping messages in one place
+* [#289](https://github.com/mocachain/moca-storage-provider/pull/289)  fix(bsdb): evaluate permission policies with the chain's Policy.Eval
+* [#287](https://github.com/mocachain/moca-storage-provider/pull/287)  fix(gater): check and charge every download the same way
+* [#286](https://github.com/mocachain/moca-storage-provider/pull/286)  fix(blocksyncer): store every member of a group renewal
+* [#284](https://github.com/mocachain/moca-storage-provider/pull/284)  fix(gfspapp): add the recovery interceptors to the gRPC server
+* [#283](https://github.com/mocachain/moca-storage-provider/pull/283)  fix(uploader): handle objects without checksums
+* [#282](https://github.com/mocachain/moca-storage-provider/pull/282)  fix(blocksyncer): keep an expiration at the Unix epoch apart from no expiration
+* [#281](https://github.com/mocachain/moca-storage-provider/pull/281)  fix(manager): retry every upload past the seal window and cap the backoff
+* [#280](https://github.com/mocachain/moca-storage-provider/pull/280)  fix(bsdb): compare object, group and folder names byte by byte
+* [#279](https://github.com/mocachain/moca-storage-provider/pull/279)  fix(manager): complete a family swap out after its last group
+* [#278](https://github.com/mocachain/moca-storage-provider/pull/278)  fix(executor): check the group on the chain before the cleanup of a slot
+* [#277](https://github.com/mocachain/moca-storage-provider/pull/277)  fix(gater): use the chain's visibility rule for objects
+* [#276](https://github.com/mocachain/moca-storage-provider/pull/276)  fix(bsdb): look up a public object by name with the shared visibility filter
+* [#275](https://github.com/mocachain/moca-storage-provider/pull/275)  fix(gfspvgmgr): keep the group manager working after a failed query or deposit
+* [#274](https://github.com/mocachain/moca-storage-provider/pull/274)  fix(gfsptask): size tasks by segment and wait before a refused task is offered again
+* [#273](https://github.com/mocachain/moca-storage-provider/pull/273)  fix(executor): count the pieces of a mismatched object by segment size
+* [#272](https://github.com/mocachain/moca-storage-provider/pull/272)  fix(executor): send every checksum when a seal of a delegated upload is retried
+* [#271](https://github.com/mocachain/moca-storage-provider/pull/271)  fix(sqldb): keep the agent-upload flag on replicate and seal metas read back
+* [#270](https://github.com/mocachain/moca-storage-provider/pull/270)  fix(rpc): close idle chain connections before the node does
+* [#265](https://github.com/mocachain/moca-storage-provider/pull/265)  fix(p2p): use only the TCP transport for the libp2p host
 * [#247](https://github.com/mocachain/moca-storage-provider/pull/247)  fix(dockerup): the docker-compose `init` service now generates the SP configs and creates their databases
 * [#231](https://github.com/mocachain/moca-storage-provider/pull/231)  fix(signer): end EVM pending rows and blocked outcomes the chain decides, so one unconfirmed transaction no longer stops every other transaction of the key. A transaction included with a failure code and no receipt is deleted (the operation may be signed again); a used nonce with nothing found, or a transaction dropped from the mempool and refused, becomes `blocked_unknown` for that operation only and the key signs from the chain nonce; a `blocked_unknown` outcome is settled when its receipt appears or another transaction of the signer uses its nonce. The checks change nothing unless the EVM RPC serves the signer's EVM chain id, and use Cosmos transactions only from a CometBFT RPC serving its chain; receipts are read before the optional Cosmos index, so an index error does not keep an outcome a receipt settles. `signer-evm resolve` also recognises a failed original without a receipt. The receipt read of a pending row is bounded
 * [#234](https://github.com/mocachain/moca-storage-provider/pull/234)  fix(manager): report a failed swap-out send instead of treating it as already on chain
@@ -18,10 +42,27 @@ BUGFIXES
 
 FEATURES
 
+* [#311](https://github.com/mocachain/moca-storage-provider/pull/311)  feat(signer): limit the delegated creates and updates that the operator account sends; `[Chain] DelegatedTxWindowHours`, `DelegatedTxPerAccount` and `DelegatedTxTotal` (defaults 24, 1000 and 100000)
+* [#308](https://github.com/mocachain/moca-storage-provider/pull/308)  feat(manager): plan and take over swap outs from the index
+* [#307](https://github.com/mocachain/moca-storage-provider/pull/307)  feat(manager): drive a bucket migration by its saved state
+* [#306](https://github.com/mocachain/moca-storage-provider/pull/306)  feat(gfspclient): requests between storage providers with the data of the chain; `[Task] PeerRequestTimeout` (default 60 seconds)
+* [#305](https://github.com/mocachain/moca-storage-provider/pull/305)  feat(manager): hand out tasks from their queues, in turns between accounts; `[Parallel] MaxUploadingParallelPerAccount` (default half of `GlobalMaxUploadingParallel`), a negative upload limit stops the start, `GlobalBackupTaskParallel` is not read
+* [#303](https://github.com/mocachain/moca-storage-provider/pull/303)  feat(uploader): reserve an object for one upload at a time
+* [#300](https://github.com/mocachain/moca-storage-provider/pull/300)  feat(ratelimit): look up the limit of a request by its route
+* [#299](https://github.com/mocachain/moca-storage-provider/pull/299)  feat(manager): verify a swap-in recovery and follow its reservation
+* [#298](https://github.com/mocachain/moca-storage-provider/pull/298)  feat(signer): list the senders of sign requests, and keep a record of a deleted account key; `[SignerAuth] ClientModules`
+* [#296](https://github.com/mocachain/moca-storage-provider/pull/296)  feat(signer): send EIP-1559 transactions with the maximum price as fee cap
+* [#292](https://github.com/mocachain/moca-storage-provider/pull/292)  feat(gater): timeout settings, limits by matched route and bucket host routing; `[Gateway] ReadHeaderTimeout`, `TransferTimeout` and `IdleTimeout` (defaults 10, 180 and 120 seconds)
 * [#175](https://github.com/mocachain/moca-storage-provider/pull/175)  feat(gater): a signed request carrying `X-Gnfd-Nonce` (32 hexadecimal characters) is accepted once until its signed expiry, across all gateway instances: the gateway claims the account/nonce pair in the new SPDB table `auth_nonce_claims` (created at startup, expired claims removed hourly), claims nothing for an expiry that has passed or lies more than 7 days ahead, and fails closed when SPDB is unavailable, with gateway errors 50046-50049; a signed GET these checks refuse is not served, even for a public object. `[Gateway] RequireAuthNonce` (default false) rejects signed requests without a nonce; enable it only after every signed client sends one. Pre-signed GET URLs without a nonce keep working; one with a nonce is single-use, for a public object too, since the gateway authenticates the URL before the public read, and takes its nonce and expiry from the signed query only. Pins moca-common with the nonce header in request signing (MOCA-881)
 
 IMPROVEMENTS
 
+* [#295](https://github.com/mocachain/moca-storage-provider/pull/295)  refactor(blocksyncer): write policies, folders and copied objects in SQL
+* [#293](https://github.com/mocachain/moca-storage-provider/pull/293)  refactor(gater): one rule for the pieces that other storage providers read
+* [#290](https://github.com/mocachain/moca-storage-provider/pull/290)  perf(signer): send seals while earlier ones wait for their block; `[Chain] EvmSealsInFlight` (default 8, 1 sends one at a time)
+* [#288](https://github.com/mocachain/moca-storage-provider/pull/288)  perf(signer): send the next seal sooner after the one before it; `[Chain] EvmReceiptPollIntervalMs` (default 300)
+* [#261](https://github.com/mocachain/moca-storage-provider/pull/261)  build(docker): build the image from the committed go.mod and go.sum
+* [#257](https://github.com/mocachain/moca-storage-provider/pull/257)  build: bump the Go toolchain to 1.26.12
 * [#255](https://github.com/mocachain/moca-storage-provider/pull/255)  ci: move the GitHub Actions workflows off deprecated Node runtimes to the newest node24 releases and pin every action to a full commit SHA; the buf setup and lint actions become `bufbuild/buf-action`
 * [#249](https://github.com/mocachain/moca-storage-provider/pull/249)  chore: ignore `.release-env`, the file the release workflow writes before `make release`, so release builds no longer stamp the version as modified (`+dirty`) and a local `make release` cannot leave the file for `git add`
 * [#253](https://github.com/mocachain/moca-storage-provider/pull/253)  ci(goreleaser): build and publish the tag being released, also when another tag points at the same commit
