@@ -16,7 +16,7 @@ import (
 var mockErr = errors.New("mock error")
 
 func setup(t *testing.T) *UploadModular {
-	return &UploadModular{baseApp: &gfspapp.GfSpBaseApp{}}
+	return &UploadModular{baseApp: &gfspapp.GfSpBaseApp{}, maxRejectsPerAccount: DefaultMaxRejectingParallelPerAccount}
 }
 
 func TestUploadModular_Name(t *testing.T) {

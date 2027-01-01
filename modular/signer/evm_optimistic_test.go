@@ -245,10 +245,23 @@ func (env *flightEnv) seal(object string) *flightCall {
 }
 
 func (env *flightEnv) reject(object string) *flightCall {
-	c, ctx := env.client, scenarioCtx(env.t)
+	return env.rejectCtx(scenarioCtx(env.t), object)
+}
+
+func (env *flightEnv) rejectCtx(ctx context.Context, object string) *flightCall {
+	c := env.client
 	return env.call("reject "+object, func() (string, error) {
 		return c.RejectUnSealObjectEvm(ctx, SignSeal, &storagetypes.MsgRejectSealObject{BucketName: "bucket", ObjectName: object})
 	})
+}
+
+// rejectSent rejects the object and waits until the transaction is sent.
+func (env *flightEnv) rejectSent(object string) *flightCall {
+	env.t.Helper()
+	before := len(env.sentNonces())
+	call := env.reject(object)
+	env.eventually(object+" is rejected", func() bool { return len(env.sentNonces()) > before })
+	return call
 }
 
 // sealSent requests a seal and waits until the node was sent one more
@@ -973,7 +986,7 @@ func TestSealsInFlightHandOverIsOneStep(t *testing.T) {
 	env := newFlightEnv(t, 8)
 	st := env.client.evm
 	row := pendingRecord{ID: 1, Scope: SignSeal, Operation: ethcmn.Hash{1}, TxHash: ethcmn.Hash{2}}
-	flight := st.flights.add(row, "bucket/a", false)
+	flight := st.flights.add(row, "bucket/a", false, false)
 	st.flights.mu.Lock()
 	unlock := sync.OnceFunc(st.flights.mu.Unlock)
 	defer unlock()
@@ -998,31 +1011,104 @@ func TestSealsInFlightHandOverIsOneStep(t *testing.T) {
 	}
 }
 
-func TestSealsInFlightRejectRunsAlone(t *testing.T) {
-	env := newFlightEnv(t, 8)
+func TestSealsInFlightRejects(t *testing.T) {
+	env := newFlightEnv(t, 4)
 	a := env.sealSent("a")
-	reject := env.reject("x")
-	env.eventually("the reject waits", func() bool {
-		env.client.evm.flights.mu.Lock()
-		defer env.client.evm.flights.mu.Unlock()
-		return env.client.evm.flights.alone == 1
-	})
-	b := env.seal("b")
-	env.quiet("a reject waits for the account")
+	x, y := env.rejectSent("x"), env.rejectSent("y")
+	z := env.reject("z")
+	env.quiet("half of the transactions in flight are rejects")
+	b := env.sealSent("b")
+	env.requireSent(7, 8, 9, 10)
+	if len(env.store.optimisticRows()) != 4 || len(env.store.pendingRows()) != 0 {
+		t.Fatal("the rejects are not in flight")
+	}
+	env.mine(2)
+	a.ok()
+	if nonce := x.ok(); nonce != 8 {
+		t.Fatalf("the reject of x took nonce %d", nonce)
+	}
+	env.eventually("z is rejected", func() bool { return len(env.sentNonces()) == 5 })
+	env.mineAll()
+	for _, call := range []*flightCall{y, b, z} {
+		call.ok()
+	}
+	env.requireNoRows()
+}
+
+func TestSealsInFlightOneRejectWithASmallLimit(t *testing.T) {
+	for _, limit := range []uint64{2, 3} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			env := newFlightEnv(t, limit)
+			x := env.rejectSent("x")
+			y := env.reject("y")
+			env.quiet("one reject is in flight")
+			a := env.sealSent("a")
+			env.mineAll()
+			x.ok()
+			a.ok()
+			env.eventually("y is rejected", func() bool { return len(env.sentNonces()) == 3 })
+			env.mineAll()
+			y.ok()
+			env.requireNoRows()
+		})
+	}
+}
+
+func TestSealsInFlightRevertedReject(t *testing.T) {
+	env := newFlightEnv(t, 4)
+	a, x, b := env.sealSent("a"), env.rejectSent("x"), env.sealSent("b")
+	env.node.setReceiptStatus(env.node.sentTx(t, 1).Hash(), ethtypes.ReceiptStatusFailed)
 	env.mineAll()
 	a.ok()
-	env.eventually("the reject is sent", func() bool { return len(env.sentNonces()) == 2 })
-	if len(env.store.pendingRows()) != 1 || len(env.store.optimisticRows()) != 0 {
-		t.Fatal("the reject is not the only transaction")
-	}
-	env.quiet("the reject is pending")
-	env.mineAll()
-	if nonce := reject.ok(); nonce != 8 {
-		t.Fatalf("the reject took nonce %d", nonce)
-	}
-	env.eventually("b is sent", func() bool { return len(env.sentNonces()) == 3 })
-	env.mineAll()
 	b.ok()
+	x.fails("failed in block")
+	env.requireNoRows()
+}
+
+// A reject whose request leaves before its turn is not sent.
+func TestSealsInFlightRejectLeavesBeforeItsTurn(t *testing.T) {
+	for _, limit := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			env := newFlightEnv(t, limit)
+			x := env.rejectSent("x")
+			ctx, cancel := context.WithCancel(scenarioCtx(t))
+			y := env.rejectCtx(ctx, "y")
+			env.quiet("x has no receipt")
+			cancel()
+			env.mineAll()
+			x.ok()
+			y.fails("context canceled")
+			env.quiet("y has left")
+			env.requireSent(7)
+			env.requireNoRows()
+		})
+	}
+}
+
+func TestSealsInFlightRejectOfAnObjectWithASeal(t *testing.T) {
+	env := newFlightEnv(t, 4)
+	seal := env.sealSent("a")
+	reject := env.reject("a")
+	env.quiet("the object has a transaction in flight")
+	env.mineAll()
+	seal.ok()
+	env.eventually("a is rejected", func() bool { return len(env.sentNonces()) == 2 })
+	env.mineAll()
+	reject.ok()
+	env.requireNoRows()
+}
+
+func TestSealsInFlightRejectsWithLimitOne(t *testing.T) {
+	env := newFlightEnv(t, 1)
+	reject := env.reject("x")
+	env.eventually("x is rejected", func() bool { return len(env.sentNonces()) == 1 })
+	a := env.seal("a")
+	env.quiet("the reject has no receipt")
+	env.mineAll()
+	reject.ok()
+	env.eventually("a is sent", func() bool { return len(env.sentNonces()) == 2 })
+	env.mineAll()
+	a.ok()
 	env.requireNoRows()
 }
 

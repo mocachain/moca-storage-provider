@@ -54,6 +54,8 @@ const (
 	// pieceTimeout bounds the renewal of the reservation and the write of one piece after it, so that the write ends
 	// before the object can go to another upload.
 	pieceTimeout = 45 * time.Second
+	// renewInterval is how often the reservation is prolonged while an object is rejected on chain.
+	renewInterval = 15 * time.Second
 	// managerTimeout bounds one call to the manager.
 	managerTimeout = 30 * time.Second
 )
@@ -244,7 +246,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_end_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
-		if reject {
+		if reject && u.beginReject(ctx, uploadObjectTask) {
 			go u.rejectCreateObject(ctx, copyTask(uploadObjectTask))
 			return
 		}
@@ -407,7 +409,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", task.Info(),
 			"read_size", readSize, "error", err)
-		if reject {
+		if reject && u.beginReject(ctx, task) {
 			go u.rejectCreateObject(ctx, copyTask(task))
 			return
 		}
@@ -494,6 +496,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				}
 				if task.GetObjectInfo().GetPayloadSize() > 0 && pieceSize != task.GetObjectInfo().GetPayloadSize() {
 					log.CtxErrorw(ctx, "payload size error", "expected", pieceSize, "actual", task.GetObjectInfo().GetPayloadSize())
+					u.discardPieces(ctx, task, len(pieceChecksumList))
 					reject = true
 					err = ErrPayloadSize
 					return ErrPayloadSize
@@ -621,44 +624,113 @@ func copyTask(task coretask.ObjectTask) coretask.ObjectTask {
 	return task
 }
 
+// beginReject reports whether the object may be rejected now: the SP rejects a limited number of objects of one owner at a
+// time. An object that is not rejected can be uploaded again. endReject follows when it is rejected.
+func (u *UploadModular) beginReject(ctx context.Context, task coretask.ObjectTask) bool {
+	u.rejectsMux.Lock()
+	defer u.rejectsMux.Unlock()
+	owner := task.GetObjectInfo().GetOwner()
+	if u.rejects[owner] >= u.maxRejectsPerAccount {
+		log.CtxWarnw(ctx, "the object is not rejected, too many objects of its owner are being rejected", "object_id", task.GetObjectInfo().Id,
+			"owner", owner, "limit", u.maxRejectsPerAccount)
+		return false
+	}
+	if u.rejects == nil {
+		u.rejects = make(map[string]int)
+	}
+	u.rejects[owner]++
+	return true
+}
+
+func (u *UploadModular) endReject(task coretask.ObjectTask) {
+	u.rejectsMux.Lock()
+	defer u.rejectsMux.Unlock()
+	owner := task.GetObjectInfo().GetOwner()
+	if u.rejects[owner]--; u.rejects[owner] == 0 {
+		delete(u.rejects, owner)
+	}
+}
+
 // rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload.
 // It goes on after the request has ended, and keeps the object reserved until the chain has rejected it.
 func (u *UploadModular) rejectCreateObject(ctx context.Context, task coretask.ObjectTask) {
 	ctx = context.WithoutCancel(ctx)
+	defer u.endReject(task)
 	defer u.endUpload(ctx, task, true)
 	objectInfo := task.GetObjectInfo()
-	rejectUnSealObjectMsg := &storagetypes.MsgRejectSealObject{
-		BucketName: objectInfo.GetBucketName(),
-		ObjectName: objectInfo.GetObjectName(),
-	}
-
 	var err error
-
-	for i := 0; i < RejectUnSealObjectRetry; i++ {
+	for range RejectUnSealObjectRetry {
+		start := time.Now()
 		if err = u.reserveObject(ctx, task); isRefused(err) {
 			break
 		} else if err != nil {
 			continue
 		}
-		_, err = u.baseApp.GfSpClient().RejectUnSealObject(ctx, rejectUnSealObjectMsg)
-		if err != nil {
-			time.Sleep(RejectUnSealObjectTimeout * time.Second)
-		} else {
+		if err = u.rejectOnChain(ctx, task, start); err == nil {
 			log.CtxDebugw(ctx, "succeed to reject unseal object", "objectID", objectInfo.Id.Uint64())
-			reject, err := u.baseApp.Consensus().ListenRejectUnSealObject(ctx, objectInfo.Id.Uint64(), DefaultListenRejectUnSealTimeoutHeight)
-			if err != nil {
-				log.CtxErrorw(ctx, "failed to reject unseal object", "error", err, "objectID", objectInfo.Id.Uint64())
-				continue
-			}
-			if !reject {
-				log.CtxErrorw(ctx, "failed to reject unseal object", "objectID", objectInfo.Id.Uint64())
-				continue
-			}
-			break
+			return
 		}
-	}
-	if err != nil {
 		log.CtxErrorw(ctx, "failed to reject unseal object", "error", err, "objectID", objectInfo.Id.Uint64())
-		return
+		time.Sleep(RejectUnSealObjectTimeout * time.Second)
+	}
+	log.CtxErrorw(ctx, "the object is not rejected", "error", err, "objectID", objectInfo.Id.Uint64())
+}
+
+// rejectOnChain rejects the object of the task, which was reserved at start, and returns when the chain has done so. The
+// object stays reserved for the task in the meantime.
+func (u *UploadModular) rejectOnChain(ctx context.Context, task coretask.ObjectTask, start time.Time) error {
+	objectInfo := task.GetObjectInfo()
+	ctx, stop := u.keepReserved(ctx, task, start)
+	defer stop()
+	if _, err := u.baseApp.GfSpClient().RejectUnSealObject(ctx, &storagetypes.MsgRejectSealObject{
+		BucketName: objectInfo.GetBucketName(),
+		ObjectName: objectInfo.GetObjectName(),
+	}); err != nil {
+		return err
+	}
+	rejected, err := u.baseApp.Consensus().ListenRejectUnSealObject(ctx, objectInfo.Id.Uint64(), DefaultListenRejectUnSealTimeoutHeight)
+	if err != nil {
+		return err
+	}
+	if !rejected {
+		return errors.New("the chain still has the object")
+	}
+	return nil
+}
+
+// keepReserved prolongs the reservation that the task got at start until stop is called. The returned context ends when
+// the object is given to another task, or shortly before the reservation does if the manager has not prolonged it. The
+// caller does not use the task before stop has returned.
+func (u *UploadModular) keepReserved(ctx context.Context, task coretask.ObjectTask, start time.Time) (reserved context.Context, stop func()) {
+	const keepTime = uploadReserveTime*time.Second - 5*time.Second
+	reserved, cancel := context.WithCancel(ctx)
+	expiry := time.AfterFunc(keepTime-time.Since(start), cancel)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reserved.Done():
+				return
+			case <-ticker.C:
+			}
+			start := time.Now()
+			err := u.reserveObject(ctx, task)
+			if err == nil {
+				expiry.Reset(keepTime - time.Since(start))
+				continue
+			}
+			log.CtxErrorw(ctx, "failed to keep the object reserved", "error", err)
+			if isRefused(err) {
+				cancel()
+			}
+		}
+	}()
+	return reserved, func() {
+		cancel()
+		<-ended
+		expiry.Stop()
 	}
 }

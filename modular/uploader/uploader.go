@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"context"
+	"sync"
 
 	"github.com/mocachain/moca-storage-provider/base/gfspapp"
 	"github.com/mocachain/moca-storage-provider/core/module"
@@ -16,6 +17,10 @@ type UploadModular struct {
 	scope                 rcmgr.ResourceScope
 	uploadQueue           taskqueue.TQueueOnStrategy
 	resumeableUploadQueue taskqueue.TQueueOnStrategy
+
+	maxRejectsPerAccount int
+	rejectsMux           sync.Mutex
+	rejects              map[string]int // number of objects of an owner that are being rejected
 }
 
 func (u *UploadModular) Name() string {

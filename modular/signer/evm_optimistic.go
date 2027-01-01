@@ -23,7 +23,9 @@ import (
 // their block, up to [Chain] EvmSealsInFlight at a time. Its evidence and a
 // row in state optimistic are committed before the send. Rows of one account
 // are sent in the order of their nonces, under the scope lock, and an object
-// has at most one of them.
+// has at most one of them. A rejected seal is sent in the same way; at most
+// half of the transactions in flight are rejected seals, so that seals always
+// find room.
 //
 // One loop per signer asks for the receipts, in the order of the nonces, every
 // EvmReceiptPollIntervalMs while a row is open, and ends the row of each
@@ -38,9 +40,7 @@ import (
 // is open the next seal reads the account nonce from the chain and sending
 // goes on.
 //
-// All other transactions keep the one pending row of their scope. A rejected
-// seal shares the seal account: it runs when no seal is open, and seals wait
-// for it.
+// All other transactions keep the one pending row of their scope.
 
 const (
 	// evmReceiptWait bounds how long a request waits for its receipt.
@@ -61,6 +61,7 @@ type evmFlight struct {
 	row pendingRecord
 	// object is "bucket/object"; empty for a row loaded from the DB.
 	object string
+	reject bool // it rejects the seal of the object
 
 	// Guarded by evmFlights.mu. err is read after done is closed.
 	waiting bool // a request waits for the result
@@ -81,8 +82,6 @@ type evmFlights struct {
 	open map[uint64]*evmFlight // by row id
 	// held: nothing is sent until no row is open and the nonce was read again.
 	held bool
-	// alone counts the requests that wait for an account without open rows.
-	alone int
 	// progressAt is when a row last ended, or the first one was opened.
 	progressAt time.Time
 	// checkedAt is when a held account was last checked.
@@ -120,7 +119,7 @@ func (f *evmFlights) notify() {
 }
 
 // add opens a flight for row. A row that is already open is left as it is.
-func (f *evmFlights) add(row pendingRecord, object string, waiting bool) *evmFlight {
+func (f *evmFlights) add(row pendingRecord, object string, reject, waiting bool) *evmFlight {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if flight, ok := f.open[row.ID]; ok {
@@ -129,7 +128,7 @@ func (f *evmFlights) add(row pendingRecord, object string, waiting bool) *evmFli
 	if len(f.open) == 0 {
 		f.progressAt = time.Now()
 	}
-	flight := &evmFlight{row: row, object: object, waiting: waiting, done: make(chan struct{})}
+	flight := &evmFlight{row: row, object: object, reject: reject, waiting: waiting, done: make(chan struct{})}
 	f.open[row.ID] = flight
 	return flight
 }
@@ -235,8 +234,7 @@ func (f *evmFlights) checkDue(now time.Time) bool {
 	return true
 }
 
-// room reports whether turn may send now. A turn with a limit of one needs an
-// account without open rows and goes before the others.
+// room reports whether turn may send now.
 func (f *evmFlights) room(turn *sealTurn) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -244,24 +242,22 @@ func (f *evmFlights) room(turn *sealTurn) bool {
 }
 
 func (f *evmFlights) roomLocked(turn *sealTurn) bool {
-	if turn.limit <= 1 {
-		return len(f.open) == 0
-	}
-	if f.alone != 0 {
-		return false
-	}
 	if len(f.open) == 0 {
 		return true
 	}
 	if f.held || uint64(len(f.open)) >= turn.limit {
 		return false
 	}
+	rejects := uint64(0)
 	for _, flight := range f.open {
 		if flight.object == turn.object {
 			return false
 		}
+		if flight.reject {
+			rejects++
+		}
 	}
-	return true
+	return !turn.reject || rejects < turn.limit/2
 }
 
 // wait returns when turn may have room, or when the lease is not held: then
@@ -286,19 +282,13 @@ func (f *evmFlights) wait(ctx context.Context, turn *sealTurn, lease *evmLease) 
 	}
 }
 
-func (f *evmFlights) waitAlone(delta int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.alone += delta
-	f.notifyLocked()
-}
-
 // sealTurn is a request's right to sign with the seal account. It holds the
 // scope lock until release.
 type sealTurn struct {
 	client *MocaChainSignClient
 	scope  SignType
 	object string
+	reject bool // the transaction rejects the seal of the object
 	// limit is how many transactions of the account may be in flight with
 	// this one; up to one means that nothing else is.
 	limit uint64
@@ -312,9 +302,9 @@ type sealTurn struct {
 // takeSealTurn waits until the seal account has room for a transaction on the
 // object and takes the scope lock.
 func (client *MocaChainSignClient) takeSealTurn(ctx context.Context, scope SignType, bucket, object string,
-	limit uint64,
+	reject bool,
 ) (*sealTurn, error) {
-	turn := &sealTurn{client: client, scope: scope, object: bucket + "/" + object, limit: limit}
+	turn := &sealTurn{client: client, scope: scope, object: bucket + "/" + object, reject: reject, limit: client.sealsInFlight}
 	if err := turn.take(ctx); err != nil {
 		return nil, err
 	}
@@ -329,10 +319,6 @@ func (turn *sealTurn) take(ctx context.Context) error {
 		return nil
 	}
 	flights := st.flights
-	if turn.limit <= 1 {
-		flights.waitAlone(1)
-		defer flights.waitAlone(-1)
-	}
 	for {
 		if err := flights.wait(ctx, turn, st.lease); err != nil {
 			return err
@@ -413,7 +399,7 @@ func (client *MocaChainSignClient) submitSealEvmTx(ctx context.Context, turn *se
 	if err != nil {
 		return "", err
 	}
-	flight := st.flights.add(row, turn.object, true)
+	flight := st.flights.add(row, turn.object, turn.reject, true)
 	if !confirmed {
 		st.flights.hold()
 	}
@@ -453,7 +439,7 @@ func (client *MocaChainSignClient) loadFlights(ctx context.Context, st *evmState
 	}
 	for _, row := range rows {
 		if row.Scope == scope {
-			st.flights.add(row, "", false)
+			st.flights.add(row, "", false, false)
 		}
 	}
 	if len(st.flights.list()) != 0 {

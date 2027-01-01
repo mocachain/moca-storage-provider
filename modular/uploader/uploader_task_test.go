@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -685,6 +686,7 @@ func TestUploadModular_HandleResumableUploadObjectTaskRejectsPayloadSizeMismatch
 			m3.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).Return(&corespdb.IntegrityMeta{
 				ObjectSize: 5,
 			}, nil).Times(2)
+			m3.EXPECT().DropPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
 			m4 := gfspclient.NewMockGfSpClientAPI(ctrl)
 			u.baseApp.SetGfSpClient(m4)
@@ -1302,5 +1304,103 @@ func TestUploadModular_PanicIsReportedAsFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Objects whose uploads are smaller than their payload size are rejected on chain, a limited number of each owner at a time.
+// Beyond it the upload only ends with its error.
+func TestUploadModular_LimitsTheRejectsOfAnOwner(t *testing.T) {
+	for name, upload := range map[string]func(u *UploadModular, object *storagetypes.ObjectInfo, data string) error{
+		"upload": func(u *UploadModular, object *storagetypes.ObjectInfo, data string) error {
+			return u.HandleUploadObjectTask(context.Background(), &gfsptask.GfSpUploadObjectTask{
+				Task: &gfsptask.GfSpTask{}, ObjectInfo: object, StorageParams: &storagetypes.Params{}, IsAgentUpload: true,
+			}, strings.NewReader(data))
+		},
+		"resumable upload": func(u *UploadModular, object *storagetypes.ObjectInfo, data string) error {
+			return u.HandleResumableUploadObjectTask(context.Background(), &gfsptask.GfSpResumableUploadObjectTask{
+				Task: &gfsptask.GfSpTask{}, ObjectInfo: object, IsAgentUpload: true, Completed: true,
+				StorageParams: &storagetypes.Params{VersionedParams: storagetypes.VersionedParams{MaxSegmentSize: 100}},
+			}, strings.NewReader(data))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := setup(t)
+				u.maxRejectsPerAccount = 2
+				u.uploadQueue, u.resumeableUploadQueue = gfsptqueue.NewGfSpTQueue("upload", 10), gfsptqueue.NewGfSpTQueue("resumable", 10)
+				ctrl := gomock.NewController(t)
+				ops, db, store := piecestore.NewMockPieceOp(ctrl), corespdb.NewMockSPDB(ctrl), piecestore.NewMockPieceStore(ctrl)
+				u.baseApp.SetPieceOp(ops)
+				u.baseApp.SetGfSpDB(db)
+				u.baseApp.SetPieceStore(store)
+				ops.EXPECT().MaxSegmentPieceSize(gomock.Any(), gomock.Any()).Return(int64(100)).AnyTimes()
+				ops.EXPECT().SegmentPieceKey(gomock.Any(), gomock.Any(), gomock.Any()).Return("piece").AnyTimes()
+				store.EXPECT().PutPiece(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+				store.EXPECT().DeletePiece(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+				pending := map[string]*corespdb.IntegrityMeta{} // by object name
+				db.EXPECT().GetPendingIntegrity(gomock.Any(), gomock.Any()).DoAndReturn(func(object *storagetypes.ObjectInfo, _ int32) (*corespdb.IntegrityMeta, error) {
+					if meta := pending[object.GetObjectName()]; meta != nil {
+						return meta, nil
+					}
+					return nil, gorm.ErrRecordNotFound
+				}).AnyTimes()
+				db.EXPECT().AppendPendingPieceChecksum(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(object *storagetypes.ObjectInfo, _ int32, checksum []byte, size uint64) error {
+						pending[object.GetObjectName()] = &corespdb.IntegrityMeta{PieceChecksumList: [][]byte{checksum}, ObjectSize: size}
+						return nil
+					}).AnyTimes()
+				db.EXPECT().DropPendingIntegrity(gomock.Any(), gomock.Any()).DoAndReturn(func(object *storagetypes.ObjectInfo, _ int32) error {
+					delete(pending, object.GetObjectName())
+					return nil
+				}).AnyTimes()
+				db.EXPECT().SetPendingIntegrity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+				db.EXPECT().SetPendingIntegrityChecksum(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+				db.EXPECT().UpdateUploadProgress(gomock.Any()).Return(nil).AnyTimes()
+
+				client, chain := gfspclient.NewMockGfSpClientAPI(ctrl), consensus.NewMockConsensus(ctrl)
+				u.baseApp.SetGfSpClient(client)
+				u.baseApp.SetConsensus(chain)
+				expectReservation(client)
+				var mux sync.Mutex
+				var ended, rejected []string // the objects whose upload has ended, and the ones that are rejected
+				client.EXPECT().ReportTask(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.Task) error {
+					mux.Lock()
+					defer mux.Unlock()
+					if task.Error() != nil {
+						ended = append(ended, task.(coretask.ObjectTask).GetObjectInfo().GetObjectName())
+					}
+					return nil
+				}).AnyTimes()
+				sent := make(chan struct{})
+				client.EXPECT().RejectUnSealObject(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, msg *storagetypes.MsgRejectSealObject) (string, error) {
+					mux.Lock()
+					rejected = append(rejected, msg.GetObjectName())
+					mux.Unlock()
+					<-sent
+					return "hash", nil
+				}).AnyTimes()
+				chain.EXPECT().ListenRejectUnSealObject(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
+				short := func(id uint64, owner, object string) {
+					err := upload(u, &storagetypes.ObjectInfo{Id: sdkmath.NewUint(id), Owner: owner, ObjectName: object, PayloadSize: 50}, "short")
+					require.ErrorIs(t, err, ErrPayloadSize)
+					synctest.Wait()
+				}
+				short(1, "a", "a1")
+				short(2, "a", "a2")
+				short(3, "a", "a3")
+				short(4, "b", "b1")
+				require.Equal(t, []string{"a1", "a2", "b1"}, rejected)
+				require.Equal(t, []string{"a3"}, ended)
+
+				close(sent)
+				synctest.Wait()
+				require.ElementsMatch(t, []string{"a3", "a1", "a2", "b1"}, ended)
+				require.Empty(t, u.rejects)
+				short(3, "a", "a3")
+				require.Equal(t, []string{"a1", "a2", "b1", "a3"}, rejected)
+				require.NoError(t, upload(u, &storagetypes.ObjectInfo{Id: sdkmath.NewUint(3), Owner: "a", ObjectName: "a3", PayloadSize: 50}, strings.Repeat("x", 50)))
+			})
+		})
 	}
 }
