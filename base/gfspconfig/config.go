@@ -362,7 +362,9 @@ type ParallelConfig struct {
 	GlobalGCMetaParallel               int `comment:"optional"`
 	GlobalGCStaleVersionObjectParallel int `comment:"optional"`
 
-	UploadObjectParallelPerNode         int   `comment:"optional"`
+	UploadObjectParallelPerNode int `comment:"optional"`
+	// objects of one owner that the SP rejects on chain at a time because their uploads were smaller than the payload size
+	MaxRejectingParallelPerAccount      int   `comment:"optional"`
 	ReceivePieceParallelPerNode         int   `comment:"optional"`
 	DownloadObjectParallelPerNode       int   `comment:"optional"`
 	ChallengePieceParallelPerNode       int   `comment:"optional"`

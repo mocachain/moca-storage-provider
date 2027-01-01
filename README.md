@@ -421,6 +421,8 @@ GlobalSyncConsensusInfoInterval = 0
 # optional
 UploadObjectParallelPerNode = 0
 # optional
+MaxRejectingParallelPerAccount = 0
+# optional
 ReceivePieceParallelPerNode = 0
 # optional
 DownloadObjectParallelPerNode = 0

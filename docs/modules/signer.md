@@ -121,7 +121,8 @@ time; 1 sends a seal only after the receipt of the one before.
   [chain evidence](../signer-evm-disposition.md#automatic-disposition-by-the-signer), or sends the same
   bytes again, in the order of the nonces. When no row is open it reads the account nonce from the chain
   and goes on.
-- A rejected seal uses the same account. It waits until no seal is in flight, and new seals wait for it.
+- A rejected seal is sent in the same way. At most half of `EvmSealsInFlight` are rejected seals, so that seals
+  always find room.
 - The transactions go to the first `[Chain] RpcAddress`, which should name one node. A node refuses a
   nonce until it has the one before, so with several nodes behind the address the account stops and
   settles its open rows each time a seal reaches another node first.
@@ -131,8 +132,8 @@ time; 1 sends a seal only after the receipt of the one before.
 
 The operator and gc accounts always wait for the receipt.
 
-Versions without `EvmSealsInFlight` do not know the state `optimistic`: they refuse to seal the objects
-of such rows again and cannot remove the rows. Before going back to one, set `EvmSealsInFlight = 1`,
+Versions without `EvmSealsInFlight` do not know the state `optimistic`: they refuse to seal or
+reject the objects of such rows again and cannot remove the rows. Before going back to one, set `EvmSealsInFlight = 1`,
 restart, and wait until `moca-sp signer-evm list` shows no optimistic row. If rows are left, a later
 upgrade settles them.
 

@@ -244,7 +244,7 @@ func (u *UploadModular) HandleUploadObjectTask(ctx context.Context, uploadObject
 		}
 		uploadObjectTask.AppendLog("uploader-report-upload-task")
 		metrics.PerfPutObjectTime.WithLabelValues("uploader_put_object_end_from_task_create").Observe(time.Since(time.Unix(uploadObjectTask.GetCreateTime(), 0)).Seconds())
-		if reject {
+		if reject && u.beginReject(ctx, uploadObjectTask) {
 			go u.rejectCreateObject(ctx, copyTask(uploadObjectTask))
 			return
 		}
@@ -407,7 +407,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 		}
 		log.CtxDebugw(ctx, "finished to read data from stream", "info", task.Info(),
 			"read_size", readSize, "error", err)
-		if reject {
+		if reject && u.beginReject(ctx, task) {
 			go u.rejectCreateObject(ctx, copyTask(task))
 			return
 		}
@@ -494,6 +494,7 @@ func (u *UploadModular) HandleResumableUploadObjectTask(ctx context.Context, tas
 				}
 				if task.GetObjectInfo().GetPayloadSize() > 0 && pieceSize != task.GetObjectInfo().GetPayloadSize() {
 					log.CtxErrorw(ctx, "payload size error", "expected", pieceSize, "actual", task.GetObjectInfo().GetPayloadSize())
+					u.discardPieces(ctx, task, len(pieceChecksumList))
 					reject = true
 					err = ErrPayloadSize
 					return ErrPayloadSize
@@ -621,10 +622,38 @@ func copyTask(task coretask.ObjectTask) coretask.ObjectTask {
 	return task
 }
 
+// beginReject reports whether the object may be rejected now: the SP rejects a limited number of objects of one owner at a
+// time. An object that is not rejected can be uploaded again. endReject follows when it is rejected.
+func (u *UploadModular) beginReject(ctx context.Context, task coretask.ObjectTask) bool {
+	u.rejectsMux.Lock()
+	defer u.rejectsMux.Unlock()
+	owner := task.GetObjectInfo().GetOwner()
+	if u.rejects[owner] >= u.maxRejectsPerAccount {
+		log.CtxWarnw(ctx, "the object is not rejected, too many objects of its owner are being rejected", "object_id", task.GetObjectInfo().Id,
+			"owner", owner, "limit", u.maxRejectsPerAccount)
+		return false
+	}
+	if u.rejects == nil {
+		u.rejects = make(map[string]int)
+	}
+	u.rejects[owner]++
+	return true
+}
+
+func (u *UploadModular) endReject(task coretask.ObjectTask) {
+	u.rejectsMux.Lock()
+	defer u.rejectsMux.Unlock()
+	owner := task.GetObjectInfo().GetOwner()
+	if u.rejects[owner]--; u.rejects[owner] == 0 {
+		delete(u.rejects, owner)
+	}
+}
+
 // rejectCreateObject reject create object when the upload task go wrong such as failed to verify the object payload.
 // It goes on after the request has ended, and keeps the object reserved until the chain has rejected it.
 func (u *UploadModular) rejectCreateObject(ctx context.Context, task coretask.ObjectTask) {
 	ctx = context.WithoutCancel(ctx)
+	defer u.endReject(task)
 	defer u.endUpload(ctx, task, true)
 	objectInfo := task.GetObjectInfo()
 	rejectUnSealObjectMsg := &storagetypes.MsgRejectSealObject{

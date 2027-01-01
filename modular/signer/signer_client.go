@@ -424,7 +424,7 @@ func (client *MocaChainSignClient) SealObjectEvm(ctx context.Context, scope Sign
 		return "", err
 	}
 
-	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), client.sealsInFlight)
+	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), false)
 	if err != nil {
 		return "", failedWith(ErrSealObjectOnChain, err)
 	}
@@ -570,7 +570,7 @@ func (client *MocaChainSignClient) RejectUnSealObjectEvm(ctx context.Context, sc
 		return "", err
 	}
 
-	turn, err := client.takeSealTurn(ctx, scope, rejectObject.GetBucketName(), rejectObject.GetObjectName(), 1)
+	turn, err := client.takeSealTurn(ctx, scope, rejectObject.GetBucketName(), rejectObject.GetObjectName(), true)
 	if err != nil {
 		return "", failedWith(ErrRejectUnSealObjectOnChain, err)
 	}
@@ -3363,7 +3363,7 @@ func (client *MocaChainSignClient) SealObjectV2Evm(ctx context.Context, scope Si
 		return "", err
 	}
 
-	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), client.sealsInFlight)
+	turn, err := client.takeSealTurn(ctx, scope, sealObject.GetBucketName(), sealObject.GetObjectName(), false)
 	if err != nil {
 		return "", failedWith(ErrSealObjectOnChain, err)
 	}
