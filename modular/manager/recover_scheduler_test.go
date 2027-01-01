@@ -368,9 +368,11 @@ func TestTriggerRecoverForSuccessorSP_CompletesFamilyWithoutGVGs(t *testing.T) {
 
 	con := consensus.NewMockConsensus(ctrl)
 	m.baseApp.SetConsensus(con)
+	m.recoveriesResumed = true
+	con.EXPECT().QuerySwapInInfo(gomock.Any(), uint32(1), uint32(0)).Return(&types1.SwapInInfo{SuccessorSpId: 1, TargetSpId: 3}, nil)
 	con.EXPECT().QueryVirtualGroupFamily(gomock.Any(), gomock.Any()).Return(&types1.GlobalVirtualGroupFamily{
 		Id:                    1,
-		PrimarySpId:           1,
+		PrimarySpId:           3,
 		GlobalVirtualGroupIds: []uint32{},
 	}, nil).AnyTimes()
 

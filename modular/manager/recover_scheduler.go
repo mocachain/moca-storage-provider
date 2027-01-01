@@ -92,6 +92,43 @@ func slotOf(g *spdb.RecoverGVGStats) recoverySlot {
 	return recoverySlot{gvgID: g.VirtualGroupID}
 }
 
+// checkReservation returns an error unless this SP has reserved the slot, and it is the one with the redundancy index.
+func (m *ManageModular) checkReservation(ctx context.Context, slot recoverySlot, redundancyIndex int32) error {
+	spID, err := m.getSPID()
+	if err != nil {
+		return err
+	}
+	swapIn, err := m.baseApp.Consensus().QuerySwapInInfo(ctx, slot.vgfID, slot.gvgID)
+	if err != nil {
+		return err
+	}
+	if swapIn.GetSuccessorSpId() != spID {
+		return fmt.Errorf("the slot is reserved by sp %d", swapIn.GetSuccessorSpId())
+	}
+	named, err := m.namesSlot(ctx, swapIn, slot, redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if !named {
+		return fmt.Errorf("sp %d, whose slot is reserved, does not have the redundancy index %d", swapIn.GetTargetSpId(), redundancyIndex)
+	}
+	return nil
+}
+
+// namesSlot reports whether the target SP of the swap-in has, on chain, the slot with the redundancy index. A family has
+// only its primary slot. No SP has a slot of a GVG that the chain no longer has.
+func (m *ManageModular) namesSlot(ctx context.Context, swapIn *types2.SwapInInfo, slot recoverySlot, redundancyIndex int32) (bool, error) {
+	if slot.vgfID != types2.NoSpecifiedFamilyID {
+		return m.holdsSlot(ctx, slot.vgfID, slot.gvgID, swapIn.GetTargetSpId())
+	}
+	gvg, err := m.baseApp.Consensus().QueryGlobalVirtualGroup(ctx, slot.gvgID)
+	if err != nil && !strings.Contains(err.Error(), "global virtual group not exist") {
+		return false, err
+	}
+	index := slices.Index(gvg.GetSecondarySpIds(), swapIn.GetTargetSpId())
+	return index >= 0 && int32(index) == redundancyIndex, nil
+}
+
 // listRecoverGVGStats returns the recovery progress records of the slot.
 func (m *ManageModular) listRecoverGVGStats(vgfID, gvgID uint32) ([]*spdb.RecoverGVGStats, error) {
 	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
@@ -486,9 +523,10 @@ func (s *RecoverGVGScheduler) monitorBatch() {
 //
 // A GVG is marked as completed from Processed only when all objects pass the verification.
 type RecoverFailedObjectScheduler struct {
-	manager *ManageModular
-	vgfID   uint32
-	gvgID   uint32
+	manager         *ManageModular
+	vgfID           uint32
+	gvgID           uint32
+	redundancyIndex int32
 	// reservation is this SP's swap-in record of the slot as last read from the chain. It is dropped once
 	// its expiration time is more than one check behind.
 	reservation *types2.SwapInInfo
@@ -506,12 +544,13 @@ type RecoverFailedObjectScheduler struct {
 	tries map[objectVersion]int
 }
 
-func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32, verified *atomic.Uint64) *RecoverFailedObjectScheduler {
+func NewRecoverFailedObjectScheduler(m *ManageModular, vgfID, gvgID uint32, redundancyIndex int32, verified *atomic.Uint64) *RecoverFailedObjectScheduler {
 	return &RecoverFailedObjectScheduler{
-		manager:  m,
-		vgfID:    vgfID,
-		gvgID:    gvgID,
-		verified: verified,
+		manager:         m,
+		vgfID:           vgfID,
+		gvgID:           gvgID,
+		redundancyIndex: redundancyIndex,
+		verified:        verified,
 	}
 }
 
@@ -614,7 +653,7 @@ func (s *RecoverFailedObjectScheduler) Start() {
 }
 
 // checkSwapIn reads the swap-in of the slot from the chain. reserved reports that this SP's reservation
-// is there. ended reports that the swap-in is over, completed or not, and its recovery progress is deleted.
+// of the slot is there. ended reports that the swap-in is over, completed or not, and its recovery progress is deleted.
 func (s *RecoverFailedObjectScheduler) checkSwapIn() (reserved, ended bool) {
 	ctx := context.Background()
 	spID, err := s.manager.getSPID()
@@ -624,6 +663,16 @@ func (s *RecoverFailedObjectScheduler) checkSwapIn() (reserved, ended bool) {
 	}
 	swapIn, err := s.manager.baseApp.Consensus().QuerySwapInInfo(ctx, s.vgfID, s.gvgID)
 	if err == nil && swapIn.GetSuccessorSpId() == spID {
+		named, err := s.manager.namesSlot(ctx, swapIn, recoverySlot{vgfID: s.vgfID, gvgID: s.gvgID}, s.redundancyIndex)
+		if err != nil {
+			log.Errorw("failed to query the slot of the swap in", "vgf_id", s.vgfID, "gvg_id", s.gvgID, "error", err)
+			return false, false
+		}
+		if !named {
+			log.Errorw("the target of the reservation does not have the recovered slot, stop the recovery", "vgf_id", s.vgfID,
+				"gvg_id", s.gvgID, "redundancy_index", s.redundancyIndex, "swap_in", swapIn)
+			return false, s.release()
+		}
 		s.reservation, s.reserveTries, s.notReserved = swapIn, 0, 0
 		if time.Now().Add(-recoverFailedObjectInterval).Unix() >= int64(swapIn.GetExpirationTime()) {
 			s.reservation = nil

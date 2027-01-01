@@ -352,7 +352,7 @@ func TestRecoverFailedObjectSchedulerStart_EndsTheTriesOfEveryObject(t *testing.
 				db.EXPECT().ListReplicatePieceSegments(gomock.Any(), int32(0), int64(0)).Return(nil, nil).AnyTimes()
 
 				done := make(chan struct{})
-				go func() { NewRecoverFailedObjectScheduler(m, 0, 1, new(atomic.Uint64)).Start(); close(done) }()
+				go func() { NewRecoverFailedObjectScheduler(m, 0, 1, 0, new(atomic.Uint64)).Start(); close(done) }()
 				for second := 1; second <= 6*3600; second++ {
 					time.Sleep(time.Second)
 					if tt.ask == 0 || second%tt.ask != 0 {
@@ -490,9 +490,15 @@ func reservedSwapIn(con *consensus.MockConsensus, db *spdb.MockSPDB, gvgID uint3
 			noticed.Store(true)
 			return nil, errors.New("swap in info not exist")
 		}
-		return &virtualgrouptypes.SwapInInfo{SuccessorSpId: 1}, nil
+		return &virtualgrouptypes.SwapInInfo{SuccessorSpId: 1, TargetSpId: 3}, nil
 	}).AnyTimes()
-	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gvgID).Return(&virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, SecondarySpIds: []uint32{1}}, nil).AnyTimes()
+	con.EXPECT().QueryGlobalVirtualGroup(gomock.Any(), gvgID).DoAndReturn(func(context.Context, uint32) (*virtualgrouptypes.GlobalVirtualGroup, error) {
+		holder := uint32(3)
+		if noticed.Load() { // it changes together with the swap-in
+			holder = 1
+		}
+		return &virtualgrouptypes.GlobalVirtualGroup{Id: gvgID, SecondarySpIds: []uint32{holder}}, nil
+	}).AnyTimes()
 	db.EXPECT().GetRecoverGVGStats(gvgID).Return(&spdb.RecoverGVGStats{VirtualGroupID: gvgID}, nil).AnyTimes()
 	db.EXPECT().ListRecoverGVGStats().DoAndReturn(func() ([]*spdb.RecoverGVGStats, error) {
 		if noticed.Load() {
