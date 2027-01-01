@@ -181,6 +181,11 @@ If you failed to send request to get approval, you will get error response body 
 The storage provider pays for the transaction and limits how many it sends for an account. Above the limit the status is 429, see
 [delegated creates and updates](/docs/modules/signer.md#delegated-creates-and-updates).
 
+The content must match the checksums that the object, or its update, has on chain. Without checksums on chain, the first
+complete upload decides: the SP refuses other content with `110004`. To upload other content, delete the object or cancel
+the update first. An upload that names an object which is sealed already, or which another account created and owns, gets
+the status 400.
+
 ## Response Syntax
 
 ```HTTP

@@ -1078,6 +1078,17 @@ func (g *GateModular) getObjectByUniversalEndpointHandler(w http.ResponseWriter,
 	log.CtxDebugw(reqCtx.Context(), "succeed to download object for universal endpoint")
 }
 
+// takesDelegatedUpload reports whether an object that is on chain waits for its first upload, and the account created it
+// or owns it.
+func takesDelegatedUpload(object *storagetypes.ObjectInfo, account string) bool {
+	return object.GetObjectStatus() == storagetypes.OBJECT_STATUS_CREATED && (object.GetCreator() == account || object.GetOwner() == account)
+}
+
+// isDelegatedObject reports whether the chain gets the checksums of the object, or of its update, with the seal.
+func isDelegatedObject(object *storagetypes.ObjectInfo) bool {
+	return len(object.GetChecksums()) == 0
+}
+
 // putObjectHandler handles the upload object request.
 func (g *GateModular) delegatePutObjectHandler(w http.ResponseWriter, r *http.Request) {
 	var (
@@ -1230,7 +1241,7 @@ func (g *GateModular) delegatePutObjectHandler(w http.ResponseWriter, r *http.Re
 			log.CtxErrorw(reqCtx.ctx, "failed to QueryObjectInfo", "error", err)
 			return
 		}
-		if objectInfo != nil && (objectInfo.ObjectStatus != storagetypes.OBJECT_STATUS_CREATED || (objectInfo.Creator != reqCtx.account && objectInfo.Owner != reqCtx.account) || objectInfo.PayloadSize != payloadSize) {
+		if objectInfo != nil && (!takesDelegatedUpload(objectInfo, reqCtx.account) || objectInfo.PayloadSize != payloadSize) {
 			err = ErrInvalidQuery
 			return
 		}
@@ -1314,7 +1325,7 @@ func (g *GateModular) delegatePutObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	uploadTask := &gfsptask.GfSpUploadObjectTask{}
-	uploadTask.InitUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), true)
+	uploadTask.InitUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), isDelegatedObject(objectInfo))
 	uploadTask.SetCreateTime(uploadPrimaryStartTime.Unix())
 	uploadTask.AppendLog(fmt.Sprintf("gateway-prepare-upload-task-cost:%d", time.Now().UnixMilli()-uploadPrimaryStartTime.UnixMilli()))
 	uploadTask.AppendLog("gateway-create-upload-task")
@@ -1522,8 +1533,9 @@ func (g *GateModular) delegateResumablePutObjectHandler(w http.ResponseWriter, r
 		} else if err != nil {
 			log.CtxErrorw(reqCtx.ctx, "failed to QueryObjectInfo", "error", err)
 			return
-		} else if objectInfo.ObjectStatus != storagetypes.OBJECT_STATUS_CREATED {
-			log.CtxErrorw(reqCtx.ctx, "object has been sealed", "status", objectInfo.ObjectStatus)
+		} else if !takesDelegatedUpload(objectInfo, reqCtx.account) {
+			log.CtxErrorw(reqCtx.ctx, "the object takes no delegated upload of the account", "object_info", objectInfo)
+			err = ErrInvalidQuery
 			return
 		}
 	}
@@ -1591,7 +1603,7 @@ func (g *GateModular) delegateResumablePutObjectHandler(w http.ResponseWriter, r
 		return
 	}
 	uploadTask := &gfsptask.GfSpResumableUploadObjectTask{}
-	uploadTask.InitResumableUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), complete, offset, true)
+	uploadTask.InitResumableUploadObjectTask(bucketInfo.GetGlobalVirtualGroupFamilyId(), objectInfo, params, g.baseApp.TaskTimeout(uploadTask, objectInfo.GetPayloadSize()), complete, offset, isDelegatedObject(objectInfo))
 	uploadTask.SetCreateTime(uploadPrimaryStartTime.Unix())
 	uploadTask.AppendLog(fmt.Sprintf("gateway-prepare-resumable-upload-task-cost:%d", time.Now().UnixMilli()-uploadPrimaryStartTime.UnixMilli()))
 	uploadTask.AppendLog("gateway-create-resumable-upload-task")

@@ -98,6 +98,87 @@ func TestGateModular_putObjectWithoutChecksums(t *testing.T) {
 	}
 }
 
+// An upload through the delegated routes is a delegated one only for content without checksums on chain. An object that
+// is on chain takes its first upload from its creator or owner.
+func TestGateModular_DelegatedUploadOfAnObjectOnChain(t *testing.T) {
+	const size, other = 10, "0x0000000000000000000000000000000000000001"
+	checksums := [][]byte{{1}}
+	create, update := "is_update=false&visibility=1", "is_update=true"
+	for name, tt := range map[string]struct {
+		query         string
+		object        storagetypes.ObjectInfo
+		shadow        *storagetypes.ShadowObjectInfo
+		wantCode      int
+		wantDelegated bool
+	}{
+		"checksums with the seal":            {query: create, wantCode: http.StatusOK, wantDelegated: true},
+		"checksums on chain":                 {query: create, object: storagetypes.ObjectInfo{Checksums: checksums}, wantCode: http.StatusOK},
+		"of the owner":                       {query: create, object: storagetypes.ObjectInfo{Creator: other}, wantCode: http.StatusOK, wantDelegated: true},
+		"of the creator":                     {query: create, object: storagetypes.ObjectInfo{Owner: other}, wantCode: http.StatusOK, wantDelegated: true},
+		"of another account":                 {query: create, object: storagetypes.ObjectInfo{Owner: other, Creator: other}, wantCode: http.StatusBadRequest},
+		"sealed":                             {query: create, object: storagetypes.ObjectInfo{ObjectStatus: storagetypes.OBJECT_STATUS_SEALED}, wantCode: http.StatusBadRequest},
+		"an update, checksums with the seal": {query: update, object: storagetypes.ObjectInfo{Checksums: checksums}, shadow: &storagetypes.ShadowObjectInfo{}, wantCode: http.StatusOK, wantDelegated: true},
+		"an update, checksums on chain":      {query: update, shadow: &storagetypes.ShadowObjectInfo{Checksums: checksums}, wantCode: http.StatusOK},
+	} {
+		for _, method := range []string{http.MethodPut, http.MethodPost} { // at once, in parts
+			t.Run(name+", "+method, func(t *testing.T) {
+				g := setup(t)
+				ctrl := gomock.NewController(t)
+				object := func() *storagetypes.ObjectInfo {
+					o := tt.object
+					o.Id, o.PayloadSize, o.IsUpdating = sdkmath.NewUint(1), size, tt.shadow != nil
+					return &o
+				}
+				consensusMock := consensus.NewMockConsensus(ctrl)
+				consensusMock.EXPECT().QuerySP(gomock.Any(), gomock.Any()).Return(&sptypes.StorageProvider{Status: sptypes.STATUS_IN_SERVICE}, nil).AnyTimes()
+				consensusMock.EXPECT().QueryBucketInfo(gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_CREATED}, nil).AnyTimes()
+				consensusMock.EXPECT().QueryObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(object(), nil).AnyTimes()
+				consensusMock.EXPECT().QueryBucketInfoAndObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&storagetypes.BucketInfo{}, object(), nil).AnyTimes()
+				if tt.shadow != nil {
+					tt.shadow.PayloadSize = size
+					consensusMock.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(tt.shadow, nil)
+				}
+				params := &storagetypes.Params{MaxPayloadSize: 100}
+				consensusMock.EXPECT().QueryStorageParams(gomock.Any()).Return(params, nil).AnyTimes()
+				consensusMock.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(params, nil).AnyTimes()
+				g.baseApp.SetConsensus(consensusMock)
+
+				var delegated []bool
+				clientMock := gfspclient.NewMockGfSpClientAPI(ctrl)
+				clientMock.EXPECT().VerifyGNFD1EddsaSignature(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
+				clientMock.EXPECT().VerifyAuthentication(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+				clientMock.EXPECT().DelegateUpdateObjectContent(gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
+				clientMock.EXPECT().UploadObject(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.UploadObjectTask, _ io.Reader, _ ...grpc.DialOption) error {
+					delegated = append(delegated, task.GetIsAgentUpload())
+					return nil
+				}).AnyTimes()
+				clientMock.EXPECT().ResumableUploadObject(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, task coretask.ResumableUploadObjectTask, _ io.Reader, _ ...grpc.DialOption) error {
+					delegated = append(delegated, task.GetIsAgentUpload())
+					return nil
+				}).AnyTimes()
+				g.baseApp.SetGfSpClient(clientMock)
+
+				require.NoError(t, mwhttp.NewAPILimiter(&mwhttp.APILimiterConfig{}))
+				router := mux.NewRouter().SkipClean(true)
+				g.RegisterHandler(router)
+				req := httptest.NewRequest(method, fmt.Sprintf("%s%s.%s/%s?delegate&payload_size=%d&offset=0&complete=true&%s",
+					scheme, mockBucketName, testDomain, mockObjectName, size, tt.query), strings.NewReader("0123456789"))
+				req.Header.Set(commonhttp.HTTPHeaderExpiryTimestamp, time.Now().Add(time.Hour*60).Format(ExpiryDateFormat))
+				req.Header.Set(GnfdAuthorizationHeader, "GNFD1-EDDSA,Signature=48656c6c6f20476f7068657221")
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+
+				assert.Equal(t, tt.wantCode, w.Code, w.Body.String())
+				if tt.wantCode != http.StatusOK {
+					assert.Empty(t, delegated)
+					return
+				}
+				assert.Equal(t, []bool{tt.wantDelegated}, delegated)
+			})
+		}
+	}
+}
+
 // Every upload splits an object with the settings of the time when the object was created or updated.
 func TestGateModular_UploadsUseTheSettingsOfTheObject(t *testing.T) {
 	const size = 10
