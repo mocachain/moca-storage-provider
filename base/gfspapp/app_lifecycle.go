@@ -73,9 +73,8 @@ func (g *GfSpBaseApp) RegisterServices(services ...corelifecycle.Service) {
 	g.services = append(g.services, services...)
 }
 
-// StartServices starts running services.
+// StartServices starts running services. Start sets the context of the app before.
 func (g *GfSpBaseApp) StartServices(ctx context.Context) corelifecycle.Lifecycle {
-	g.appCtx, g.appCancel = context.WithCancel(ctx)
 	g.startServices(ctx)
 	return g
 }
