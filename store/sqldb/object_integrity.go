@@ -371,8 +371,8 @@ func (s *SpDBImpl) UpdatePieceChecksum(objectID uint64, redundancyIndex int32, c
 	return nil
 }
 
-// GetReplicatePieceChecksum gets replicate piece checksum.
-func (s *SpDBImpl) GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) ([]byte, error) {
+// GetReplicatePieceChecksum gets replicate piece checksum and the version of the object that the piece belongs to.
+func (s *SpDBImpl) GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32, redundancyIdx int32) ([]byte, int64, error) {
 	var (
 		err           error
 		queryReturn   PieceHashTable
@@ -394,12 +394,12 @@ func (s *SpDBImpl) GetReplicatePieceChecksum(objectID uint64, segmentIdx uint32,
 	if err = s.db.Model(&PieceHashTable{}).
 		Where("object_id = ? and segment_index = ? and redundancy_index = ?", objectID, segmentIdx, redundancyIdx).
 		First(&queryReturn).Error; err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if pieceChecksum, err = hex.DecodeString(queryReturn.PieceChecksum); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return pieceChecksum, nil
+	return pieceChecksum, queryReturn.Version, nil
 }
 
 // SetReplicatePieceChecksum sets replicate checksum.
@@ -479,7 +479,7 @@ func (s *SpDBImpl) GetAllReplicatePieceChecksum(objectID uint64, redundancyIdx i
 	}()
 
 	for segmentIdx < pieceCount {
-		pieceChecksum, err = s.GetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx)
+		pieceChecksum, _, err = s.GetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx)
 		if err != nil {
 			return nil, err
 		}

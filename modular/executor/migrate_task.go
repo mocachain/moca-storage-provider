@@ -3,7 +3,9 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/util"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
+	"gorm.io/gorm"
 )
 
 const (
@@ -354,6 +357,12 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 		return ErrDanglingPointer
 	}
 
+	stored, err := e.storedPieces(pieceTask.GetObjectInfo(), redundancyIdx)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get the integrity meta of the object", "object_id", objectID, "redundancy_index", redundancyIdx, "error", err)
+		return ErrGfSpDBWithDetail("failed to get object integrity from db, object_id: " + pieceTask.GetObjectInfo().Id.String() + ",error: " + err.Error())
+	}
+
 	// get a piece of data, calculate a piece checksum once, store it into db and piece store
 	// finally verify the integrity hash, and incorrect objects are deleted by gc
 	for i := 0; i < int(segmentCount); i++ {
@@ -364,6 +373,15 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 				"object_name", pieceTask.GetObjectInfo().GetObjectName(), "segment_piece_index", pieceTask.GetSegmentIdx(), "sp_endpoint",
 				pieceTask.GetSrcSpEndpoint(), "error", err)
 			return err
+		}
+
+		pieceChecksum := hash.GenerateChecksum(pieceData)
+		if slices.ContainsFunc(stored, func(meta *corespdb.IntegrityMeta) bool {
+			return i >= len(meta.PieceChecksumList) || !bytes.Equal(meta.PieceChecksumList[i], pieceChecksum)
+		}) {
+			log.CtxErrorw(ctx, "the piece differs from the stored one of the object on chain", "object_id", objectID,
+				"segment_piece_index", i, "redundancy_index", redundancyIdx, "sp_endpoint", pieceTask.GetSrcSpEndpoint())
+			return ErrMigratedPieceChecksum
 		}
 
 		var pieceKey string
@@ -377,7 +395,6 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 			return ErrPieceStoreWithDetail("failed to put piece data into primary sp, piece_key: " + pieceKey + ",error: " + err.Error())
 		}
 
-		pieceChecksum := hash.GenerateChecksum(pieceData)
 		if err = e.baseApp.GfSpDB().SetReplicatePieceChecksum(objectID, uint32(i), redundancyIdx, pieceChecksum, objectVersion); err != nil {
 			log.CtxErrorw(ctx, "failed to set replicate piece checksum", "object_id", pieceTask.GetObjectInfo().Id.Uint64(),
 				"segment_index", i, "redundancy_index", redundancyIdx, "error", err)
@@ -392,6 +409,29 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 		return err
 	}
 	return nil
+}
+
+// storedPieces returns the integrity metas of the pieces that this SP has already under the names of the pieces to copy,
+// complete and with the integrity checksum on chain. For an object that is not erasure coded, the pieces of the primary SP
+// have the names of the ones that an SP receives as a secondary.
+func (e *ExecuteModular) storedPieces(object *storagetypes.ObjectInfo, redundancyIdx int32) (stored []*corespdb.IntegrityMeta, err error) {
+	indexes := []int32{redundancyIdx}
+	if redundancyIdx == piecestore.PrimarySPRedundancyIndex && object.GetRedundancyType() != storagetypes.REDUNDANCY_EC_TYPE {
+		for idx := range len(object.GetChecksums()) - 1 {
+			indexes = append(indexes, int32(idx))
+		}
+	}
+	for _, idx := range indexes {
+		meta, err := e.baseApp.GfSpDB().GetSealedIntegrity(object, idx)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		stored = append(stored, meta)
+	}
+	return stored, nil
 }
 
 func (e *ExecuteModular) sendRequest(ctx context.Context, gvgTask *gfsptask.GfSpMigrateGVGTask, pieceTask *gfsptask.GfSpMigratePieceTask) ([]byte, error) {
