@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -141,7 +142,9 @@ type ManageModular struct {
 
 	recoveryFailedList []string
 
-	recoverRecordMux sync.Mutex // held while the progress record or the failed objects of a recovered GVG are written or deleted
+	recoverStartMux   sync.Mutex // held while the recoveries of the slots are started
+	recoveriesResumed bool       // guarded by recoverStartMux
+	recoverRecordMux  sync.Mutex // held while the progress record or the failed objects of a recovered GVG are written or deleted
 
 	recoverMtx      sync.RWMutex
 	recoveryTaskMap map[string]string
@@ -1158,7 +1161,24 @@ func (m *ManageModular) ResetRecoveryFailedList(_ context.Context) []string {
 	return nil
 }
 
+// TriggerRecoverForSuccessorSP starts the recovery of the slot that this SP has reserved. One recovery runs at a time.
 func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID, gvgID uint32, redundancyIndex int32) error {
+	if vgfID != virtualgrouptypes.NoSpecifiedFamilyID && gvgID != virtualgrouptypes.NoSpecifiedGVGId {
+		return errors.New("a recovery is for a family or for a gvg, not for both")
+	}
+	if !m.recoverStartMux.TryLock() {
+		return errors.New("another recovery is being started, try again later")
+	}
+	defer m.recoverStartMux.Unlock()
+	if !m.recoveriesResumed {
+		return errors.New("the manager is starting, try again later")
+	}
+	if m.recovering() {
+		return errors.New("a recovery is running, wait until it has ended")
+	}
+	if err := m.checkReservation(ctx, recoverySlot{vgfID: vgfID, gvgID: gvgID}, redundancyIndex); err != nil {
+		return err
+	}
 	gvgStats, err := m.newRecoverGVGStats(vgfID, gvgID, redundancyIndex)
 	if err != nil {
 		return err
@@ -1184,9 +1204,16 @@ func (m *ManageModular) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID,
 	return nil
 }
 
+// recovering reports whether a scheduler of a recovery runs.
+func (m *ManageModular) recovering() bool {
+	return m.recoverProcessCount.Load() > 0 || m.verifyTerminationSignal.Load() > 0
+}
+
 // resumeRecoveries starts the schedulers of every slot that has recovery progress records in the DB. The objects of a
 // GVG that was completed are verified again before the swap-in is completed.
 func (m *ManageModular) resumeRecoveries() error {
+	m.recoverStartMux.Lock()
+	defer m.recoverStartMux.Unlock()
 	all, err := m.baseApp.GfSpDB().ListRecoverGVGStats()
 	if err != nil {
 		return err
@@ -1206,6 +1233,7 @@ func (m *ManageModular) resumeRecoveries() error {
 		log.Infow("resume the swap in recovery", "vgf_id", slot.vgfID, "gvg_id", slot.gvgID)
 		m.startRecoverSchedulers(slot.vgfID, slot.gvgID, gvgStats)
 	}
+	m.recoveriesResumed = true
 	return nil
 }
 
@@ -1273,8 +1301,7 @@ func (m *ManageModular) QueryRecoverProcess(ctx context.Context, vgfID, gvgID ui
 			RecoverFailedObject:    failedObjects,
 		})
 	}
-	flag := m.recoverProcessCount.Load() > 0 || m.verifyTerminationSignal.Load() > 0
-	return res, flag, nil
+	return res, m.recovering(), nil
 }
 
 func (m *ManageModular) syncAvailableVGF(ctx context.Context) {

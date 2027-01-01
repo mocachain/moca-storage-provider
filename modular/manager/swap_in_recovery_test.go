@@ -421,6 +421,7 @@ func TestTriggerRecoverForSuccessorSP_RecoversFromFreshProgressRecords(t *testin
 				// the records of another swap-in of the same GVGs
 				run.setStats(func(g *spdb.RecoverGVGStats) { g.Status, g.StartAfter, g.RedundancyIndex = spdb.Completed, 70, 2 })
 				want := run.newStats()
+				m.recoveriesResumed = true
 
 				require.NoError(t, m.TriggerRecoverForSuccessorSP(context.Background(), slot.vgfID, slot.gvgID, want[0].RedundancyIndex))
 
@@ -442,6 +443,78 @@ func TestTriggerRecoverForSuccessorSP_RecoversFromFreshProgressRecords(t *testin
 			})
 		})
 	}
+}
+
+// A recovery starts only for the slot that this SP has reserved on chain, and only while no other recovery runs. A refused
+// start changes nothing.
+func TestTriggerRecoverForSuccessorSP_Refused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change  func(m *ManageModular, run *swapInRun)
+		vgfID   uint32
+		index   int32
+		wantErr string
+	}{
+		"no reservation":          {index: 1, change: func(_ *ManageModular, run *swapInRun) { run.swapIn = nil }, wantErr: "swap in info not exist"},
+		"reserved by another sp":  {index: 1, change: func(_ *ManageModular, run *swapInRun) { run.swapIn.SuccessorSpId = 2 }, wantErr: "reserved by sp 2"},
+		"another slot":            {index: 2, wantErr: "does not have the redundancy index 2"},
+		"the primary slot":        {index: -1, wantErr: "does not have the redundancy index -1"},
+		"the target has no slot":  {index: -1, change: func(_ *ManageModular, run *swapInRun) { run.swapIn.TargetSpId = 99 }, wantErr: "does not have the redundancy index -1"},
+		"the manager is starting": {index: 1, change: func(m *ManageModular, _ *swapInRun) { m.recoveriesResumed = false }, wantErr: "the manager is starting"},
+		"a recovery runs":         {index: 1, change: func(m *ManageModular, _ *swapInRun) { m.verifyTerminationSignal.Add(1) }, wantErr: "a recovery is running"},
+		"another start":           {index: 1, change: func(m *ManageModular, _ *swapInRun) { m.recoverStartMux.Lock() }, wantErr: "another recovery is being started"},
+		"a family too":            {index: 1, vgfID: 4, wantErr: "not for both"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := setup(t)
+			run := newSwapInRun(t, m, 0, 9)
+			run.setStats(func(g *spdb.RecoverGVGStats) { g.StartAfter = 70 })
+			m.recoveriesResumed = true
+			if tc.change != nil {
+				tc.change(m, run)
+			}
+			stats, failed := maps.Clone(run.stats), maps.Clone(run.failed)
+			running := m.recoverProcessCount.Load() + m.verifyTerminationSignal.Load()
+
+			require.ErrorContains(t, m.TriggerRecoverForSuccessorSP(context.Background(), tc.vgfID, 9, tc.index), tc.wantErr)
+
+			require.Equal(t, stats, run.stats)
+			require.Equal(t, failed, run.failed)
+			require.Equal(t, running, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers started")
+		})
+	}
+}
+
+// Of several starts at the same moment one is done. When its recovery has ended the next one can start.
+func TestTriggerRecoverForSuccessorSP_StartsOneRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := setup(t)
+		run := newSwapInRun(t, m, 0, 9)
+		stats := run.stats
+		run.stats = make(map[uint32]spdb.RecoverGVGStats)
+		require.NoError(t, m.resumeRecoveries(), "without a recovery")
+		run.stats = stats
+		var started atomic.Int64
+		for range 8 {
+			go func() {
+				if err := m.TriggerRecoverForSuccessorSP(context.Background(), 0, 9, 1); err == nil {
+					started.Add(1)
+				} else {
+					assert.Regexp(t, "a recovery is running|another recovery is being started", err.Error())
+				}
+			}()
+		}
+		run.after(0, func() {
+			require.Equal(t, int64(1), started.Load())
+			require.Equal(t, int64(3), m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers started")
+		})
+		run.after(time.Minute, func() {
+			require.Equal(t, 1, run.completes)
+			run.holder = 3
+			run.swapIn = &virtualgrouptypes.SwapInInfo{SuccessorSpId: 1, TargetSpId: 3, ExpirationTime: uint64(time.Now().Add(swapInValidity).Unix())}
+		})
+		require.NoError(t, m.TriggerRecoverForSuccessorSP(context.Background(), 0, 9, 1))
+		run.after(time.Minute, func() { require.Equal(t, 2, run.completes) })
+	})
 }
 
 // A GVG that was completed before the restart is verified from its first object before the swap-in is completed.
@@ -477,7 +550,8 @@ func TestResumeRecoveries_FailsWithTheDatabase(t *testing.T) {
 	db.EXPECT().ListRecoverGVGStats().Return([]*spdb.RecoverGVGStats{{VirtualGroupID: 9, RedundancyIndex: 1, Status: spdb.Completed}}, nil)
 	db.EXPECT().UpdateRecoverGVGStats(&spdb.RecoverGVGStats{VirtualGroupID: 9, RedundancyIndex: 1, Status: spdb.Processed}).Return(mockErr)
 	require.ErrorIs(t, m.resumeRecoveries(), mockErr)
-	require.Zero(t, m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers started")
+	require.False(t, m.recovering())
+	require.False(t, m.recoveriesResumed)
 }
 
 func TestResumeRecoveries_ContinuesFromProgressRecords(t *testing.T) {
@@ -491,6 +565,7 @@ func TestResumeRecoveries_ContinuesFromProgressRecords(t *testing.T) {
 
 				require.NoError(t, m.resumeRecoveries())
 
+				require.True(t, m.recoveriesResumed)
 				require.Equal(t, int64(2*gvgs+1), m.recoverProcessCount.Load()+m.verifyTerminationSignal.Load(), "schedulers started")
 				run.after(time.Minute, func() {
 					for id := range run.listed {

@@ -92,6 +92,29 @@ func slotOf(g *spdb.RecoverGVGStats) recoverySlot {
 	return recoverySlot{gvgID: g.VirtualGroupID}
 }
 
+// checkReservation returns an error unless this SP has reserved the slot, and it is the one with the redundancy index.
+func (m *ManageModular) checkReservation(ctx context.Context, slot recoverySlot, redundancyIndex int32) error {
+	spID, err := m.getSPID()
+	if err != nil {
+		return err
+	}
+	swapIn, err := m.baseApp.Consensus().QuerySwapInInfo(ctx, slot.vgfID, slot.gvgID)
+	if err != nil {
+		return err
+	}
+	if swapIn.GetSuccessorSpId() != spID {
+		return fmt.Errorf("the slot is reserved by sp %d", swapIn.GetSuccessorSpId())
+	}
+	named, err := m.namesSlot(ctx, swapIn, slot, redundancyIndex)
+	if err != nil {
+		return err
+	}
+	if !named {
+		return fmt.Errorf("sp %d, whose slot is reserved, does not have the redundancy index %d", swapIn.GetTargetSpId(), redundancyIndex)
+	}
+	return nil
+}
+
 // namesSlot reports whether the target SP of the swap-in has, on chain, the slot with the redundancy index. A family has
 // only its primary slot. No SP has a slot of a GVG that the chain no longer has.
 func (m *ManageModular) namesSlot(ctx context.Context, swapIn *types2.SwapInInfo, slot recoverySlot, redundancyIndex int32) (bool, error) {

@@ -272,7 +272,7 @@ func (s *GfSpClient) TriggerRecoverForSuccessorSP(ctx context.Context, vgfID, gv
 	})
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to trigger recover objects for successor SP", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
-		return ErrRPCUnknownWithDetail("client failed to notify post migrate bucket, error: ", err)
+		return ErrRPCUnknownWithDetail("client failed to trigger recover objects for successor SP, error: ", err)
 	}
 	if resp.GetErr() != nil {
 		log.CtxErrorw(ctx, "failed to trigger recover objects for successor SP", "vgf_id", vgfID, "gvg_id", gvgID, "error", err)
