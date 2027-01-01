@@ -245,7 +245,11 @@ func (env *flightEnv) seal(object string) *flightCall {
 }
 
 func (env *flightEnv) reject(object string) *flightCall {
-	c, ctx := env.client, scenarioCtx(env.t)
+	return env.rejectCtx(scenarioCtx(env.t), object)
+}
+
+func (env *flightEnv) rejectCtx(ctx context.Context, object string) *flightCall {
+	c := env.client
 	return env.call("reject "+object, func() (string, error) {
 		return c.RejectUnSealObjectEvm(ctx, SignSeal, &storagetypes.MsgRejectSealObject{BucketName: "bucket", ObjectName: object})
 	})
@@ -1059,6 +1063,26 @@ func TestSealsInFlightRevertedReject(t *testing.T) {
 	b.ok()
 	x.fails("failed in block")
 	env.requireNoRows()
+}
+
+// A reject whose request leaves before its turn is not sent.
+func TestSealsInFlightRejectLeavesBeforeItsTurn(t *testing.T) {
+	for _, limit := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			env := newFlightEnv(t, limit)
+			x := env.rejectSent("x")
+			ctx, cancel := context.WithCancel(scenarioCtx(t))
+			y := env.rejectCtx(ctx, "y")
+			env.quiet("x has no receipt")
+			cancel()
+			env.mineAll()
+			x.ok()
+			y.fails("context canceled")
+			env.quiet("y has left")
+			env.requireSent(7)
+			env.requireNoRows()
+		})
+	}
 }
 
 func TestSealsInFlightRejectOfAnObjectWithASeal(t *testing.T) {

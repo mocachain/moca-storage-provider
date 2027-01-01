@@ -56,6 +56,7 @@ type uploadBench struct {
 	onPut    func(piece string)          // runs before a piece is stored
 	onBegin  func() error                // runs before a first request or a renewal reaches the manager
 	onRecord func(types.TaskState)       // runs before a state is recorded
+	onSign   func(context.Context) error // runs before the signer answers to a reject
 	onReject func()                      // runs before the chain rejects the object
 	onDelete func(context.Context) error // runs before a piece is deleted
 }
@@ -181,7 +182,12 @@ func (b *uploadBench) assertStored(t *testing.T) {
 	assert.False(t, types.CheckAllowUploadStatus(b.state), "state %s", b.state)
 }
 
-func (b benchClient) RejectUnSealObject(context.Context, *storagetypes.MsgRejectSealObject) (string, error) {
+func (b benchClient) RejectUnSealObject(ctx context.Context, _ *storagetypes.MsgRejectSealObject) (string, error) {
+	if b.onSign != nil {
+		if err := b.onSign(ctx); err != nil {
+			return "", err
+		}
+	}
 	return "tx", nil
 }
 
@@ -666,11 +672,12 @@ func TestUploadStopsDeletingBeforeTheReservationEnds(t *testing.T) {
 func TestRejectedUploadKeepsTheObject(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newUploadBench(t)
+		b.onSign = func(context.Context) error { time.Sleep(3 * time.Minute); return nil }
 		b.onReject = func() { time.Sleep(50 * time.Second) }
 		assert.ErrorIs(t, b.upload(t.Context(), b.uploaders[0], inOnePart, strings.NewReader(uploadPayload[:16])), uploader.ErrPayloadSize)
 
 		start := time.Now()
-		for time.Since(start) < 40*time.Second {
+		for time.Since(start) < 220*time.Second {
 			err := b.upload(t.Context(), b.uploaders[1], atOnce, strings.NewReader(uploadPayload))
 			require.EqualValues(t, http.StatusNotAcceptable, gfsperrors.MakeGfSpError(err).GetHttpStatusCode(), "%v", err)
 			time.Sleep(5 * time.Second)
@@ -679,4 +686,42 @@ func TestRejectedUploadKeepsTheObject(t *testing.T) {
 		assert.ErrorContains(t, b.upload(t.Context(), b.uploaders[1], atOnce, strings.NewReader(uploadPayload)), "No such object")
 		assert.Zero(t, b.manager.uploadQueue.Len()+b.manager.resumableUploadQueue.Len())
 	})
+}
+
+// TestRejectEndsWithTheReservation: the signer is no longer asked when the object is not reserved any more.
+func TestRejectEndsWithTheReservation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error // of each renewal
+		wanted time.Duration
+	}{
+		"the object is given to another upload": {err: ErrRepeatedTask, wanted: 15 * time.Second},
+		"the manager does not answer":           {err: errors.New("unavailable"), wanted: 55 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newUploadBench(t)
+				var signing atomic.Bool
+				b.onBegin = func() error {
+					if signing.Load() {
+						return tc.err
+					}
+					return nil
+				}
+				asked := make(chan time.Duration, 8)
+				b.onSign = func(ctx context.Context) error {
+					signing.Store(true)
+					start := time.Now()
+					<-ctx.Done()
+					asked <- time.Since(start)
+					return ctx.Err()
+				}
+				require.ErrorIs(t, b.upload(t.Context(), b.uploaders[0], inOnePart, strings.NewReader(uploadPayload[:16])), uploader.ErrPayloadSize)
+
+				time.Sleep(5 * time.Minute)
+				require.Len(t, asked, 1)
+				assert.Equal(t, tc.wanted, <-asked)
+				assert.NotNil(t, b.onChain)
+			})
+		})
+	}
 }
