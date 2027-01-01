@@ -10,6 +10,7 @@ import (
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	"github.com/stretchr/testify/assert"
+	"gorm.io/gorm"
 )
 
 const (
@@ -207,25 +208,89 @@ func TestSpDBImpl_GetUploadStateFailure(t *testing.T) {
 	assert.Equal(t, "failed to query upload table", result2)
 }
 
+func TestSpDBImpl_GetUploadProgress(t *testing.T) {
+	const query = "SELECT * FROM `upload_object_progress` WHERE object_id = ? LIMIT 1"
+	s, mock := setupDB(t)
+	mock.ExpectQuery(query).WithArgs(uint64(10)).WillReturnRows(sqlmock.NewRows([]string{
+		"object_id", "task_state", "global_virtual_group_id", "secondary_endpoints", "secondary_signatures",
+		"error_description", "create_timestamp_second", "is_agent_upload", "object_updated_at",
+	}).AddRow(10, 6, 7, "sp2,sp4", "0a,0b", "expired", 2, true, 3))
+	progress, err := s.GetUploadProgress(10)
+	assert.NoError(t, err)
+	assert.Equal(t, &corespdb.UploadObjectMeta{
+		ObjectID: 10, TaskState: 6, GlobalVirtualGroupID: 7, SecondaryEndpoints: []string{"sp2", "sp4"},
+		SecondarySignatures: [][]byte{{0x0a}, {0x0b}}, ErrorDescription: "expired", CreateTimeStampSecond: 2,
+		IsAgentUpload: true, ObjectUpdatedAt: 3,
+	}, progress)
+
+	for _, dbErr := range []error{gorm.ErrRecordNotFound, mockDBInternalError} {
+		mock.ExpectQuery(query).WillReturnError(dbErr)
+		_, err = s.GetUploadProgress(10)
+		assert.ErrorIs(t, err, dbErr)
+	}
+}
+
 func TestSpDBImpl_GetUploadMetasToRejectUnsealByRangeTSReadsTheSealFields(t *testing.T) {
 	s, mock := setupDB(t)
 	mock.ExpectQuery("SELECT * FROM `upload_object_progress` WHERE create_timestamp_second > ? and create_timestamp_second <= ? ORDER BY create_timestamp_second ASC LIMIT 2").
 		WithArgs(int64(1), int64(5)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"object_id", "global_virtual_group_id", "secondary_endpoints", "secondary_signatures",
-			"create_timestamp_second", "is_agent_upload",
+			"create_timestamp_second", "is_agent_upload", "object_updated_at",
 		}).
-			AddRow(10, 7, "sp2,sp4", "0a,0b", 2, true).
-			AddRow(11, 0, "", "not hex", 3, false))
+			AddRow(10, 7, "sp2,sp4", "0a,0b", 2, true, 9).
+			AddRow(11, 0, "", "not hex", 3, false, 0))
 
 	result, err := s.GetUploadMetasToRejectUnsealByRangeTS(2, 1, 5)
 	assert.NoError(t, err)
 	assert.Len(t, result, 2)
 	assert.Equal(t, &corespdb.UploadObjectMeta{
 		ObjectID: 10, GlobalVirtualGroupID: 7, SecondaryEndpoints: []string{"sp2", "sp4"},
-		SecondarySignatures: [][]byte{{0x0a}, {0x0b}}, CreateTimeStampSecond: 2, IsAgentUpload: true,
+		SecondarySignatures: [][]byte{{0x0a}, {0x0b}}, CreateTimeStampSecond: 2, IsAgentUpload: true, ObjectUpdatedAt: 9,
 	}, result[0])
 	assert.Equal(t, uint64(11), result[1].ObjectID)
+}
+
+// The manager knows by the start of the upload and the time of its update whether a listed upload is still the one of the object.
+func TestSpDBImpl_GetUploadMetasReadTheStartAndTheUpdateTime(t *testing.T) {
+	const (
+		byState   = "SELECT * FROM `upload_object_progress` WHERE task_state IN (?,?) ORDER BY update_timestamp_second DESC LIMIT 1"
+		byStartTS = "SELECT * FROM `upload_object_progress` WHERE task_state IN (?,?,?) and create_timestamp_second > ? ORDER BY create_timestamp_second ASC LIMIT 1"
+		byRangeTS = "SELECT * FROM `upload_object_progress` WHERE create_timestamp_second > ? and create_timestamp_second <= ? ORDER BY create_timestamp_second ASC LIMIT 1"
+	)
+	for name, tt := range map[string]struct {
+		query string
+		list  func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error)
+	}{
+		"replicate": {byState, func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error) {
+			return s.GetUploadMetasToReplicate(1, 1000)
+		}},
+		"seal": {byState, func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error) {
+			return s.GetUploadMetasToSeal(1, 1000)
+		}},
+		"replicate by start": {byStartTS, func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error) {
+			return s.GetUploadMetasToReplicateByStartTS(1, 0)
+		}},
+		"seal by start": {byStartTS, func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error) {
+			return s.GetUploadMetasToSealByStartTS(1, 0)
+		}},
+		"reject by range": {byRangeTS, func(s *SpDBImpl) ([]*corespdb.UploadObjectMeta, error) {
+			return s.GetUploadMetasToRejectUnsealByRangeTS(1, 0, 50)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, mock := setupDB(t)
+			mock.ExpectQuery(tt.query).WillReturnRows(sqlmock.NewRows([]string{
+				"object_id", "secondary_signatures", "create_timestamp_second", "update_timestamp_second", "object_updated_at",
+			}).AddRow(10, "0a,0b", 41, GetCurrentUnixTime(), 43))
+			result, err := tt.list(s)
+			assert.NoError(t, err)
+			if assert.Len(t, result, 1) {
+				assert.Equal(t, int64(41), result[0].CreateTimeStampSecond)
+				assert.Equal(t, int64(43), result[0].ObjectUpdatedAt)
+			}
+		})
+	}
 }
 
 func TestSpDBImpl_GetUploadMetasToReplicateSuccess1(t *testing.T) {
@@ -256,6 +321,7 @@ func TestSpDBImpl_GetUploadMetasToReplicateSuccess1(t *testing.T) {
 	result, err := s.GetUploadMetasToReplicate(limit, timeoutSecond)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
+	assert.Equal(t, u.CreateTimestampSecond, result[0].CreateTimeStampSecond)
 }
 
 func TestSpDBImpl_GetUploadMetasToReplicateSuccess2(t *testing.T) {
@@ -329,6 +395,7 @@ func TestSpDBImpl_GetUploadMetasToSealSuccess1(t *testing.T) {
 	result, err := s.GetUploadMetasToSeal(limit, timeoutSecond)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(result))
+	assert.Equal(t, u.CreateTimestampSecond, result[0].CreateTimeStampSecond)
 }
 
 func TestSpDBImpl_GetUploadMetasToSealSuccess2(t *testing.T) {

@@ -41,6 +41,13 @@ const (
 	maxLengthOfNextExecutionBackOffMap = 100000
 )
 
+// errStaleUpload is the result of a retry of an upload whose update has ended. Its record stays until the object is
+// uploaded again or is past the seal window.
+var errStaleUpload = errors.New("the upload is not of the latest update of the object")
+
+// errNotRejected is the result of a reject that the chain has confirmed while the object is still there.
+var errNotRejected = errors.New("the object is not rejected")
+
 // maxRetryBackoffDuration is the longest a failed task waits before its next retry.
 const maxRetryBackoffDuration = time.Hour
 
@@ -94,8 +101,8 @@ func NewTaskRetryScheduler(m *ManageModular) *TaskRetryScheduler {
 // Start is used to start the task retry scheduler.
 func (s *TaskRetryScheduler) Start() {
 	go s.startTaskRetry(retryReplicate, s.retryReplicateTask)
-	go s.startTaskRetry(retrySeal, s.retrySealTask)
-	go s.startTaskRetry(retryRejectUnseal, s.retryRejectUnsealTask)
+	go s.startTaskRetry(retrySeal, s.holdingObject(s.retrySealTask))
+	go s.startTaskRetry(retryRejectUnseal, s.holdingObject(s.retryRejectUnsealTask))
 	log.Info("task retry scheduler startup")
 }
 
@@ -140,6 +147,55 @@ func isNotFound(err error) bool {
 	return strings.Contains(err.Error(), "No such object")
 }
 
+// isUploadOf reports whether the upload is of the content that the object waits for: its first one, or that of its latest
+// update. The time of the update is zero for the first one, and in the records of an SP before 1.6: there the upload is of
+// the latest update if it began after it.
+func isUploadOf(meta *spdb.UploadObjectMeta, objectInfo *storagetypes.ObjectInfo) bool {
+	if meta.ObjectUpdatedAt == 0 && objectInfo.GetIsUpdating() {
+		return meta.CreateTimeStampSecond >= objectInfo.GetUpdatedAt()
+	}
+	return meta.ObjectUpdatedAt == objectInfo.GetUpdatedAt()
+}
+
+// isDelegated reports whether the chain gets the checksums of the uploaded content with the seal.
+func isDelegated(meta *spdb.UploadObjectMeta, objectInfo *storagetypes.ObjectInfo) bool {
+	return meta.IsAgentUpload && len(objectInfo.GetChecksums()) == 0
+}
+
+// holdingObject returns a func that calls retry while the object has no other task and no upload can begin. retry gets
+// the upload as it is recorded then. It is not called if another upload has replaced the listed one in the meantime, or
+// if that one has ended.
+func (s *TaskRetryScheduler) holdingObject(retry func(*spdb.UploadObjectMeta) error) func(*spdb.UploadObjectMeta) error {
+	return func(listed *spdb.UploadObjectMeta) error {
+		ctx := context.Background()
+		objectInfo, err := s.manager.baseApp.Consensus().QueryObjectInfoByID(ctx, util.Uint64ToString(listed.ObjectID))
+		if err != nil {
+			if isNotFound(err) {
+				return retry(listed) // nobody uploads an object that is not on chain
+			}
+			log.Errorw("failed to query object info", "object_id", listed.ObjectID, "error", err)
+			time.Sleep(backoffIntervalSecond)
+			return err
+		}
+		release, err := s.manager.holdObject(ctx, &gfsptask.GfSpSealObjectTask{Task: &gfsptask.GfSpTask{}, ObjectInfo: objectInfo})
+		if err != nil {
+			log.Infow("the object has another task", "object_id", listed.ObjectID, "error", err)
+			return err
+		}
+		defer release()
+		current, err := s.manager.baseApp.GfSpDB().GetUploadProgress(listed.ObjectID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Errorw("failed to query the upload progress", "object_id", listed.ObjectID, "error", err)
+			return err
+		}
+		if err != nil || current.CreateTimeStampSecond != listed.CreateTimeStampSecond || current.ObjectUpdatedAt != listed.ObjectUpdatedAt {
+			log.Infow("the listed upload has ended", "object_id", listed.ObjectID)
+			return nil
+		}
+		return retry(current)
+	}
+}
+
 // retryReplicateTask is used to push the failed replicate task to task dispatcher,
 // and the task will be executed by executor.
 func (s *TaskRetryScheduler) retryReplicateTask(meta *spdb.UploadObjectMeta) error {
@@ -167,6 +223,9 @@ func (s *TaskRetryScheduler) retryReplicateTask(meta *spdb.UploadObjectMeta) err
 		log.Infow("object is not in create status", "object_info", objectInfo)
 		return fmt.Errorf("object is not in create status")
 	}
+	if !isUploadOf(meta, objectInfo) {
+		return errStaleUpload
+	}
 
 	storageParams, err = s.manager.baseApp.Consensus().QueryStorageParamsByTimestamp(context.Background(), objectInfo.GetLatestUpdatedTime())
 	if err != nil {
@@ -177,7 +236,7 @@ func (s *TaskRetryScheduler) retryReplicateTask(meta *spdb.UploadObjectMeta) err
 
 	replicateTask = &gfsptask.GfSpReplicatePieceTask{}
 	replicateTask.InitReplicatePieceTask(objectInfo, storageParams, s.manager.baseApp.TaskPriority(replicateTask),
-		s.manager.baseApp.TaskTimeout(replicateTask, objectInfo.GetPayloadSize()), s.manager.baseApp.TaskMaxRetry(replicateTask), meta.IsAgentUpload)
+		s.manager.baseApp.TaskTimeout(replicateTask, objectInfo.GetPayloadSize()), s.manager.baseApp.TaskMaxRetry(replicateTask), isDelegated(meta, objectInfo))
 
 	// retrieve objects from the database that have not completed the replicate piece, reselect gvg, and then add them to the replicate queue
 	bucketInfo, err := s.manager.baseApp.GfSpClient().GetBucketByBucketName(context.Background(), objectInfo.BucketName, true)
@@ -231,6 +290,9 @@ func (s *TaskRetryScheduler) retrySealTask(meta *spdb.UploadObjectMeta) error {
 		log.Infow("object is not in create status", "object_info", objectInfo)
 		return fmt.Errorf("object is not in create status")
 	}
+	if !isUploadOf(meta, objectInfo) {
+		return errStaleUpload
+	}
 
 	for _, sigBts := range meta.SecondarySignatures {
 		signature, err := bls.UnmarshalSignature(sigBts)
@@ -241,7 +303,7 @@ func (s *TaskRetryScheduler) retrySealTask(meta *spdb.UploadObjectMeta) error {
 		blsSig = append(blsSig, signature)
 	}
 	blsAggSigs, _ := blsSig.Aggregate().Marshal()
-	if !meta.IsAgentUpload {
+	if !isDelegated(meta, objectInfo) {
 		sealMsg = &storagetypes.MsgSealObject{
 			Operator:                    s.manager.baseApp.OperatorAddress(),
 			BucketName:                  objectInfo.GetBucketName(),
@@ -340,19 +402,48 @@ func (s *TaskRetryScheduler) retryRejectUnsealTask(meta *spdb.UploadObjectMeta) 
 		BucketName: objectInfo.GetBucketName(),
 		ObjectName: objectInfo.GetObjectName(),
 	})
-	if err == nil {
-		_ = s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
+	if err != nil {
+		return err
 	}
-	return err
+	if err = s.checkRejected(ctx, objectInfo); err != nil {
+		log.Errorw("the object still waits for an upload after its reject", "object_id", meta.ObjectID, "error", err)
+		return err
+	}
+	return s.manager.baseApp.GfSpDB().DeleteUploadProgress(meta.ObjectID)
+}
+
+// checkRejected returns an error unless the chain has given up the content that the object waited for: a reject names the
+// object without its id or version, and its transaction can be an earlier one.
+func (s *TaskRetryScheduler) checkRejected(ctx context.Context, rejected *storagetypes.ObjectInfo) error {
+	current, err := s.manager.baseApp.Consensus().QueryObjectInfoByID(ctx, rejected.Id.String())
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if rejected.GetIsUpdating() {
+		if !current.GetIsUpdating() {
+			return nil
+		}
+		if err = s.assignShadowObjectInfo(current); err != nil {
+			return err
+		}
+		if current.GetUpdatedAt() != rejected.GetUpdatedAt() {
+			return nil
+		}
+	}
+	return errNotRejected
 }
 
 // isSealable reports whether the chain accepts a seal with the gvg and secondary signatures in
-// meta: the gvg is in the bucket's family, and each signature verifies for its secondary SP.
+// meta: the upload is of the latest update, the gvg is in the bucket's family, and each signature
+// verifies for its secondary SP.
 func (s *TaskRetryScheduler) isSealable(ctx context.Context, meta *spdb.UploadObjectMeta,
 	objectInfo *storagetypes.ObjectInfo, family *virtualgrouptypes.GlobalVirtualGroupFamily,
 ) (bool, error) {
 	chain := s.manager.baseApp.Consensus()
-	if len(meta.SecondarySignatures) == 0 || !slices.Contains(family.GetGlobalVirtualGroupIds(), meta.GlobalVirtualGroupID) {
+	if !isUploadOf(meta, objectInfo) || len(meta.SecondarySignatures) == 0 || !slices.Contains(family.GetGlobalVirtualGroupIds(), meta.GlobalVirtualGroupID) {
 		return false, nil
 	}
 	gvg, err := chain.QueryGlobalVirtualGroup(ctx, meta.GlobalVirtualGroupID)
@@ -364,7 +455,7 @@ func (s *TaskRetryScheduler) isSealable(ctx context.Context, meta *spdb.UploadOb
 	}
 
 	checksums := objectInfo.GetChecksums()
-	if meta.IsAgentUpload {
+	if isDelegated(meta, objectInfo) {
 		checksums, err = s.makeCheckSumsForAgentUpload(ctx, objectInfo, meta.SecondaryEndpoints)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, nil

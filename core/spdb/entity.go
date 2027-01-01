@@ -28,6 +28,7 @@ type UploadObjectMeta struct {
 	ErrorDescription      string
 	CreateTimeStampSecond int64
 	IsAgentUpload         bool
+	ObjectUpdatedAt       int64 // the time of the update that the upload is of, as the chain has it
 }
 
 // GCObjectMeta defines the gc object range progress info.

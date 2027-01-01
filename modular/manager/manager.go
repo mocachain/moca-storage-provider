@@ -595,6 +595,10 @@ func (m *ManageModular) LoadTaskFromDB() error {
 			log.Infow("object is not in create status and continue", "object_info", objectInfo)
 			continue
 		}
+		if !isUploadOf(meta, objectInfo) {
+			log.Infow("the upload is not of the latest update and continue", "object_info", objectInfo)
+			continue
+		}
 		storageParams, queryErr := m.baseApp.Consensus().QueryStorageParamsByTimestamp(context.Background(), objectInfo.GetLatestUpdatedTime())
 		if queryErr != nil {
 			log.Errorw("failed to query storage param and continue", "object_id", meta.ObjectID, "error", queryErr)
@@ -602,7 +606,7 @@ func (m *ManageModular) LoadTaskFromDB() error {
 		}
 		replicateTask := &gfsptask.GfSpReplicatePieceTask{}
 		replicateTask.InitReplicatePieceTask(objectInfo, storageParams, m.baseApp.TaskPriority(replicateTask),
-			m.baseApp.TaskTimeout(replicateTask, objectInfo.GetPayloadSize()), m.baseApp.TaskMaxRetry(replicateTask), meta.IsAgentUpload)
+			m.baseApp.TaskTimeout(replicateTask, objectInfo.GetPayloadSize()), m.baseApp.TaskMaxRetry(replicateTask), isDelegated(meta, objectInfo))
 
 		// retrieve objects from the database that have not completed the replicate piece, reselect gvg, and then add them to the replicate queue
 		bucketInfo, err := m.baseApp.GfSpClient().GetBucketByBucketName(context.Background(), objectInfo.BucketName, true)
@@ -652,6 +656,10 @@ func (m *ManageModular) LoadTaskFromDB() error {
 			log.Infow("object is not in create status and continue", "object_info", objectInfo)
 			continue
 		}
+		if !isUploadOf(meta, objectInfo) {
+			log.Infow("the upload is not of the latest update and continue", "object_info", objectInfo)
+			continue
+		}
 		storageParams, queryErr := m.baseApp.Consensus().QueryStorageParamsByTimestamp(context.Background(), objectInfo.GetLatestUpdatedTime())
 		if queryErr != nil {
 			log.Errorw("failed to query storage param and continue", "object_id", meta.ObjectID, "error", queryErr)
@@ -659,7 +667,7 @@ func (m *ManageModular) LoadTaskFromDB() error {
 		}
 		sealTask := &gfsptask.GfSpSealObjectTask{}
 		sealTask.InitSealObjectTask(meta.GlobalVirtualGroupID, objectInfo, storageParams, m.baseApp.TaskPriority(sealTask),
-			meta.SecondaryEndpoints, meta.SecondarySignatures, m.baseApp.TaskTimeout(sealTask, 0), m.baseApp.TaskMaxRetry(sealTask), meta.IsAgentUpload)
+			meta.SecondaryEndpoints, meta.SecondarySignatures, m.baseApp.TaskTimeout(sealTask, 0), m.baseApp.TaskMaxRetry(sealTask), isDelegated(meta, objectInfo))
 		pushErr := m.sealQueue.Push(sealTask)
 		if pushErr != nil {
 			log.Errorw("failed to push seal object task to queue", "object_info", objectInfo, "error", pushErr)
@@ -762,9 +770,14 @@ type movingUpload struct {
 // moveUpload keeps the object of the task, and counts its upload as unfinished, until the returned func is called. The
 // upload is between two queues in the meantime.
 func (m *ManageModular) moveUpload(t task.Task) (moved func()) {
-	key, account := t.Key(), uploadAccount(t)
 	m.uploadMux.Lock()
 	defer m.uploadMux.Unlock()
+	return m.keepObject(t)
+}
+
+// keepObject does what moveUpload does. The caller holds uploadMux.
+func (m *ManageModular) keepObject(t task.Task) (moved func()) {
+	key, account := t.Key(), uploadAccount(t)
 	m.movingUploads[key] = movingUpload{account: account, reports: m.movingUploads[key].reports + 1}
 	return func() {
 		m.uploadMux.Lock()

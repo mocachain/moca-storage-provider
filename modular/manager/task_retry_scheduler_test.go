@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/mocachain/moca-common/go/hash"
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
+	"github.com/mocachain/moca-storage-provider/base/gfspconfig"
 	"github.com/mocachain/moca-storage-provider/base/gfsppieceop"
+	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
@@ -119,6 +122,13 @@ type staleUpload struct {
 	objectErr     error
 	integrityErr  error
 	txErr         error
+
+	recorded  *spdb.UploadObjectMeta // the record of the upload, meta is the one that the scheduler has listed
+	recordErr error
+	before    func(m *ManageModular)
+	onTx      func(m *ManageModular)
+
+	rejectedBefore bool // the reject is the one of an earlier object with the name
 }
 
 func newStaleUpload(t *testing.T) *staleUpload {
@@ -132,6 +142,7 @@ func newStaleUpload(t *testing.T) *staleUpload {
 		familyPrimary: 1,
 		familyGVGs:    []uint32{5},
 	}
+	u.recorded = u.meta
 	for range u.meta.SecondaryEndpoints {
 		key, err := bls.GenerateBlsKey()
 		require.NoError(t, err)
@@ -155,9 +166,15 @@ func (u *staleUpload) sign(t *testing.T, checksums [][]byte) {
 	}
 }
 
-// retry runs retryRejectUnsealTask and returns the kinds of the calls it made, without repeats.
-func (u *staleUpload) retry(t *testing.T) ([]string, error) {
-	m := setup(t)
+func (u *staleUpload) startUpload(m *ManageModular) error {
+	task := &gfsptask.GfSpUploadObjectTask{}
+	task.InitUploadObjectTask(1, u.object, &storagetypes.Params{}, 600, false)
+	return m.HandleCreateUploadObjectTask(context.Background(), task)
+}
+
+// retry runs one of the retries and returns the kinds of the calls it made, without repeats.
+func (u *staleUpload) retry(t *testing.T, retry func(*TaskRetryScheduler, *spdb.UploadObjectMeta) error) ([]string, error) {
+	m, _ := configuredManager(t, gfspconfig.ParallelConfig{})
 	ctrl := gomock.NewController(t)
 	chain := consensus.NewMockConsensus(ctrl)
 	db := spdb.NewMockSPDB(ctrl)
@@ -167,7 +184,17 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 	m.baseApp.SetGfSpClient(client)
 	m.baseApp.SetPieceOp(&gfsppieceop.GfSpPieceOp{})
 
-	chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").Return(u.object, u.objectErr).AnyTimes()
+	rejected := false
+	chain.EXPECT().QueryObjectInfoByID(gomock.Any(), "1").DoAndReturn(func(context.Context, string) (*storagetypes.ObjectInfo, error) {
+		object := *u.object
+		if rejected && !u.rejectedBefore {
+			if !object.IsUpdating {
+				return nil, errors.New("rpc error: code = Unknown desc = No such object: unknown request")
+			}
+			object.IsUpdating = false
+		}
+		return &object, u.objectErr
+	}).AnyTimes()
 	chain.EXPECT().QueryBucketInfo(gomock.Any(), "bucket").
 		Return(&storagetypes.BucketInfo{GlobalVirtualGroupFamilyId: 3}, nil).AnyTimes()
 	chain.EXPECT().QueryVirtualGroupFamily(gomock.Any(), uint32(3)).Return(&virtualgrouptypes.GlobalVirtualGroupFamily{
@@ -196,7 +223,17 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 		}).AnyTimes()
 
 	var calls []string
+	db.EXPECT().GetUploadProgress(uint64(1)).DoAndReturn(func(uint64) (*spdb.UploadObjectMeta, error) {
+		if u.recorded == nil && u.recordErr == nil {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return u.recorded, u.recordErr
+	}).AnyTimes()
+	db.EXPECT().InsertUploadProgress(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	record := func(call string) {
+		if u.onTx != nil && call != "delete progress" {
+			u.onTx(m)
+		}
 		if len(calls) == 0 || calls[len(calls)-1] != call {
 			calls = append(calls, call)
 		}
@@ -206,11 +243,14 @@ func (u *staleUpload) retry(t *testing.T) ([]string, error) {
 	client.EXPECT().SealObjectV2(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(any, any) (string, error) { record("seal v2"); return "", u.txErr }).AnyTimes()
 	client.EXPECT().RejectUnSealObject(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(any, any) (string, error) { record("reject"); return "", u.txErr }).AnyTimes()
+		DoAndReturn(func(any, any) (string, error) { record("reject"); rejected = true; return "", u.txErr }).AnyTimes()
 	db.EXPECT().DeleteUploadProgress(uint64(1)).
 		DoAndReturn(func(uint64) error { record("delete progress"); return nil }).AnyTimes()
 
-	err := NewTaskRetryScheduler(m).retryRejectUnsealTask(u.meta)
+	if u.before != nil {
+		u.before(m)
+	}
+	err := retry(NewTaskRetryScheduler(m), u.meta)
 	return calls, err
 }
 
@@ -218,6 +258,9 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 	errTx := errors.New("node unavailable")
 	delegated := func(t *testing.T, u *staleUpload) {
 		u.object.Checksums = nil
+		if u.shadow != nil {
+			u.shadow.Checksums = nil
+		}
 		u.meta.IsAgentUpload = true
 		u.sign(t, [][]byte{
 			hash.GenerateIntegrityHash([][]byte{[]byte("p0")}),
@@ -234,6 +277,7 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 			Checksums: [][]byte{[]byte("n0"), []byte("n1"), []byte("n2")},
 		}
 		u.updatedAt = u.shadow.UpdatedAt
+		u.meta.ObjectUpdatedAt = u.shadow.UpdatedAt
 	}
 	cases := []struct {
 		name    string
@@ -245,6 +289,19 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 		{"replicated, delegated", delegated, []string{"seal v2", "delete progress"}, nil},
 		{"replicated, seal fails", func(_ *testing.T, u *staleUpload) { u.txErr = errTx }, []string{"seal"}, errTx},
 		{"not replicated", func(_ *testing.T, u *staleUpload) { u.meta.SecondarySignatures = nil }, []string{"reject", "delete progress"}, nil},
+		{"not replicated, reject of an earlier object", func(_ *testing.T, u *staleUpload) {
+			u.meta.SecondarySignatures = nil
+			u.rejectedBefore = true
+		}, []string{"reject"}, errNotRejected},
+		{"update, not replicated, reject of an earlier update", func(_ *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			u.rejectedBefore = true
+		}, []string{"reject"}, errNotRejected},
+		{"update, not replicated, the next update began after the reject", func(_ *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			u.rejectedBefore = true
+			u.onTx = func(*ManageModular) { u.shadow.UpdatedAt = time.Now().Unix() }
+		}, []string{"reject", "delete progress"}, nil},
 		{"not replicated, reject fails", func(_ *testing.T, u *staleUpload) {
 			u.meta.SecondarySignatures = nil
 			u.txErr = errTx
@@ -271,6 +328,19 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 			update(u, 48*time.Hour)
 			delegated(t, u)
 		}, []string{"seal v2", "delete progress"}, nil},
+		{"update, the upload is of the content before", func(t *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			delegated(t, u)
+			u.meta.ObjectUpdatedAt = 0
+			u.meta.CreateTimeStampSecond = u.shadow.UpdatedAt - 1
+		}, []string{"reject", "delete progress"}, nil},
+		{"update, recorded without its time", func(t *testing.T, u *staleUpload) {
+			update(u, 48*time.Hour)
+			u.sign(t, u.shadow.Checksums)
+			u.meta.ObjectUpdatedAt = 0
+			u.meta.CreateTimeStampSecond = u.shadow.UpdatedAt
+		}, []string{"seal", "delete progress"}, nil},
+		{"recorded as delegated, checksums on chain", func(_ *testing.T, u *staleUpload) { u.meta.IsAgentUpload = true }, []string{"seal", "delete progress"}, nil},
 		{"update, not replicated", func(_ *testing.T, u *staleUpload) { update(u, 48*time.Hour) }, []string{"reject", "delete progress"}, nil},
 		{"update began in the seal window", func(_ *testing.T, u *staleUpload) { update(u, time.Minute) }, nil, nil},
 		{"object deleted", func(_ *testing.T, u *staleUpload) {
@@ -283,11 +353,118 @@ func TestRetryRejectUnsealTask(t *testing.T) {
 				u := newStaleUpload(t)
 				tc.change(t, u)
 
-				calls, err := u.retry(t)
+				calls, err := u.retry(t, (*TaskRetryScheduler).retryRejectUnsealTask)
 
 				assert.ErrorIs(t, err, tc.wantErr)
 				assert.Equal(t, tc.want, calls)
 			})
+		})
+	}
+}
+
+// The seal and the reject of an earlier upload keep the object: no upload of it begins before the chain has answered, and
+// they don't begin during one. They are for the upload as it is recorded at that moment.
+func TestTaskRetryScheduler_HoldsTheObject(t *testing.T) {
+	errDB := errors.New("db unavailable")
+	signed := func(u *staleUpload) *spdb.UploadObjectMeta { meta := *u.meta; return &meta }
+	retries := map[string]func(*TaskRetryScheduler, *spdb.UploadObjectMeta) error{
+		"seal": func(s *TaskRetryScheduler, meta *spdb.UploadObjectMeta) error {
+			return s.holdingObject(s.retrySealTask)(meta)
+		},
+		"reject": func(s *TaskRetryScheduler, meta *spdb.UploadObjectMeta) error {
+			return s.holdingObject(s.retryRejectUnsealTask)(meta)
+		},
+	}
+	for _, tc := range []struct {
+		name       string
+		change     func(t *testing.T, u *staleUpload)
+		wantSeal   []string
+		wantReject []string
+		wantErr    error
+	}{
+		{"no other task", func(*testing.T, *staleUpload) {}, []string{"seal", "delete progress"}, []string{"seal", "delete progress"}, nil},
+		{"replicated since it was listed", func(_ *testing.T, u *staleUpload) {
+			u.recorded = signed(u)
+			u.meta.SecondarySignatures = nil
+		}, []string{"seal", "delete progress"}, []string{"seal", "delete progress"}, nil},
+		{"an upload runs", func(t *testing.T, u *staleUpload) {
+			u.before = func(m *ManageModular) { require.NoError(t, u.startUpload(m)) }
+		}, nil, nil, ErrRepeatedTask},
+		{"an upload has stopped", func(t *testing.T, u *staleUpload) {
+			u.before = func(m *ManageModular) {
+				require.NoError(t, u.startUpload(m))
+				time.Sleep(601 * time.Second)
+			}
+		}, []string{"seal", "delete progress"}, []string{"seal", "delete progress"}, nil},
+		{"sealed since it was listed", func(_ *testing.T, u *staleUpload) { u.recorded = nil }, nil, nil, nil},
+		{"uploaded anew since it was listed", func(_ *testing.T, u *staleUpload) {
+			u.recorded = signed(u)
+			u.recorded.CreateTimeStampSecond++
+		}, nil, nil, nil},
+		{"updated and uploaded since it was listed", func(_ *testing.T, u *staleUpload) {
+			u.recorded = signed(u)
+			u.recorded.ObjectUpdatedAt = 7
+		}, nil, nil, nil},
+		{"no answer about the record", func(_ *testing.T, u *staleUpload) { u.recordErr = errDB }, nil, nil, errDB},
+		{"no answer about the object", func(_ *testing.T, u *staleUpload) { u.objectErr = errDB }, nil, nil, errDB},
+	} {
+		for name, retry := range retries {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					u := newStaleUpload(t)
+					tc.change(t, u)
+					var manager *ManageModular
+					u.onTx = func(m *ManageModular) {
+						manager = m
+						assert.Equal(t, ErrRepeatedTask, u.startUpload(m))
+					}
+
+					calls, err := u.retry(t, retry)
+
+					assert.ErrorIs(t, err, tc.wantErr)
+					if name == "seal" {
+						assert.Equal(t, tc.wantSeal, calls)
+					} else {
+						assert.Equal(t, tc.wantReject, calls)
+					}
+					if manager != nil {
+						assert.NoError(t, u.startUpload(manager), "the object is free again")
+					}
+				})
+			})
+		}
+	}
+}
+
+// An object that the chain doesn't have is not sealed, and the reject deletes its record.
+func TestTaskRetryScheduler_ObjectThatIsGone(t *testing.T) {
+	u := newStaleUpload(t)
+	u.objectErr = errors.New("rpc error: code = Unknown desc = No such object: unknown request")
+	calls, err := u.retry(t, func(s *TaskRetryScheduler, meta *spdb.UploadObjectMeta) error {
+		return s.holdingObject(s.retrySealTask)(meta)
+	})
+	assert.ErrorIs(t, err, u.objectErr)
+	assert.Empty(t, calls)
+	calls, err = u.retry(t, func(s *TaskRetryScheduler, meta *spdb.UploadObjectMeta) error {
+		return s.holdingObject(s.retryRejectUnsealTask)(meta)
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"delete progress"}, calls)
+}
+
+// An upload of the content before an update is not replicated or sealed for the update.
+func TestTaskRetryScheduler_LeavesAnUploadOfTheContentBefore(t *testing.T) {
+	for name, retry := range map[string]func(*TaskRetryScheduler, *spdb.UploadObjectMeta) error{
+		"replicate": (*TaskRetryScheduler).retryReplicateTask,
+		"seal":      (*TaskRetryScheduler).retrySealTask,
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newStaleUpload(t)
+			u.object.ObjectStatus, u.object.IsUpdating = storagetypes.OBJECT_STATUS_SEALED, true
+			u.shadow = &storagetypes.ShadowObjectInfo{Id: u.object.Id, PayloadSize: 10, Version: 2, UpdatedAt: 7}
+			calls, err := u.retry(t, retry)
+			assert.ErrorIs(t, err, errStaleUpload)
+			assert.Empty(t, calls)
 		})
 	}
 }

@@ -27,6 +27,7 @@ import (
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	"github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/core/taskqueue"
 	"github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 )
@@ -249,6 +250,14 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 			ObjectID:           2,
 			SecondaryEndpoints: []string{"endpoint"},
 		},
+		{
+			ObjectID:        3, // the upload of an update that has ended
+			ObjectUpdatedAt: 7,
+		},
+		{ObjectID: 4, IsAgentUpload: true},
+		{ObjectID: 5, IsAgentUpload: true},
+		{ObjectID: 6, CreateTimeStampSecond: 50},
+		{ObjectID: 7, CreateTimeStampSecond: 49},
 	}, nil).AnyTimes()
 
 	m3 := gfspclient.NewMockGfSpClientAPI(ctrl)
@@ -258,7 +267,7 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 			GlobalVirtualGroupFamilyId: 1,
 		}}, nil).AnyTimes()
 
-	for _, objectID := range []uint64{1, 2} {
+	for _, objectID := range []uint64{1, 2, 4, 5, 6} {
 		m1.EXPECT().UpdateUploadProgress(&spdb.UploadObjectMeta{
 			ObjectID: objectID, TaskState: storetypes.TaskState_TASK_STATE_REPLICATE_OBJECT_DOING,
 		}).Return(nil)
@@ -273,9 +282,17 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 
 	m2 := consensus.NewMockConsensus(ctrl)
 	manage.baseApp.SetConsensus(m2)
-	m2.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).Return(&types0.ObjectInfo{
-		ObjectStatus: types0.OBJECT_STATUS_CREATED,
-	}, nil).AnyTimes()
+	m2.EXPECT().QueryObjectInfoByID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (*types0.ObjectInfo, error) {
+		object := &types0.ObjectInfo{Id: sdkmath.NewUintFromString(id), ObjectStatus: types0.OBJECT_STATUS_CREATED}
+		switch id {
+		case "5":
+			object.Checksums = [][]byte{[]byte("c0")}
+		case "6", "7":
+			object.ObjectStatus, object.IsUpdating = types0.OBJECT_STATUS_SEALED, true
+		}
+		return object, nil
+	}).AnyTimes()
+	m2.EXPECT().QueryShadowObjectInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&types0.ShadowObjectInfo{Version: 1, UpdatedAt: 50}, nil).AnyTimes()
 	m2.EXPECT().QueryStorageParamsByTimestamp(gomock.Any(), gomock.Any()).Return(&types0.Params{}, nil).AnyTimes()
 
 	m1.EXPECT().GetUploadMetasToSeal(gomock.Any(), gomock.Any()).Return([]*spdb.UploadObjectMeta{
@@ -284,12 +301,36 @@ func TestManageModular_LoadTaskFromDB(t *testing.T) {
 			GlobalVirtualGroupID: 1,
 			SecondaryEndpoints:   []string{"endpoint"},
 		},
+		{
+			ObjectID:        3,
+			ObjectUpdatedAt: 7,
+		},
+		{ObjectID: 4, IsAgentUpload: true},
+		{ObjectID: 5, IsAgentUpload: true},
+		{ObjectID: 6, CreateTimeStampSecond: 50},
+		{ObjectID: 7, CreateTimeStampSecond: 49},
 	}, nil).AnyTimes()
+	replicated, sealed := map[uint64]bool{}, map[uint64]bool{} // the objects with a task, and whether it is a delegated one
+	queue := func(tasks map[uint64]bool) *taskqueue.MockTQueueOnStrategyWithLimit {
+		queue := taskqueue.NewMockTQueueOnStrategyWithLimit(ctrl)
+		queue.EXPECT().Push(gomock.Any()).DoAndReturn(func(pushed task.Task) error {
+			object := pushed.(interface {
+				GetObjectInfo() *types0.ObjectInfo
+				GetIsAgentUpload() bool
+			})
+			tasks[object.GetObjectInfo().Id.Uint64()] = object.GetIsAgentUpload()
+			return nil
+		}).AnyTimes()
+		return queue
+	}
+	manage.replicateQueue, manage.sealQueue = queue(replicated), queue(sealed)
 
 	m1.EXPECT().GetGCObjectBlockHeight().Return(uint64(0), nil)
 	m1.EXPECT().GetGCMetasToGC(-1).Return(nil, nil)
 	err := manage.LoadTaskFromDB()
 	assert.Equal(t, nil, err)
+	assert.Equal(t, map[uint64]bool{1: false, 2: false, 4: true, 5: false, 6: false}, replicated)
+	assert.Equal(t, map[uint64]bool{1: false, 4: true, 5: false, 6: false}, sealed)
 }
 
 // After a start the gc of deleted objects continues from the first block of the oldest block range that was handed
