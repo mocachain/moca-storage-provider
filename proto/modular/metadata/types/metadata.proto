@@ -852,6 +852,8 @@ message GfSpListCompleteMigrationBucketEventsResponse {
   repeated moca.storage.EventCompleteMigrationBucket complete_events = 1;
   // last_block_id is the last block whose events are listed
   uint64 last_block_id = 2;
+  // complete_blocks are the blocks of complete_events, in the same order
+  repeated uint64 complete_blocks = 3;
 }
 
 // GfSpListSwapOutEventsRequest is request type for the GfSpListSwapOutEvents
@@ -1236,6 +1238,8 @@ message GfSpVerifyMigrateGVGPermissionRequest {
 message GfSpVerifyMigrateGVGPermissionResponse {
   // effect define the effect of the operation permission, include Allow or deny
   moca.permission.Effect effect = 1;
+  // start_block is the block in which the bucket migration started, 0 for a swap out
+  uint64 start_block = 2;
 }
 
 // GfSpGetBucketSizeRequest is request type for the GfSpGetBucketSize RPC method

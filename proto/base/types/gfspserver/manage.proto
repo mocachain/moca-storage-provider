@@ -82,6 +82,10 @@ message GfSpNotifyMigrateSwapOutResponse {
 message GfSpNotifyPreMigrateBucketRequest {
   // bucket_id is the id of the bucket
   uint64 bucket_id = 1;
+  // dst_sp_id is the id of the sp that the bucket migrates to
+  uint32 dst_sp_id = 2;
+  // start_block is the block in which the migration started
+  uint64 start_block = 3;
 }
 
 message GfSpNotifyPreMigrateBucketResponse {
@@ -93,6 +97,10 @@ message GfSpNotifyPostMigrateBucketRequest {
   // bucket_id is the id of the bucket
   uint64 bucket_id = 1;
   base.types.gfsptask.GfSpBucketMigrationInfo bucket_migration_info = 2;
+  // dst_sp_id is the id of the sp that the bucket migrated to
+  uint32 dst_sp_id = 3;
+  // start_block is the block in which the migration started, 0 if it is not known
+  uint64 start_block = 4;
 }
 
 message GfSpNotifyPostMigrateBucketResponse {

@@ -21,6 +21,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/gfspclient"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	"github.com/mocachain/moca-storage-provider/util"
 	"github.com/mocachain/moca/v2/sdk/keys"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
@@ -803,7 +804,7 @@ func setupSecondaryBlsMigrationChain(t *testing.T, g *GateModular, clientMock *g
 	g.baseApp.SetConsensus(consensusMock)
 	g.spCachePool = NewSPCachePool(consensusMock)
 	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(&effect, nil).AnyTimes()
+		Return(&metadatatypes.GfSpVerifyMigrateGVGPermissionResponse{Effect: effect}, nil).AnyTimes()
 }
 
 func setupRequiredSecondaryBlsMigrationChain(t *testing.T, g *GateModular, ctrl *gomock.Controller,
@@ -820,9 +821,8 @@ func setupRequiredSecondaryBlsMigrationChain(t *testing.T, g *GateModular, ctrl 
 		Return(&virtual_types.GlobalVirtualGroup{Id: 3, PrimarySpId: mockSelfSPID, SecondarySpIds: []uint32{mockSecondarySPID}}, nil).Times(1)
 	g.baseApp.SetConsensus(consensusMock)
 	g.spCachePool = NewSPCachePool(consensusMock)
-	effect := permissiontypes.EFFECT_ALLOW
 	clientMock.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(&effect, nil).Times(1)
+		Return(&metadatatypes.GfSpVerifyMigrateGVGPermissionResponse{Effect: permissiontypes.EFFECT_ALLOW}, nil).Times(1)
 }
 
 // setupSwapOutChain wires the chain state the swap out in mockSwapOutMsgHeader

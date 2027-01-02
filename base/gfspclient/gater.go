@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/cosmos/gogoproto/proto"
@@ -70,6 +71,8 @@ const (
 	PostMigrateBucketPath = "/moca/migrate/v1/post-migrate-bucket"
 	// GnfdMigrateBucketMsgHeader defines migrate bucket msg header
 	GnfdMigrateBucketMsgHeader = "X-Gnfd-Migrate-Bucket-Msg"
+	// GnfdMigrateStartBlockHeader defines the block in which the bucket migration of a notice started
+	GnfdMigrateStartBlockHeader = "X-Gnfd-Migrate-Start-Block"
 	// GnfdUnsignedApprovalMsgHeader defines unsigned msg, which is used by get-approval
 	GnfdUnsignedApprovalMsgHeader = "X-Gnfd-Unsigned-Msg"
 	// GnfdSignedApprovalMsgHeader defines signed msg, which is used by get-approval
@@ -275,8 +278,9 @@ func (s *GfSpClient) QueryLatestBucketQuota(ctx context.Context, endpoint string
 	return quotaResult, nil
 }
 
-// PreMigrateBucket is used to notify src sp and deduct bucket quota before send dest sp migrate gvg task
-func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+// PreMigrateBucket is used to notify src sp and deduct bucket quota before send dest sp migrate gvg task. startBlock is
+// the block in which the migration started.
+func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, preMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+PreMigrateBucketPath, nil)
 	if err != nil {
 		log.CtxErrorw(ctx, "client failed to connect to gateway", "endpoint", srcSPEndpoint, "error", err)
@@ -288,6 +292,7 @@ func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string,
 		return gfsptask.GfSpBucketQuotaInfo{}, err
 	}
 	req.Header.Add(GnfdMigrateBucketMsgHeader, hex.EncodeToString(msg))
+	setMigrateStartBlock(req, startBlock)
 	resp, err := s.HTTPClient(ctx).Do(req)
 	if err != nil {
 		log.Errorw("failed to pre migrate bucket msg", "bucket_migration_info", preMsg, "error", err)
@@ -312,9 +317,18 @@ func (s *GfSpClient) PreMigrateBucket(ctx context.Context, srcSPEndpoint string,
 	return quotaResult, nil
 }
 
+// setMigrateStartBlock adds the block to a notice. It is a header of its own, because the version before doesn't know it
+// and could not check the signature of a message that has it.
+func setMigrateStartBlock(req *http.Request, startBlock uint64) {
+	if startBlock != 0 {
+		req.Header.Set(GnfdMigrateStartBlockHeader, strconv.FormatUint(startBlock, 10))
+	}
+}
+
 // PostMigrateBucket tells the source sp of a bucket migration how it ended. It returns ErrNoPermission when the source
-// sp answers that the bucket does not migrate to this sp.
-func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+// sp answers that the bucket does not migrate to this sp. startBlock is the block in which the migration started, 0 if it
+// is not known.
+func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string, startBlock uint64, postMsg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 	bucketID := postMsg.GetBucketId()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcSPEndpoint+PostMigrateBucketPath, nil)
 	if err != nil {
@@ -328,6 +342,7 @@ func (s *GfSpClient) PostMigrateBucket(ctx context.Context, srcSPEndpoint string
 		return gfsptask.GfSpBucketQuotaInfo{}, err
 	}
 	req.Header.Add(GnfdMigrateBucketMsgHeader, hex.EncodeToString(msg))
+	setMigrateStartBlock(req, startBlock)
 	resp, err := s.HTTPClient(ctx).Do(req)
 	if err != nil {
 		log.Errorw("failed to post migrate bucket to src sp", "bucket_id", bucketID, "error", err)

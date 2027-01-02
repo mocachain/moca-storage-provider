@@ -393,6 +393,12 @@ func TestSpDBImpl_CheckQuotaAndAddReadRecordFailure7(t *testing.T) {
 	assert.Contains(t, err.Error(), "has affected more than one rows")
 }
 
+// expectTrafficLock is the lock of lockTraffic.
+func expectTrafficLock(mock sqlmock.Sqlmock, bucketID uint64) {
+	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ? ORDER BY month LIMIT 1 FOR UPDATE").WithArgs(bucketID).
+		WillReturnRows(sqlmock.NewRows([]string{"bucket_id"}).AddRow(bucketID))
+}
+
 func TestSpDBImpl_UpdateExtraQuotaSuccess(t *testing.T) {
 	extraQuota := uint64(20)
 
@@ -412,6 +418,7 @@ func TestSpDBImpl_UpdateExtraQuotaSuccess(t *testing.T) {
 	s, mock := setupDB(t)
 
 	mock.ExpectBegin()
+	expectTrafficLock(mock, 2)
 	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_id", "year_month", "bucket_name", "read_consumed_size", "free_quota_consumed_size",
 		"free_quota_size", "charged_quota_size", "modified_time", "monthly_free_quota_consumed_size", "monthly_quota_size",
@@ -446,6 +453,7 @@ func TestSpDBImpl_UpdateExtraQuotaSuccess2(t *testing.T) {
 	s, mock := setupDB(t)
 
 	mock.ExpectBegin()
+	expectTrafficLock(mock, 2)
 	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_id", "year_month", "bucket_name", "read_consumed_size", "free_quota_consumed_size",
 		"free_quota_size", "charged_quota_size", "modified_time", "monthly_free_quota_consumed_size", "monthly_quota_size",
@@ -466,16 +474,18 @@ func TestSpDBImpl_UpdateExtraQuotaOfTheLastMonth(t *testing.T) {
 	thisMonth, err := time.Parse("2006-01", GetCurrentYearMonth())
 	require.NoError(t, err)
 	lastMonth := TimeToYearMonth(thisMonth.AddDate(0, -1, 0))
-	query := "SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE"
-
 	s, mock := setupDB(t)
 	mock.ExpectBegin()
-	mock.ExpectQuery(query).WithArgs(2, GetCurrentYearMonth()).WillReturnRows(sqlmock.NewRows([]string{"bucket_id"}))
-	mock.ExpectQuery(query).WithArgs(2, lastMonth).WillReturnRows(sqlmock.NewRows([]string{
-		"bucket_id", "month", "read_consumed_size", "free_quota_consumed_size", "free_quota_size", "monthly_free_quota_consumed_size", "monthly_quota_size",
-	}).AddRow(2, lastMonth, 0, 30, 10, 0, 0))
-	mock.ExpectExec("UPDATE `bucket_traffic` SET `read_consumed_size`=?,`free_quota_consumed_size`=?,`monthly_free_quota_consumed_size`=?,`free_quota_size`=?,`monthly_quota_size`=?,`modified_time`=? WHERE `bucket_id` = ? AND `month` = ?").
-		WithArgs(0, 10, 0, 30, 0, sqlmock.AnyArg(), 2, lastMonth).WillReturnResult(sqlmock.NewResult(1, 1))
+	expectTrafficLock(mock, 2)
+	lastRow := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"bucket_id", "month", "read_consumed_size", "free_quota_consumed_size", "free_quota_size"}).AddRow(2, lastMonth, 15, 30, 10)
+	}
+	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ? ORDER BY month DESC LIMIT 1 FOR UPDATE").WithArgs(2).WillReturnRows(lastRow())
+	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ? and month = ? LIMIT 1 FOR UPDATE").WithArgs(2, lastMonth).WillReturnRows(lastRow())
+	mock.ExpectExec("UPDATE `bucket_traffic` SET `free_quota_consumed_size`=?,`modified_time`=? WHERE `bucket_id` = ? AND `month` = ?").
+		WithArgs(10, sqlmock.AnyArg(), 2, lastMonth).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("UPDATE `bucket_traffic` SET `free_quota_size`=?,`modified_time`=? WHERE `bucket_id` = ? AND `month` = ?").
+		WithArgs(30, sqlmock.AnyArg(), 2, lastMonth).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
 	require.NoError(t, s.UpdateExtraQuota(2, 20, lastMonth))
@@ -507,6 +517,7 @@ func TestSpDBImpl_UpdateExtraQuotaCapsRefundAtConsumedFreeQuota(t *testing.T) {
 	s, mock := setupDB(t)
 
 	mock.ExpectBegin()
+	expectTrafficLock(mock, 2)
 	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_id", "year_month", "bucket_name", "read_consumed_size", "free_quota_consumed_size",
 		"free_quota_size", "charged_quota_size", "modified_time", "monthly_free_quota_consumed_size", "monthly_quota_size",
@@ -541,6 +552,7 @@ func TestSpDBImpl_UpdateExtraQuotaFail(t *testing.T) {
 	s, mock := setupDB(t)
 
 	mock.ExpectBegin()
+	expectTrafficLock(mock, 2)
 	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ?  and month = ? ORDER BY `bucket_traffic`.`bucket_id` LIMIT 1 FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_id", "year_month", "bucket_name", "read_consumed_size", "free_quota_consumed_size",
 		"free_quota_size", "charged_quota_size", "modified_time",
@@ -711,7 +723,8 @@ func TestSpDBImpl_InitBucketTrafficSuccess(t *testing.T) {
 		}).AddRow(b.BucketID, b.BucketName, b.ReadConsumedSize,
 			b.FreeQuotaConsumedSize, b.FreeQuotaSize, b.ChargedQuotaSize, b.ModifiedTime))
 
-	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ? ORDER BY month DESC LIMIT 1").WillReturnRows(sqlmock.NewRows([]string{
+	expectTrafficLock(mock, 2)
+	mock.ExpectQuery("SELECT * FROM `bucket_traffic` WHERE bucket_id = ? ORDER BY month DESC LIMIT 1 FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_id", "bucket_name", "read_consumed_size", "free_quota_consumed_size",
 		"free_quota_size", "charged_quota_size", "modified_time",
 	}).AddRow(b.BucketID, b.BucketName, b.ReadConsumedSize,

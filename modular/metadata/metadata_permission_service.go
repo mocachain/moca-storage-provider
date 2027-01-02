@@ -506,49 +506,48 @@ func (r *MetadataModular) GfSpListObjectPolicies(ctx context.Context, req *types
 // GfSpVerifyMigrateGVGPermission verify the destination sp id of bucket migration & swap out
 // When bucketID is not 0, it means bucket migration; otherwise, it means SP exit
 func (r *MetadataModular) GfSpVerifyMigrateGVGPermission(ctx context.Context, req *types.GfSpVerifyMigrateGVGPermissionRequest) (resp *types.GfSpVerifyMigrateGVGPermissionResponse, err error) {
-	var effect permtypes.Effect
+	resp = &types.GfSpVerifyMigrateGVGPermissionResponse{}
 
 	ctx = log.Context(ctx, req)
 
 	if req.BucketId != 0 {
-		effect, err = r.verifyBucketMigration(ctx, req.BucketId, req.DstSpId)
+		resp.Effect, resp.StartBlock, err = r.verifyBucketMigration(ctx, req.BucketId, req.DstSpId)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to verify the destination sp id of bucket migration", "error", err)
 			return nil, err
 		}
 	} else {
-		effect, err = r.verifySwapOut(ctx, req.GvgId, req.DstSpId, req.PrimarySlot)
+		resp.Effect, err = r.verifySwapOut(ctx, req.GvgId, req.DstSpId, req.PrimarySlot)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to verify the destination sp id of swap out", "error", err)
 			return nil, err
 		}
 	}
 
-	resp = &types.GfSpVerifyMigrateGVGPermissionResponse{Effect: effect}
 	log.CtxInfow(ctx, "succeed to verify the destination sp id of bucket migration & swap out")
 	return resp, nil
 }
 
 // verifyBucketMigration tells dstSpID the state of the bucket's latest migration:
-//   - active: EFFECT_ALLOW
+//   - active: EFFECT_ALLOW and the block in which it started
 //   - ended, because it was cancelled, rejected or completed: ErrMigrationEnded
 //   - none, because it goes to another sp: EFFECT_DENY
-func (r *MetadataModular) verifyBucketMigration(ctx context.Context, bucketID uint64, dstSpID uint32) (permtypes.Effect, error) {
+func (r *MetadataModular) verifyBucketMigration(ctx context.Context, bucketID uint64, dstSpID uint32) (permtypes.Effect, uint64, error) {
 	event, err := r.baseApp.GfBsDB().GetEventMigrationBucketByBucketID(common.BigToHash(math.NewUint(bucketID).BigInt()))
 	ended := errors.Is(err, bsdb.ErrMigrationEnded)
 	if err != nil && !ended {
 		log.CtxErrorw(ctx, "failed to get migration bucket event by bucket id", "error", err)
-		return permtypes.EFFECT_DENY, err
+		return permtypes.EFFECT_DENY, 0, err
 	}
 
 	if event == nil || event.DstPrimarySpId != dstSpID {
-		return permtypes.EFFECT_DENY, nil
+		return permtypes.EFFECT_DENY, 0, nil
 	}
 	if ended {
-		return permtypes.EFFECT_DENY, ErrMigrationEnded
+		return permtypes.EFFECT_DENY, 0, ErrMigrationEnded
 	}
 
-	return permtypes.EFFECT_ALLOW, nil
+	return permtypes.EFFECT_ALLOW, uint64(event.CreateAt), nil
 }
 
 // verifySwapOut lets dstSpID read the gvg while this sp has an open swap out to it, for a slot of the gvg

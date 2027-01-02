@@ -10,6 +10,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	"github.com/mocachain/moca-storage-provider/pkg/metrics"
@@ -397,7 +398,8 @@ func (g *GfSpBaseApp) GfSpNotifyPreMigrateBucketAndDeductQuota(ctx context.Conte
 		quota *gfsptask.GfSpBucketQuotaInfo
 		err   error
 	)
-	if quota, err = g.manager.NotifyPreMigrateBucketAndDeductQuota(ctx, req.GetBucketId()); err != nil {
+	migration := spdb.BucketMigration{BucketID: req.GetBucketId(), DstSPID: req.GetDstSpId(), StartBlock: req.GetStartBlock()}
+	if quota, err = g.manager.NotifyPreMigrateBucketAndDeductQuota(ctx, migration); err != nil {
 		log.CtxErrorw(ctx, "failed to notify pre migrate bucket and deduct quota", "bucket_id", req.GetBucketId(), "error", err)
 		return nil, err
 	}
@@ -412,7 +414,8 @@ func (g *GfSpBaseApp) GfSpNotifyPostMigrateAndRecoupQuota(ctx context.Context, r
 		quota *gfsptask.GfSpBucketQuotaInfo
 		err   error
 	)
-	if quota, err = g.manager.NotifyPostMigrateBucketAndRecoupQuota(ctx, req.GetBucketMigrationInfo()); err != nil {
+	migration := spdb.BucketMigration{BucketID: req.GetBucketId(), DstSPID: req.GetDstSpId(), StartBlock: req.GetStartBlock()}
+	if quota, err = g.manager.NotifyPostMigrateBucketAndRecoupQuota(ctx, migration, req.GetBucketMigrationInfo()); err != nil {
 		log.CtxErrorw(ctx, "failed to notify post migrate bucket and recoup quota", "bucket_migration_info", req.GetBucketMigrationInfo(), "error", err)
 		return nil, err
 	}

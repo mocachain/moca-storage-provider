@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
+	"github.com/mocachain/moca-storage-provider/store/sqldb"
 	storetypes "github.com/mocachain/moca-storage-provider/store/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -38,14 +40,14 @@ func newSubscribeScheduler(t *testing.T) (*BucketMigrateScheduler, *spdb.MockSPD
 // repeated.
 func TestBucketMigrateScheduler_GCCompletedMigrations(t *testing.T) {
 	s, db, client := newSubscribeScheduler(t)
-	moved := []*storagetypes.EventCompleteMigrationBucket{{BucketId: sdkmath.NewUint(7)}, {BucketId: sdkmath.NewUint(8)}}
+	moved := []gfspclient.CompletedMigration{{BucketID: 7, Block: 50}, {BucketID: 8, Block: 60}}
 
 	// neither round is saved
 	client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(41), uint32(3)).Return(moved, uint64(900), nil).Times(3)
-	db.EXPECT().StartBucketMigrationGC(uint64(7)).Return(false, mockErr)
+	db.EXPECT().StartBucketMigrationGC(uint64(7), uint64(50)).Return(false, mockErr)
 	require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
-	db.EXPECT().StartBucketMigrationGC(uint64(7)).Return(true, nil).Times(2)
-	db.EXPECT().StartBucketMigrationGC(uint64(8)).Return(true, nil).Times(2)
+	db.EXPECT().StartBucketMigrationGC(uint64(7), uint64(50)).Return(true, nil).Times(2)
+	db.EXPECT().StartBucketMigrationGC(uint64(8), uint64(60)).Return(true, nil).Times(2)
 	db.EXPECT().UpdateBucketMigrateGCSubscribeProgress(uint64(900)).Return(mockErr)
 	require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
 	require.Equal(t, uint64(40), s.lastSubscribedBlockHeightGC)
@@ -197,8 +199,8 @@ func TestBucketMigrateScheduler_GCCompletedMigrationsOfABucketThatComesBack(t *t
 	chain := consensus.NewMockConsensus(gomock.NewController(t))
 	s.manager.baseApp.SetConsensus(chain)
 	client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(41), uint32(3)).Return(
-		[]*storagetypes.EventCompleteMigrationBucket{{BucketId: sdkmath.NewUint(7)}, {BucketId: sdkmath.NewUint(8)}}, uint64(900), nil).Times(3)
-	db.EXPECT().StartBucketMigrationGC(uint64(7)).Return(false, nil).Times(3)
+		[]gfspclient.CompletedMigration{{BucketID: 7, Block: 50}, {BucketID: 8, Block: 60}}, uint64(900), nil).Times(3)
+	db.EXPECT().StartBucketMigrationGC(uint64(7), uint64(50)).Return(false, nil).Times(3)
 
 	chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(nil, mockErr)
 	require.ErrorIs(t, s.gcCompletedMigrations(t.Context()), mockErr)
@@ -208,7 +210,7 @@ func TestBucketMigrateScheduler_GCCompletedMigrationsOfABucketThatComesBack(t *t
 	require.Equal(t, uint64(40), s.lastSubscribedBlockHeightGC)
 
 	chain.EXPECT().QueryBucketInfoById(gomock.Any(), uint64(7)).Return(&storagetypes.BucketInfo{BucketStatus: storagetypes.BUCKET_STATUS_MIGRATING}, nil)
-	db.EXPECT().StartBucketMigrationGC(uint64(8)).Return(true, nil)
+	db.EXPECT().StartBucketMigrationGC(uint64(8), uint64(60)).Return(true, nil)
 	db.EXPECT().UpdateBucketMigrateGCSubscribeProgress(uint64(900)).Return(nil)
 	require.NoError(t, s.gcCompletedMigrations(t.Context()))
 	require.Equal(t, uint64(900), s.lastSubscribedBlockHeightGC)
@@ -272,4 +274,17 @@ func TestBucketMigrateSchedulerLoadsSavedBlocks(t *testing.T) {
 	s := (&migrateWorld{}).start(t, store).scheduler
 	require.Equal(t, uint64(700), s.lastSubscribedBlockHeight)
 	require.Equal(t, uint64(500), s.lastSubscribedBlockHeightGC)
+}
+
+// A bucket that has moved away, came back and migrates away again is cleaned up after that migration. The other buckets
+// don't wait for it.
+func TestBucketMigrateScheduler_GCCompletedMigrationsOfABucketThatMigratesAgain(t *testing.T) {
+	s, db, client := newSubscribeScheduler(t)
+	client.EXPECT().ListCompleteMigrationBucketEvents(gomock.Any(), uint64(41), uint32(3)).Return(
+		[]gfspclient.CompletedMigration{{BucketID: 7, Block: 50}, {BucketID: 8, Block: 60}}, uint64(900), nil)
+	db.EXPECT().StartBucketMigrationGC(uint64(7), uint64(50)).Return(false, fmt.Errorf("failed to start the gc: %w", sqldb.ErrLaterMigration))
+	db.EXPECT().StartBucketMigrationGC(uint64(8), uint64(60)).Return(true, nil)
+	db.EXPECT().UpdateBucketMigrateGCSubscribeProgress(uint64(900)).Return(nil)
+	require.NoError(t, s.gcCompletedMigrations(t.Context()))
+	require.Equal(t, uint64(900), s.lastSubscribedBlockHeightGC)
 }

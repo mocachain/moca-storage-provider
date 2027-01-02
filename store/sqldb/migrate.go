@@ -567,91 +567,159 @@ func (s *SpDBImpl) ListBucketMigrationToConfirm(migrationStates []int) ([]*spdb.
 	return returns, nil
 }
 
-func (s *SpDBImpl) UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deductedQuota uint64, state int) error {
-	var (
-		result              *gorm.DB
-		insertMigrateBucket *MigrateBucketProgressTable
-		queryReturn         *MigrateBucketProgressTable
-		needInsert          bool
-	)
-	queryReturn = &MigrateBucketProgressTable{}
-	insertMigrateBucket = &MigrateBucketProgressTable{
-		BucketID:         bucketID,
-		MigrationState:   state,
-		PreDeductedQuota: deductedQuota,
-	}
-	result = s.db.First(queryReturn, "bucket_id = ?", bucketID)
-	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		return result.Error
-	}
-	if result.Error != nil {
-		needInsert = errors.Is(result.Error, gorm.ErrRecordNotFound)
-	}
-
-	if needInsert {
-		result = s.db.Create(insertMigrateBucket)
-		if result.Error != nil || result.RowsAffected != 1 {
-			return fmt.Errorf("failed to insert record in migrate bucket table: %s", result.Error)
+// PreDeductBucketMigrationQuota opens the pre-deduction of a bucket migration, in one transaction: the size of the read
+// record is deducted from the bucket's quota of the month, the read record is added, and the quota is saved together with
+// the migration that it is for. An open pre-deduction of another migration is closed first. It returns false and changes
+// nothing if the migration has or had its pre-deduction, and ErrLaterMigration if a later one has or had one.
+func (s *SpDBImpl) PreDeductBucketMigrationQuota(migration spdb.BucketMigration, record *spdb.ReadRecord, quota *spdb.BucketQuota) (bool, error) {
+	opened := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var progress MigrateBucketProgressTable
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ?", migration.BucketID).First(&progress).Error
+		missing := errors.Is(err, gorm.ErrRecordNotFound)
+		if err != nil && !missing {
+			return fmt.Errorf("failed to query migrate bucket table: %v", err)
 		}
-	} else { // update
-		result = s.db.Model(&MigrateBucketProgressTable{}).
-			Where("bucket_id = ?", bucketID).Select("migration_state", "pre_deducted_quota", "served_bytes").Updates(insertMigrateBucket)
-		if result.Error != nil {
-			return fmt.Errorf("failed to update record in migrate bucket table: %s", result.Error)
+		if migration.StartBlock < progress.PreDeductedStartBlock {
+			return ErrLaterMigration
 		}
-	}
-
-	return nil
+		if progress.PreDeductedDstSPID == migration.DstSPID && progress.PreDeductedStartBlock == migration.StartBlock {
+			return nil
+		}
+		if progress.MigrationState == preDeductedState {
+			if _, err = closePreDeduction(tx, &progress); err != nil {
+				return err
+			}
+		}
+		// a new month can have begun since the read record got its time, and has taken over the free quota then
+		var latest BucketTrafficTable
+		if err = lockLatestTraffic(tx, migration.BucketID, &latest); err != nil {
+			return fmt.Errorf("failed to query bucket traffic table: %v", err)
+		}
+		month := max(TimestampYearMonth(record.ReadTimestampUs), latest.Month)
+		if err = consumeQuota(tx, month, record, quota); err != nil {
+			return err
+		}
+		if err = addReadRecord(tx, record); err != nil {
+			return err
+		}
+		opened = true
+		open := &MigrateBucketProgressTable{
+			BucketID:              migration.BucketID,
+			MigrationState:        preDeductedState,
+			PreDeductedQuota:      record.ReadSize,
+			PreDeductedDstSPID:    migration.DstSPID,
+			PreDeductedStartBlock: migration.StartBlock,
+			PreDeductedMonth:      month,
+		}
+		if missing {
+			err = tx.Create(open).Error
+		} else {
+			err = tx.Model(&MigrateBucketProgressTable{}).Where("bucket_id = ?", migration.BucketID).
+				Select("migration_state", "pre_deducted_quota", "recoup_quota", "pre_deducted_dst_sp_id", "pre_deducted_start_block",
+					"pre_deducted_month", "served_bytes").
+				Updates(open).Error
+		}
+		if err != nil {
+			return fmt.Errorf("failed to save the pre-deducted quota in migrate bucket table: %v", err)
+		}
+		return nil
+	})
+	return opened && err == nil, err
 }
 
-func (s *SpDBImpl) AddBucketMigrationServedBytes(bucketID uint64, servedBytes uint64, state int) error {
+// AddBucketMigrationServedBytes adds to the served bytes of the open pre-deduction of a bucket migration, and returns
+// false if there is none. A pre-deduction that the version before made names no migration: it gets the name of this one.
+func (s *SpDBImpl) AddBucketMigrationServedBytes(migration spdb.BucketMigration, servedBytes uint64) (bool, error) {
+	if migration.DstSPID == 0 || migration.StartBlock == 0 {
+		return false, fmt.Errorf("the served bytes name no migration of bucket %d", migration.BucketID)
+	}
 	result := s.db.Model(&MigrateBucketProgressTable{}).
-		Where("bucket_id = ? AND migration_state = ?", bucketID, state).
-		UpdateColumn("served_bytes", gorm.Expr("served_bytes + ?", servedBytes))
+		Where("bucket_id = ? AND migration_state = ?", migration.BucketID, preDeductedState).
+		Where("(pre_deducted_dst_sp_id = ? AND pre_deducted_start_block = ?) OR (pre_deducted_dst_sp_id = 0 AND pre_deducted_start_block = 0)",
+			migration.DstSPID, migration.StartBlock).
+		UpdateColumns(map[string]any{
+			"pre_deducted_dst_sp_id":   migration.DstSPID,
+			"pre_deducted_start_block": migration.StartBlock,
+			"served_bytes":             gorm.Expr("served_bytes + ?", servedBytes),
+		})
 	if result.Error != nil {
-		return fmt.Errorf("failed to add served bytes in migrate bucket table: %s", result.Error)
+		return false, fmt.Errorf("failed to add served bytes in migrate bucket table: %s", result.Error)
 	}
-	return nil
+	return result.RowsAffected > 0, nil
 }
 
-// RecoupBucketMigrationQuota closes the pre-deduction of a bucket migration, in one transaction: the pre-deducted quota
-// that was not served goes back to the traffic of yearMonth, as UpdateExtraQuota gives quota back, and is saved as the
-// recouped quota with the finished state. It returns the quota that went back. It changes nothing unless the migration
-// is in the state that follows the pre-deduction.
-func (s *SpDBImpl) RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error) {
+// RecoupBucketMigrationQuota closes the open pre-deduction of a bucket migration, in one transaction: the pre-deducted
+// quota that was not served goes back to the traffic of the bucket, and is saved as the recouped quota with the finished
+// state. It returns the quota that went back. It changes nothing if the open pre-deduction is for another migration.
+func (s *SpDBImpl) RecoupBucketMigrationQuota(migration spdb.BucketMigration) (uint64, error) {
 	var recouped uint64
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var progress MigrateBucketProgressTable
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ?", bucketID).First(&progress).Error
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bucket_id = ?", migration.BucketID).First(&progress).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("failed to query migrate bucket table: %v", err)
 		}
-		if progress.MigrationState != int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE) {
+		if progress.MigrationState != preDeductedState {
 			return nil
 		}
-		if progress.PreDeductedQuota > progress.ServedBytes {
-			recouped = progress.PreDeductedQuota - progress.ServedBytes
-			if err = extraQuotaUpdate(bucketID, recouped, yearMonth)(tx); err != nil {
-				return err
-			}
+		named := progress.PreDeductedDstSPID != 0 || progress.PreDeductedStartBlock != 0
+		if named && (progress.PreDeductedDstSPID != migration.DstSPID ||
+			migration.StartBlock != 0 && progress.PreDeductedStartBlock != migration.StartBlock) {
+			return nil
 		}
-		err = tx.Model(&MigrateBucketProgressTable{}).Where("bucket_id = ?", bucketID).
-			Select("recoup_quota", "migration_state").Updates(MigrateBucketProgressTable{
-			RecoupQuota:    recouped,
-			MigrationState: int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED),
-		}).Error
-		if err != nil {
-			return fmt.Errorf("failed to update record in migrate bucket table: %v", err)
-		}
-		return nil
+		recouped, err = closePreDeduction(tx, &progress)
+		return err
 	})
 	if err != nil {
 		return 0, err
 	}
 	return recouped, nil
+}
+
+// preDeductedState is the state of a bucket whose quota is pre-deducted for a migration away from this sp.
+const preDeductedState = int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)
+
+// closePreDeduction does what RecoupBucketMigrationQuota does to the open pre-deduction in progress, a locked row.
+func closePreDeduction(tx *gorm.DB, progress *MigrateBucketProgressTable) (recouped uint64, err error) {
+	if progress.PreDeductedQuota > progress.ServedBytes {
+		if recouped, err = returnPreDeductedQuota(tx, progress, progress.PreDeductedQuota-progress.ServedBytes); err != nil {
+			return 0, err
+		}
+	}
+	err = tx.Model(&MigrateBucketProgressTable{}).Where("bucket_id = ?", progress.BucketID).
+		Select("recoup_quota", "migration_state").Updates(MigrateBucketProgressTable{
+		RecoupQuota:    recouped,
+		MigrationState: int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_MIGRATION_FINISHED),
+	}).Error
+	if err != nil {
+		return 0, fmt.Errorf("failed to update record in migrate bucket table: %v", err)
+	}
+	return recouped, nil
+}
+
+// returnPreDeductedQuota gives pre-deducted quota that was not served back to the latest traffic of the bucket, and
+// returns how much. In the month of the deduction it is taken off the consumed quota, and so is quota whose month is not
+// saved: the version before saved none. In a later month see returnQuotaOfAnEarlierMonth.
+func returnPreDeductedQuota(tx *gorm.DB, progress *MigrateBucketProgressTable, quota uint64) (uint64, error) {
+	var traffic BucketTrafficTable
+	if err := lockLatestTraffic(tx, progress.BucketID, &traffic); err != nil {
+		return 0, fmt.Errorf("failed to query bucket traffic table: %v", err)
+	}
+	var err error
+	sameMonth := progress.PreDeductedMonth == traffic.Month && traffic.Month == GetCurrentYearMonth()
+	if progress.PreDeductedMonth == "" || sameMonth {
+		err = returnConsumedQuota(tx, &traffic, quota)
+	} else {
+		quota, err = returnQuotaOfAnEarlierMonth(tx, &traffic, progress.PreDeductedMonth, quota)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to update bucket traffic table: %v", err)
+	}
+	return quota, nil
 }
 
 // bucketMigrationGCStates are the states of a bucket whose gc has started and is not finished.
@@ -662,8 +730,9 @@ var bucketMigrationGCStates = []int{
 
 // StartBucketMigrationGC sets the state of a bucket that has moved away from this sp to SRC_SP_GC_DOING. It does so
 // from the states of a source sp, of a finished migration and of the gc, and for a bucket without a record. The other
-// ones belong to a migration to this sp: it returns false for them and changes nothing.
-func (s *SpDBImpl) StartBucketMigrationGC(bucketID uint64) (bool, error) {
+// ones belong to a migration to this sp: it returns false for them and changes nothing. completedBlock is the block in
+// which the bucket moved away: if a later migration has or had a pre-deduction it returns ErrLaterMigration.
+func (s *SpDBImpl) StartBucketMigrationGC(bucketID, completedBlock uint64) (bool, error) {
 	gcDoing := int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_GC_DOING)
 	started := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -675,6 +744,9 @@ func (s *SpDBImpl) StartBucketMigrationGC(bucketID uint64) (bool, error) {
 		}
 		if err != nil {
 			return err
+		}
+		if progress.PreDeductedStartBlock > completedBlock {
+			return ErrLaterMigration
 		}
 		started = slices.Contains(append([]int{
 			int(types.BucketMigrationState_BUCKET_MIGRATION_STATE_INIT_UNSPECIFIED),

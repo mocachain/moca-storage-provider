@@ -71,11 +71,11 @@ func (*NullModular) NotifyMigrateSwapOut(context.Context, *virtualgrouptypes.Msg
 	return ErrNilModular
 }
 
-func (*NullModular) NotifyPreMigrateBucketAndDeductQuota(context.Context, uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (*NullModular) NotifyPreMigrateBucketAndDeductQuota(context.Context, corespdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	return &gfsptask.GfSpBucketQuotaInfo{}, ErrNilModular
 }
 
-func (*NullModular) NotifyPostMigrateBucketAndRecoupQuota(context.Context, *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (*NullModular) NotifyPostMigrateBucketAndRecoupQuota(context.Context, corespdb.BucketMigration, *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	return &gfsptask.GfSpBucketQuotaInfo{}, ErrNilModular
 }
 

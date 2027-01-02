@@ -1317,33 +1317,33 @@ func (mr *MockManagerMockRecorder) NotifyMigrateSwapOut(ctx, swapOut any) *gomoc
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota mocks base method.
-func (m *MockManager) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmStatus *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockManager) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, migration spdb.BucketMigration, bmStatus *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, bmStatus)
+	ret := m.ctrl.Call(m, "NotifyPostMigrateBucketAndRecoupQuota", ctx, migration, bmStatus)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPostMigrateBucketAndRecoupQuota indicates an expected call of NotifyPostMigrateBucketAndRecoupQuota.
-func (mr *MockManagerMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, bmStatus any) *gomock.Call {
+func (mr *MockManagerMockRecorder) NotifyPostMigrateBucketAndRecoupQuota(ctx, migration, bmStatus any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockManager)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, bmStatus)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPostMigrateBucketAndRecoupQuota", reflect.TypeOf((*MockManager)(nil).NotifyPostMigrateBucketAndRecoupQuota), ctx, migration, bmStatus)
 }
 
 // NotifyPreMigrateBucketAndDeductQuota mocks base method.
-func (m *MockManager) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (m *MockManager) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, migration spdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, bucketID)
+	ret := m.ctrl.Call(m, "NotifyPreMigrateBucketAndDeductQuota", ctx, migration)
 	ret0, _ := ret[0].(*gfsptask.GfSpBucketQuotaInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // NotifyPreMigrateBucketAndDeductQuota indicates an expected call of NotifyPreMigrateBucketAndDeductQuota.
-func (mr *MockManagerMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, bucketID any) *gomock.Call {
+func (mr *MockManagerMockRecorder) NotifyPreMigrateBucketAndDeductQuota(ctx, migration any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockManager)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, bucketID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyPreMigrateBucketAndDeductQuota", reflect.TypeOf((*MockManager)(nil).NotifyPreMigrateBucketAndDeductQuota), ctx, migration)
 }
 
 // PickVirtualGroupFamily mocks base method.

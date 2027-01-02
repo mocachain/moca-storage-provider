@@ -1847,7 +1847,7 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Suc
 				Operator:       common.HexToAddress("0x11E0A11A7A01E2E757447B52FBD7152004AC699D"),
 				BucketName:     "barry",
 				DstPrimarySpId: 0,
-				CreateAt:       0,
+				CreateAt:       500,
 				CreateTxHash:   common.HexToHash("1"),
 				CreateTime:     0,
 			}, nil
@@ -1860,6 +1860,7 @@ func TestMetadataModularGfSpVerifyMigrateGVGPermission_verifyBucketMigration_Suc
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, "EFFECT_ALLOW", effect.Effect.String())
+	assert.Equal(t, uint64(500), effect.GetStartBlock())
 }
 
 // TestMetadataModularGfSpVerifyMigrateGVGPermission_verifySwapOut asks sp 2 whether sp 1 may read gvg 10 of family 3.

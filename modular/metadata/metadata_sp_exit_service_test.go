@@ -970,8 +970,9 @@ func TestMetadataModularGfSpListCompleteMigrationBucketEvents_Success(t *testing
 					SrcPrimarySpId:             1,
 					CreateAt:                   2,
 					CreateTxHash:               common.HexToHash("1"),
-					CreateTime:                 2,
+					CreateTime:                 1798761600,
 				},
+				{BucketID: common.HexToHash("2"), SrcPrimarySpId: 1, CreateAt: 5, CreateTime: 1798761603},
 			}, nil
 		},
 	).Times(1)
@@ -980,7 +981,9 @@ func TestMetadataModularGfSpListCompleteMigrationBucketEvents_Success(t *testing
 		SrcSpId: 1,
 	})
 	assert.Nil(t, err)
-	assert.Equal(t, 1, len(res.CompleteEvents))
+	assert.Equal(t, 2, len(res.CompleteEvents))
+	assert.Equal(t, uint64(2), res.CompleteEvents[1].BucketId.Uint64())
+	assert.Equal(t, []uint64{2, 5}, res.CompleteBlocks)
 }
 
 func TestMetadataModularGfSpListCompleteMigrationBucketEvents_Fail(t *testing.T) {

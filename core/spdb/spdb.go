@@ -299,19 +299,27 @@ type MigrateDB interface {
 	StartBucketMigration(bucketID uint64, block uint64, migrateState int) error
 	// UpdateBucketMigrationProgress update MigrateBucketProgress migrate state.
 	UpdateBucketMigrationProgress(bucketID uint64, migrateState int) error
-	// UpdateBucketMigrationPreDeductedQuota update pre-deducted quota and migration state when src sp receives a preMigrateBucket request.
-	// The served bytes start from zero.
-	UpdateBucketMigrationPreDeductedQuota(bucketID uint64, deductedQuota uint64, state int) error
-	// AddBucketMigrationServedBytes adds to the served bytes of a bucket whose MigrateBucketProgress is in the state.
-	AddBucketMigrationServedBytes(bucketID uint64, servedBytes uint64, state int) error
+	// PreDeductBucketMigrationQuota deducts the quota that a migration of a bucket away from this sp needs, as
+	// CheckQuotaAndAddReadRecord does for the read record, and saves it in MigrateBucketProgress as the open
+	// pre-deduction of that migration, in one transaction. The served bytes start from zero. If the migration has or had its
+	// pre-deduction it changes nothing and returns false. An open pre-deduction of another migration is closed first, as
+	// RecoupBucketMigrationQuota does. After the pre-deduction of a later migration of the bucket it returns an error.
+	PreDeductBucketMigrationQuota(migration BucketMigration, record *ReadRecord, quota *BucketQuota) (bool, error)
+	// AddBucketMigrationServedBytes adds to the served bytes of the migration. It returns false and changes nothing if the
+	// migration has no open pre-deduction. An open pre-deduction that names no migration becomes the one of the migration.
+	// Without the sp or the StartBlock of the migration it returns an error.
+	AddBucketMigrationServedBytes(migration BucketMigration, servedBytes uint64) (bool, error)
 	// RecoupBucketMigrationQuota gives the pre-deducted quota of a bucket migration that was not served back to the
-	// traffic of yearMonth and saves it as RecoupQuota with the finished state in MigrateBucketProgress, in one
-	// transaction. It returns the quota that went back, and changes nothing unless the migration is in the state that
-	// follows the pre-deduction.
-	RecoupBucketMigrationQuota(bucketID uint64, yearMonth string) (uint64, error)
+	// traffic of the bucket and saves it as RecoupQuota with the finished state in MigrateBucketProgress, in one
+	// transaction. In a later month than the one of the deduction, only free quota goes back, at most what the bucket has
+	// consumed of it in the month of the deduction. It returns the quota that went back, and changes nothing unless the
+	// migration has an open pre-deduction. Without a StartBlock, that is the open one of any migration to the sp.
+	RecoupBucketMigrationQuota(migration BucketMigration) (uint64, error)
 	// StartBucketMigrationGC saves that the gc of a bucket that has moved away from this sp has started. It returns
-	// false and changes nothing while the bucket has a migration to this sp that has not ended.
-	StartBucketMigrationGC(bucketID uint64) (bool, error)
+	// false and changes nothing while the bucket has a migration to this sp that has not ended. completedBlock is the block
+	// in which the bucket moved away. If a later migration away from this sp has or had a pre-deduction, it returns an
+	// error.
+	StartBucketMigrationGC(bucketID, completedBlock uint64) (bool, error)
 	// UpdateBucketMigrationGCProgress updates the gc progress of a bucket whose gc has started and is not finished. It
 	// changes nothing in any other state.
 	UpdateBucketMigrationGCProgress(progressMeta MigrateBucketProgressMeta) error

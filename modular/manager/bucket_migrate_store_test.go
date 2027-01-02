@@ -90,6 +90,8 @@ type migrateWorld struct {
 	preDeducts   int
 	completed    []*storagetypes.MsgCompleteMigrateBucket
 	posts        []*gfsptask.GfSpBucketMigrationInfo
+	// the start blocks that the notices of a start and of an end name
+	preBlocks, postBlocks []uint64
 }
 
 func (w *migrateWorld) set(change func()) {
@@ -218,10 +220,11 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 			return w.gvgs, nil
 		}).AnyTimes()
 	client.EXPECT().SignBucketMigrationInfo(gomock.Any(), gomock.Any()).Return([]byte("signature"), nil).AnyTimes()
-	client.EXPECT().PreMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
-		func(context.Context, string, *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+	client.EXPECT().PreMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, startBlock uint64, _ *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
+			w.preBlocks = append(w.preBlocks, startBlock)
 			if w.preErr == nil {
 				w.preDeducts++
 			}
@@ -251,11 +254,11 @@ func (w *migrateWorld) start(t *testing.T, store spdb.SPDB) *migrateProcess {
 			w.completed = append(w.completed, msg)
 			return "tx", w.completeErr
 		}).AnyTimes()
-	client.EXPECT().PostMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _ string, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
+	client.EXPECT().PostMigrateBucket(gomock.Any(), srcSP.Endpoint, gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, startBlock uint64, msg *gfsptask.GfSpBucketMigrationInfo) (gfsptask.GfSpBucketQuotaInfo, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.posts = append(w.posts, msg)
+			w.posts, w.postBlocks = append(w.posts, msg), append(w.postBlocks, startBlock)
 			return gfsptask.GfSpBucketQuotaInfo{}, w.postErr
 		}).AnyTimes()
 	client.EXPECT().GetBucketSize(gomock.Any(), gomock.Any()).Return("100", nil).AnyTimes()
@@ -482,9 +485,11 @@ func TestBucketMigrationStartsAnewInAnotherBlock(t *testing.T) {
 				require.NotEqual(t, before[id].DestGlobalVirtualGroupID, unit.DestGlobalVirtualGroupID, "gvg %d", id)
 			}
 			require.Equal(t, 2, world.preDeducts)
-			for _, post := range world.posts {
+			require.Equal(t, []uint64{10, 20}, world.preBlocks)
+			for i, post := range world.posts {
 				require.False(t, post.GetFinished())
 				require.Equal(t, uint64(800), post.GetMigratedBytesSize())
+				require.Equal(t, uint64(10), world.postBlocks[i])
 			}
 			require.Len(t, world.posts, map[bool]int{true: 2, false: 1}[tt.postErr != nil])
 			record, err := store.QueryMigrateBucketProgress(migrateTestBucket)
@@ -761,7 +766,7 @@ func TestBucketMigratesBackDuringItsGC(t *testing.T) {
 		require.NoError(t, err)
 		return storetypes.BucketMigrationState(saved)
 	}
-	started, err := store.StartBucketMigrationGC(migrateTestBucket)
+	started, err := store.StartBucketMigrationGC(migrateTestBucket, 1)
 	require.NoError(t, err)
 	require.True(t, started)
 

@@ -7,6 +7,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -205,14 +206,16 @@ func (s *GfSpClient) GetTasksStats(ctx context.Context) (*gfspserver.TasksStats,
 	return resp.GetStats(), nil
 }
 
-func (s *GfSpClient) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, bucketID uint64) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (s *GfSpClient) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, migration spdb.BucketMigration) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	conn, connErr := s.ManagerConn(ctx)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect manager", "error", connErr)
 		return &gfsptask.GfSpBucketQuotaInfo{}, ErrRPCUnknownWithDetail("client failed to connect manager, error: ", connErr)
 	}
 	req := &gfspserver.GfSpNotifyPreMigrateBucketRequest{
-		BucketId: bucketID,
+		BucketId:   migration.BucketID,
+		DstSpId:    migration.DstSPID,
+		StartBlock: migration.StartBlock,
 	}
 	resp, err := gfspserver.NewGfSpManageServiceClient(conn).GfSpNotifyPreMigrateBucketAndDeductQuota(ctx, req)
 	if err != nil {
@@ -226,14 +229,17 @@ func (s *GfSpClient) NotifyPreMigrateBucketAndDeductQuota(ctx context.Context, b
 	return resp.Quota, nil
 }
 
-func (s *GfSpClient) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
+func (s *GfSpClient) NotifyPostMigrateBucketAndRecoupQuota(ctx context.Context, migration spdb.BucketMigration, bmInfo *gfsptask.GfSpBucketMigrationInfo) (*gfsptask.GfSpBucketQuotaInfo, error) {
 	conn, connErr := s.ManagerConn(ctx)
 	if connErr != nil {
 		log.CtxErrorw(ctx, "client failed to connect manager", "error", connErr)
 		return &gfsptask.GfSpBucketQuotaInfo{}, ErrRPCUnknownWithDetail("client failed to connect manager, error: ", connErr)
 	}
 	req := &gfspserver.GfSpNotifyPostMigrateBucketRequest{
+		BucketId:            migration.BucketID,
 		BucketMigrationInfo: bmInfo,
+		DstSpId:             migration.DstSPID,
+		StartBlock:          migration.StartBlock,
 	}
 	resp, err := gfspserver.NewGfSpManageServiceClient(conn).GfSpNotifyPostMigrateAndRecoupQuota(ctx, req)
 	if err != nil {

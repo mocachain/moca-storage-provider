@@ -314,6 +314,9 @@ const (
 	PostMigrateBucketPath = "/moca/migrate/v1/post-migrate-bucket"
 	// GnfdMigrateBucketMsgHeader defines migrate bucket msg header
 	GnfdMigrateBucketMsgHeader = "X-Gnfd-Migrate-Bucket-Msg"
+	// GnfdMigrateStartBlockHeader defines the block in which the bucket migration of a notice started. The signature of the
+	// notice doesn't cover it, and the version before doesn't send it.
+	GnfdMigrateStartBlockHeader = "X-Gnfd-Migrate-Start-Block"
 	// ObjectXmlSuffix defines the object has xml suffix
 	ObjectXmlSuffix = "xml"
 	// ObjectPdfSuffix defines the object has pdf suffix

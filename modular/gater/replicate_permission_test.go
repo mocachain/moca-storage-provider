@@ -24,6 +24,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/consensus"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	metadatatypes "github.com/mocachain/moca-storage-provider/modular/metadata/types"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	sptypes "github.com/mocachain/moca/v2/x/sp/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
@@ -131,12 +132,12 @@ func (c *replicateCase) run(t *testing.T) *httptest.ResponseRecorder {
 
 	client := gfspclient.NewMockGfSpClientAPI(ctrl)
 	client.EXPECT().VerifyMigrateGVGPermission(gomock.Any(), uint64(8), gomock.Any(), gomock.Any(), false).DoAndReturn(
-		func(_ context.Context, _ uint64, _, spID uint32, _ bool, _ ...grpc.DialOption) (*permissiontypes.Effect, error) {
+		func(_ context.Context, _ uint64, _, spID uint32, _ bool, _ ...grpc.DialOption) (*metadatatypes.GfSpVerifyMigrateGVGPermissionResponse, error) {
 			effect := permissiontypes.EFFECT_DENY
 			if spID == c.migrateTo {
 				effect = permissiontypes.EFFECT_ALLOW
 			}
-			return &effect, c.migrateErr
+			return &metadatatypes.GfSpVerifyMigrateGVGPermissionResponse{Effect: effect}, c.migrateErr
 		}).AnyTimes()
 	client.EXPECT().ReplicatePiece(gomock.Any(), gomock.Any(), c.body).DoAndReturn(
 		func(_ context.Context, task coretask.ReceivePieceTask, _ []byte, _ ...grpc.DialOption) error {

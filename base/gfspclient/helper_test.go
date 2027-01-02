@@ -17,6 +17,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfspserver"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	coremodule "github.com/mocachain/moca-storage-provider/core/module"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 )
 
@@ -433,18 +434,28 @@ func (s mockManagerServer) GfSpQueryBucketMigrationProgress(ctx context.Context,
 	}, nil
 }
 
+// mockMigration is the bucket migration whose notices mockManagerServer accepts.
+var mockMigration = spdb.BucketMigration{BucketID: 3, DstSPID: 8, StartBlock: 1200}
+
 func (s mockManagerServer) GfSpNotifyPreMigrateBucketAndDeductQuota(ctx context.Context, req *gfspserver.GfSpNotifyPreMigrateBucketRequest) (*gfspserver.GfSpNotifyPreMigrateBucketResponse, error) {
-	if req == nil {
+	if req.GetBucketId() == 1 {
 		return nil, mockRPCErr
 	}
-	return &gfspserver.GfSpNotifyPreMigrateBucketResponse{}, nil
+	if (spdb.BucketMigration{BucketID: req.GetBucketId(), DstSPID: req.GetDstSpId(), StartBlock: req.GetStartBlock()}) != mockMigration {
+		return &gfspserver.GfSpNotifyPreMigrateBucketResponse{Err: ErrExceptionsStream}, nil
+	}
+	return &gfspserver.GfSpNotifyPreMigrateBucketResponse{Quota: &gfsptask.GfSpBucketQuotaInfo{BucketId: req.GetBucketId()}}, nil
 }
 
 func (s mockManagerServer) GfSpNotifyPostMigrateAndRecoupQuota(ctx context.Context, req *gfspserver.GfSpNotifyPostMigrateBucketRequest) (*gfspserver.GfSpNotifyPostMigrateBucketResponse, error) {
-	if req == nil {
+	if req.GetBucketId() == 1 {
 		return nil, mockRPCErr
 	}
-	return &gfspserver.GfSpNotifyPostMigrateBucketResponse{}, nil
+	if (spdb.BucketMigration{BucketID: req.GetBucketId(), DstSPID: req.GetDstSpId(), StartBlock: req.GetStartBlock()}) != mockMigration ||
+		!req.GetBucketMigrationInfo().GetFinished() {
+		return &gfspserver.GfSpNotifyPostMigrateBucketResponse{Err: ErrExceptionsStream}, nil
+	}
+	return &gfspserver.GfSpNotifyPostMigrateBucketResponse{Quota: &gfsptask.GfSpBucketQuotaInfo{BucketId: req.GetBucketId()}}, nil
 }
 
 func (s mockManagerServer) GfSpResetRecoveryFailedList(ctx context.Context, req *gfspserver.GfSpResetRecoveryFailedListRequest) (*gfspserver.GfSpResetRecoveryFailedListResponse, error) {

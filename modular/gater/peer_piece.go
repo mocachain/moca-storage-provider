@@ -7,10 +7,11 @@ import (
 	"github.com/mocachain/moca-common/go/redundancy"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	"github.com/mocachain/moca-storage-provider/core/piecestore"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
+	"github.com/mocachain/moca-storage-provider/modular/downloader"
 	"github.com/mocachain/moca-storage-provider/modular/executor"
 	"github.com/mocachain/moca-storage-provider/pkg/log"
-	servicetypes "github.com/mocachain/moca-storage-provider/store/types"
 	permissiontypes "github.com/mocachain/moca/v2/x/permission/types"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -87,8 +88,8 @@ func holdsSlot(gvg *virtualgrouptypes.GlobalVirtualGroup, spID uint32, slot int3
 
 // peerMigrationPiece returns the piece that the caller copies for the gvg task that it signed: a piece of an object
 // in the bucket that migrates to it or, when the task has no bucket id, in the gvg that this sp swaps out to it, alone
-// or with its family. A piece of a migrating bucket is added to the served bytes of the bucket while its quota is
-// pre-deducted.
+// or with its family. A piece of a migrating bucket is added to the served bytes of that migration, and is only returned
+// while the quota for the migration is pre-deducted. An empty piece is reported as an error of the piece store.
 func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, gvgTask *gfsptask.GfSpMigrateGVGTask,
 	pieceTask *gfsptask.GfSpMigratePieceTask,
 ) ([]byte, error) {
@@ -117,24 +118,39 @@ func (g *GateModular) peerMigrationPiece(ctx context.Context, callerID uint32, g
 		log.CtxErrorw(ctx, "the object is in another gvg", "gvg_id", o.gvg.GetId(), "task_gvg_id", gvgID)
 		return nil, ErrNoPermission
 	}
-	effect, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketID, gvgID, callerID,
+	permission, err := g.baseApp.GfSpClient().VerifyMigrateGVGPermission(ctx, bucketID, gvgID, callerID,
 		slot == piecestore.PrimarySPRedundancyIndex)
 	if err != nil {
 		log.CtxErrorw(ctx, "failed to verify migrate gvg permission", "bucket_id", bucketID, "gvg_id", gvgID,
 			"dest_sp", callerID, "error", err)
 		return nil, err
 	}
-	if effect == nil || *effect != permissiontypes.EFFECT_ALLOW {
+	if permission.GetEffect() != permissiontypes.EFFECT_ALLOW {
 		return nil, ErrNoPermission
 	}
 	piece, err := g.storedPiece(ctx, o, pieceTask.GetSegmentIdx(), slot, migrationReadPriority)
-	if err != nil || bucketID == 0 {
-		return piece, err
+	if err != nil {
+		return nil, err
 	}
-	if err = g.baseApp.GfSpDB().AddBucketMigrationServedBytes(bucketID, uint64(len(piece)),
-		int(servicetypes.BucketMigrationState_BUCKET_MIGRATION_STATE_SRC_SP_PRE_DEDUCT_QUOTA_DONE)); err != nil {
+	if len(piece) == 0 {
+		log.CtxErrorw(ctx, "the stored piece is empty", "object_id", o.info.Id, "version", o.info.GetVersion(),
+			"segment_index", pieceTask.GetSegmentIdx(), "slot", slot)
+		return nil, downloader.ErrPieceStoreWithDetail("the stored piece is empty, object_id: " + o.info.Id.String())
+	}
+	if bucketID == 0 {
+		return piece, nil
+	}
+	counted, err := g.baseApp.GfSpDB().AddBucketMigrationServedBytes(spdb.BucketMigration{
+		BucketID: bucketID, DstSPID: callerID, StartBlock: permission.GetStartBlock(),
+	}, uint64(len(piece)))
+	if err != nil {
 		log.CtxErrorw(ctx, "failed to count the served piece", "bucket_id", bucketID, "error", err)
 		return nil, err
+	}
+	if !counted {
+		log.CtxErrorw(ctx, "no quota is pre-deducted for the migration", "bucket_id", bucketID, "dest_sp", callerID,
+			"start_block", permission.GetStartBlock())
+		return nil, ErrNoPermission
 	}
 	return piece, nil
 }

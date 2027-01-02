@@ -9,6 +9,7 @@ import (
 	"github.com/mocachain/moca-storage-provider/base/types/gfsplimit"
 	"github.com/mocachain/moca-storage-provider/base/types/gfsptask"
 	corercmgr "github.com/mocachain/moca-storage-provider/core/rcmgr"
+	"github.com/mocachain/moca-storage-provider/core/spdb"
 	coretask "github.com/mocachain/moca-storage-provider/core/task"
 	storagetypes "github.com/mocachain/moca/v2/x/storage/types"
 	virtualgrouptypes "github.com/mocachain/moca/v2/x/virtualgroup/types"
@@ -465,4 +466,34 @@ func TestGfSpClient_NotifyMigrateSwapOutFailure(t *testing.T) {
 	cancel()
 	err := s.NotifyMigrateSwapOut(ctx, &virtualgrouptypes.MsgSwapOut{})
 	assert.Contains(t, err.Error(), context.Canceled.Error())
+}
+
+// The notices for the start and the end of a bucket migration reach the manager with the migration that they name.
+func TestGfSpClient_NotifyBucketMigration(t *testing.T) {
+	cases := []struct {
+		name      string
+		migration spdb.BucketMigration
+		wantedErr error
+	}{
+		{name: "success", migration: mockMigration},
+		{name: "mock rpc error", migration: spdb.BucketMigration{BucketID: 1}, wantedErr: mockRPCErr},
+		{name: "mock response returns error", migration: spdb.BucketMigration{BucketID: 2}, wantedErr: ErrExceptionsStream},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			s := setup(t, t.Context())
+			started, startErr := s.NotifyPreMigrateBucketAndDeductQuota(t.Context(), tt.migration)
+			ended, endErr := s.NotifyPostMigrateBucketAndRecoupQuota(t.Context(), tt.migration,
+				&gfsptask.GfSpBucketMigrationInfo{BucketId: tt.migration.BucketID, Finished: true})
+			if tt.wantedErr != nil {
+				assert.ErrorContains(t, startErr, tt.wantedErr.Error())
+				assert.ErrorContains(t, endErr, tt.wantedErr.Error())
+				return
+			}
+			assert.NoError(t, startErr)
+			assert.NoError(t, endErr)
+			assert.Equal(t, tt.migration.BucketID, started.GetBucketId())
+			assert.Equal(t, tt.migration.BucketID, ended.GetBucketId())
+		})
+	}
 }
