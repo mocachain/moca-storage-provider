@@ -1426,6 +1426,13 @@ func TestExecuteModular_storeRecoveredPieceLateRun(t *testing.T) {
 
 // An object is not completed between the check of a piece and its write.
 func TestExecuteModular_storeRecoveredPieceAfterItsCheck(t *testing.T) {
+	testPieceAfterItsCheck(t, func(e *ExecuteModular, _ *successorStore) {
+		_ = recoverPiece(e, 0, "other") // an error if it is the last one, its pieces don't match the chain
+	})
+}
+
+// testPieceAfterItsCheck lets writeOther replace the first piece, while another run recovers the second one.
+func testPieceAfterItsCheck(t *testing.T, writeOther func(e *ExecuteModular, s *successorStore)) {
 	e := setup(t)
 	checked, goOn := make(chan struct{}), make(chan struct{})
 	var reached atomic.Bool
@@ -1441,7 +1448,7 @@ func TestExecuteModular_storeRecoveredPieceAfterItsCheck(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Go(func() { _ = recoverPiece(e, 0, "other") }) // an error if it is the last one, its pieces don't match the chain
+	wg.Go(func() { writeOther(e, s) })
 	<-checked
 	wg.Go(func() { _ = recoverPiece(e, 1, s.good[1]) })
 	time.Sleep(50 * time.Millisecond)
@@ -1470,7 +1477,10 @@ func testPiecesOfAnotherSlot(t *testing.T, run func(e *ExecuteModular) error) {
 	e.baseApp.SetGfSpDB(db)
 	db.EXPECT().GetSealedIntegrity(gomock.Any(), int32(1)).Return(nil, mockErr).AnyTimes()
 
-	defer e.copiedObjects.Lock(copiedObject{objectID: 1, redundancyIdx: 0})()
+	first := copiedObject{objectID: 1, redundancyIdx: 0}
+	defer e.migratedObjects.Lock(first)()
+	defer e.copiedPieces.Lock(copiedPiece{copiedObject: first})()
+	defer e.copiedObjects.Lock(first)()
 	done := make(chan error, 1)
 	go func() { done <- run(e) }()
 	select {
@@ -1573,6 +1583,15 @@ func TestExecuteModular_storeRecoveredPieceStoreHangs(t *testing.T) {
 }
 
 func TestExecuteModular_storeRecoveredPieceWhileTheObjectIsCompleted(t *testing.T) {
+	testPieceWhileTheObjectIsCompleted(t, func(e *ExecuteModular, s *successorStore) {
+		for i, data := range s.good {
+			assert.NoError(t, recoverPiece(e, i, data))
+		}
+	})
+}
+
+// testPieceWhileTheObjectIsCompleted lets complete write the pieces, while another run brings another first piece.
+func testPieceWhileTheObjectIsCompleted(t *testing.T, complete func(e *ExecuteModular, s *successorStore)) {
 	e := setup(t)
 	var wg sync.WaitGroup
 	s := newSuccessorStore(t, e, func(step string) {
@@ -1581,9 +1600,7 @@ func TestExecuteModular_storeRecoveredPieceWhileTheObjectIsCompleted(t *testing.
 			time.Sleep(50 * time.Millisecond)
 		}
 	})
-	for i, data := range s.good {
-		assert.NoError(t, recoverPiece(e, i, data))
-	}
+	complete(e, s)
 	wg.Wait()
 	assert.True(t, s.isComplete())
 	assert.Equal(t, s.good, s.pieces)
@@ -1602,6 +1619,9 @@ func TestExecuteModular_storeRecoveredPieceRunsTogether(t *testing.T) {
 			wg.Go(func() { _ = recoverPiece(e, run%2, data) })
 		}
 		wg.Wait()
+		if s.isComplete() {
+			require.Equal(t, s.good, s.pieces)
+		}
 		s.recoverAll(e)
 		require.True(t, s.isComplete())
 		require.Equal(t, s.good, s.pieces)

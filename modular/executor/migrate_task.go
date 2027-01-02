@@ -27,6 +27,8 @@ const (
 	queryLimit             = uint32(100)
 	reportProgressPerN     = 10
 	renewSigIntervalSecond = 60 * 60
+	// signMigrateGVGTimeout is the time that the signer has for a new signature
+	signMigrateGVGTimeout = 30 * time.Second
 
 	migrateGVGCostLabel              = "migrate_gvg_cost"
 	migrateGVGSucceedCounterLabel    = "migrate_gvg_succeed_counter"
@@ -118,7 +120,9 @@ func (e *ExecuteModular) checkAndTryRenewSig(gvgTask *gfsptask.GfSpMigrateGVGTas
 	if time.Now().Unix()+renewSigIntervalSecond/10 > gvgTask.ExpireTime {
 		originExpireTime := gvgTask.ExpireTime
 		gvgTask.ExpireTime = time.Now().Unix() + renewSigIntervalSecond
-		signature, err = e.baseApp.GfSpClient().SignMigrateGVG(context.Background(), gvgTask)
+		ctx, cancel := context.WithTimeout(context.Background(), signMigrateGVGTimeout)
+		defer cancel()
+		signature, err = e.baseApp.GfSpClient().SignMigrateGVG(ctx, gvgTask)
 		if err != nil {
 			gvgTask.ExpireTime = originExpireTime       // revert to origin expire time
 			if time.Now().Unix() > gvgTask.ExpireTime { // the signature is indeed expired
@@ -350,23 +354,25 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 			pieceTask.GetStorageParams().VersionedParams.GetMaxSegmentSize())
 		redundancyIdx = pieceTask.GetRedundancyIdx()
 		objectID      = pieceTask.GetObjectInfo().Id.Uint64()
-		objectVersion = pieceTask.GetObjectInfo().GetVersion()
 	)
 
 	if pieceTask == nil {
 		return ErrDanglingPointer
 	}
 
-	stored, err := e.storedPieces(pieceTask.GetObjectInfo(), redundancyIdx)
-	if err != nil {
-		log.CtxErrorw(ctx, "failed to get the integrity meta of the object", "object_id", objectID, "redundancy_index", redundancyIdx, "error", err)
-		return ErrGfSpDBWithDetail("failed to get object integrity from db, object_id: " + pieceTask.GetObjectInfo().Id.String() + ",error: " + err.Error())
-	}
+	// two migrations of the same pieces take turns. A recovery of them waits only while one piece is written
+	object := copiedObject{objectID: objectID, redundancyIdx: redundancyIdx}
+	defer e.migratedObjects.Lock(object)()
 
 	// get a piece of data, calculate a piece checksum once, store it into db and piece store
 	// finally verify the integrity hash, and incorrect objects are deleted by gc
-	for i := 0; i < int(segmentCount); i++ {
+	written := make([][]byte, segmentCount)
+	for i := range written {
 		pieceTask.SegmentIdx = uint32(i)
+		if err := e.checkAndTryRenewSig(gvgTask); err != nil {
+			log.CtxErrorw(ctx, "failed to check and renew gvg task signature", "gvg_task", gvgTask, "error", err)
+			return err
+		}
 		pieceData, err := e.sendRequest(ctx, gvgTask, pieceTask)
 		if err != nil {
 			log.CtxErrorw(ctx, "failed to migrate piece data", "object_id", objectID,
@@ -374,39 +380,65 @@ func (e *ExecuteModular) HandleMigratePieceTask(ctx context.Context, gvgTask *gf
 				pieceTask.GetSrcSpEndpoint(), "error", err)
 			return err
 		}
-
-		pieceChecksum := hash.GenerateChecksum(pieceData)
-		if slices.ContainsFunc(stored, func(meta *corespdb.IntegrityMeta) bool {
-			return i >= len(meta.PieceChecksumList) || !bytes.Equal(meta.PieceChecksumList[i], pieceChecksum)
-		}) {
-			log.CtxErrorw(ctx, "the piece differs from the stored one of the object on chain", "object_id", objectID,
-				"segment_piece_index", i, "redundancy_index", redundancyIdx, "sp_endpoint", pieceTask.GetSrcSpEndpoint())
-			return ErrMigratedPieceChecksum
-		}
-
-		var pieceKey string
-		if redundancyIdx == piecestore.PrimarySPRedundancyIndex {
-			pieceKey = e.baseApp.PieceOp().SegmentPieceKey(objectID, uint32(i), objectVersion)
-		} else {
-			pieceKey = e.baseApp.PieceOp().ECPieceKey(objectID, uint32(i), uint32(redundancyIdx), objectVersion)
-		}
-		if err = e.baseApp.PieceStore().PutPiece(ctx, pieceKey, pieceData); err != nil {
-			log.CtxErrorw(ctx, "failed to put piece data into primary sp", "piece_key", pieceKey, "error", err)
-			return ErrPieceStoreWithDetail("failed to put piece data into primary sp, piece_key: " + pieceKey + ",error: " + err.Error())
-		}
-
-		if err = e.baseApp.GfSpDB().SetReplicatePieceChecksum(objectID, uint32(i), redundancyIdx, pieceChecksum, objectVersion); err != nil {
-			log.CtxErrorw(ctx, "failed to set replicate piece checksum", "object_id", pieceTask.GetObjectInfo().Id.Uint64(),
-				"segment_index", i, "redundancy_index", redundancyIdx, "error", err)
-			detail := fmt.Sprintf("failed to set replicate piece checksum, object_id: %s, segment_index: %v, redundancy_index: %v, error: %s",
-				pieceTask.GetObjectInfo().Id.String(), i, redundancyIdx, err.Error())
-			return ErrGfSpDBWithDetail(detail)
+		written[i] = hash.GenerateChecksum(pieceData)
+		if err = e.writeMigratedPiece(ctx, pieceTask, pieceData, written[i]); err != nil {
+			return err
 		}
 	}
 
-	if err := e.setMigratePiecesMetadata(pieceTask.GetObjectInfo(), segmentCount, redundancyIdx); err != nil {
+	defer e.copiedObjects.Lock(object)()
+	if err := e.setMigratePiecesMetadata(pieceTask.GetObjectInfo(), written, redundancyIdx); err != nil {
 		log.Errorw("failed to set object integrity meta", "error", err)
 		return err
+	}
+	return nil
+}
+
+// writeMigratedPiece compares a piece with the integrity metas that this SP has, writes it and saves its checksum.
+func (e *ExecuteModular) writeMigratedPiece(ctx context.Context, pieceTask *gfsptask.GfSpMigratePieceTask, pieceData, pieceChecksum []byte) error {
+	var (
+		objectInfo    = pieceTask.GetObjectInfo()
+		objectID      = objectInfo.Id.Uint64()
+		segmentIdx    = pieceTask.GetSegmentIdx()
+		redundancyIdx = pieceTask.GetRedundancyIdx()
+		object        = copiedObject{objectID: objectID, redundancyIdx: redundancyIdx}
+	)
+	defer e.copiedPieces.Lock(copiedPiece{copiedObject: object, segmentIdx: segmentIdx})()
+	defer e.copiedObjects.RLock(object)()
+
+	stored, err := e.storedPieces(objectInfo, redundancyIdx)
+	if err != nil {
+		log.CtxErrorw(ctx, "failed to get the integrity meta of the object", "object_id", objectID, "redundancy_index", redundancyIdx, "error", err)
+		return ErrGfSpDBWithDetail("failed to get object integrity from db, object_id: " + objectInfo.Id.String() + ",error: " + err.Error())
+	}
+	if slices.ContainsFunc(stored, func(meta *corespdb.IntegrityMeta) bool {
+		return int(segmentIdx) >= len(meta.PieceChecksumList) || !bytes.Equal(meta.PieceChecksumList[segmentIdx], pieceChecksum)
+	}) {
+		log.CtxErrorw(ctx, "the piece differs from the stored one of the object on chain", "object_id", objectID,
+			"segment_piece_index", segmentIdx, "redundancy_index", redundancyIdx, "sp_endpoint", pieceTask.GetSrcSpEndpoint())
+		return ErrMigratedPieceChecksum
+	}
+
+	var pieceKey string
+	if redundancyIdx == piecestore.PrimarySPRedundancyIndex {
+		pieceKey = e.baseApp.PieceOp().SegmentPieceKey(objectID, segmentIdx, objectInfo.GetVersion())
+	} else {
+		pieceKey = e.baseApp.PieceOp().ECPieceKey(objectID, segmentIdx, uint32(redundancyIdx), objectInfo.GetVersion())
+	}
+	// the saved checksum, if there is one, is that of the stored piece
+	if err = e.baseApp.GfSpDB().DeleteReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx); err != nil {
+		log.CtxErrorw(ctx, "failed to delete the checksum of the piece before", "piece_key", pieceKey, "error", err)
+		return ErrGfSpDBWithDetail("failed to delete replicate piece checksum, piece_key: " + pieceKey + ", error: " + err.Error())
+	}
+	if err = e.putPiece(ctx, pieceKey, pieceData); err != nil {
+		return ErrPieceStoreWithDetail("failed to put piece data into primary sp, piece_key: " + pieceKey + ",error: " + err.Error())
+	}
+	if err = e.baseApp.GfSpDB().SetReplicatePieceChecksum(objectID, segmentIdx, redundancyIdx, pieceChecksum, objectInfo.GetVersion()); err != nil {
+		log.CtxErrorw(ctx, "failed to set replicate piece checksum", "object_id", objectID,
+			"segment_index", segmentIdx, "redundancy_index", redundancyIdx, "error", err)
+		detail := fmt.Sprintf("failed to set replicate piece checksum, object_id: %s, segment_index: %v, redundancy_index: %v, error: %s",
+			objectInfo.Id.String(), segmentIdx, redundancyIdx, err.Error())
+		return ErrGfSpDBWithDetail(detail)
 	}
 	return nil
 }
@@ -453,16 +485,25 @@ func (e *ExecuteModular) sendRequest(ctx context.Context, gvgTask *gfsptask.GfSp
 // setMigratePiecesMetadata writes integrity hash into db
 // 1. get piece checksum list from db and generate integrity hash
 // 2. compare generated integrity hash to chain integrity hash, if they are equal write to db
-func (e *ExecuteModular) setMigratePiecesMetadata(objectInfo *storagetypes.ObjectInfo, segmentCount uint32, redundancyIdx int32) error {
-	objectID := objectInfo.Id.Uint64()
+// written are the checksums of the pieces that this run has written
+func (e *ExecuteModular) setMigratePiecesMetadata(objectInfo *storagetypes.ObjectInfo, written [][]byte, redundancyIdx int32) error {
+	objectID, segmentCount := objectInfo.Id.Uint64(), uint32(len(written))
 	pieceChecksums, err := e.baseApp.GfSpDB().GetAllReplicatePieceChecksumOptimized(objectID, redundancyIdx, objectInfo.GetVersion(), segmentCount)
 	if err != nil {
 		log.Errorw("failed to get checksum from db", "object_info", objectInfo, "error", err)
 		return ErrGfSpDBWithDetail("failed to get checksum from db, object_info: " + objectInfo.String() + ",error: " + err.Error())
 	}
 	if len(pieceChecksums) != int(segmentCount) {
+		meta, err := e.baseApp.GfSpDB().GetSealedIntegrity(objectInfo, redundancyIdx)
+		if err == nil && slices.EqualFunc(meta.PieceChecksumList, written, bytes.Equal) {
+			// a recovery has completed the object with the same pieces
+			if err = e.baseApp.GfSpDB().DeleteAllReplicatePieceChecksum(objectID, redundancyIdx, segmentCount); err != nil {
+				log.Errorw("failed to delete all migrated piece checksum", "error", err)
+			}
+			return nil
+		}
 		log.Errorw("returned piece checksum length does not match segment count",
-			"expected_segment_number", segmentCount, "actual_segment_number", len(pieceChecksums))
+			"expected_segment_number", segmentCount, "actual_segment_number", len(pieceChecksums), "integrity_meta_error", err)
 		return ErrInvalidPieceChecksumLength
 	}
 	migratedIntegrityHash := hash.GenerateIntegrityHash(pieceChecksums)

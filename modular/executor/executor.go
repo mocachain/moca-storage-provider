@@ -63,8 +63,9 @@ type ExecuteModular struct {
 	enableSkipFailedToMigrateObject bool // only for debugging, and online config can only be false
 
 	// the pieces that this SP gets from other SPs, to take over a slot
-	copiedObjects util.KeyedRWMutex[copiedObject]
-	copiedPieces  util.KeyedRWMutex[copiedPiece]
+	copiedObjects   util.KeyedRWMutex[copiedObject]
+	copiedPieces    util.KeyedRWMutex[copiedPiece]
+	migratedObjects util.KeyedRWMutex[copiedObject]
 
 	spID  uint32
 	spMap map[uint32]*sptypes.StorageProvider
