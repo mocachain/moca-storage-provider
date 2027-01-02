@@ -27,7 +27,7 @@ func TestExecuteModular_setMigratePiecesMetadataWithoutChecksum(t *testing.T) {
 			db.EXPECT().GetAllReplicatePieceChecksumOptimized(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1}}, nil)
 			e.baseApp.SetGfSpDB(db)
 			objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), Checksums: checksums}
-			assert.ErrorIs(t, e.setMigratePiecesMetadata(objectInfo, 1, 5), ErrMigratedPieceChecksum)
+			assert.ErrorIs(t, e.setMigratePiecesMetadata(objectInfo, [][]byte{{1}}, 5), ErrMigratedPieceChecksum)
 		})
 	}
 }
@@ -43,7 +43,7 @@ func TestExecuteModular_setMigratePiecesMetadataOfVersion(t *testing.T) {
 	db.EXPECT().DeleteAllReplicatePieceChecksum(uint64(1), int32(0), uint32(2)).Return(nil)
 
 	objectInfo := &storagetypes.ObjectInfo{Id: sdkmath.NewUint(1), Version: 3, Checksums: [][]byte{{0}, checksum}}
-	assert.NoError(t, e.setMigratePiecesMetadata(objectInfo, 2, 0))
+	assert.NoError(t, e.setMigratePiecesMetadata(objectInfo, pieceChecksums, 0))
 }
 
 func TestExecuteModular_HandleMigrateGVGTaskSkipsAnObjectWithoutContent(t *testing.T) {

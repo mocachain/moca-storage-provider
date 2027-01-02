@@ -48,7 +48,7 @@ func TestExecuteModular_StartSuccess(t *testing.T) {
 	m2.EXPECT().ListSPs(gomock.Any()).Return([]*sptypes.StorageProvider{
 		{Id: 1, Endpoint: "endpoint"},
 	}, nil).Times(1)
-	err := e.Start(context.TODO())
+	err := e.Start(t.Context())
 	assert.Nil(t, err)
 }
 
